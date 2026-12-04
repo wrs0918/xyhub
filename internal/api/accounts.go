@@ -553,23 +553,28 @@ func (s *Server) handleSyncStatusAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rows, err := s.Store.DB.QueryContext(ctx, `SELECT account_id FROM sync_states ORDER BY account_id ASC`)
+	rows, err := s.Store.Reader().QueryContext(ctx, `SELECT account_id FROM sync_states ORDER BY account_id ASC`)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{}, "running": false})
 		return
 	}
-	defer rows.Close()
-	items := []map[string]any{}
-	anyRunning := false
+	var ids []int64
 	for rows.Next() {
 		var id int64
 		if rows.Scan(&id) == nil {
-			st := s.loadSyncState(ctx, id)
-			if rFlag, _ := st["running"].(bool); rFlag {
-				anyRunning = true
-			}
-			items = append(items, st)
+			ids = append(ids, id)
 		}
+	}
+	_ = rows.Close()
+
+	items := []map[string]any{}
+	anyRunning := false
+	for _, id := range ids {
+		st := s.loadSyncState(ctx, id)
+		if rFlag, _ := st["running"].(bool); rFlag {
+			anyRunning = true
+		}
+		items = append(items, st)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":   items,
@@ -591,7 +596,7 @@ func (s *Server) loadSyncState(ctx context.Context, accountID int64) map[string]
 		riskPausedUntil sql.NullString
 		errMsg, msg     string
 	)
-	err := s.Store.DB.QueryRowContext(ctx, `
+	err := s.Store.Reader().QueryRowContext(ctx, `
 		SELECT running, status, scope, mode, phase, percent, counts_json,
 		       started_at, finished_at, last_sync_at, last_full_sync_at, risk_paused_until, error, message
 		FROM sync_states WHERE account_id = ?

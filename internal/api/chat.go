@@ -904,21 +904,24 @@ func (s *Server) handleStartChatSync(w http.ResponseWriter, r *http.Request) {
 		query += ` AND id = ?`
 		args = append(args, *body.AccountID)
 	}
-	rows, err := s.Store.DB.QueryContext(ctx, query, args...)
+	rows, err := s.Store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer rows.Close()
-
-	started := []int64{}
-	alreadyRunning := []int64{}
+	var targetAccountIDs []int64
 	for rows.Next() {
 		var dbID int64
 		var accKey, cookie string
-		if rows.Scan(&dbID, &accKey, &cookie) != nil {
-			continue
+		if rows.Scan(&dbID, &accKey, &cookie) == nil && dbID > 0 {
+			targetAccountIDs = append(targetAccountIDs, dbID)
 		}
+	}
+	_ = rows.Close()
+
+	started := []int64{}
+	alreadyRunning := []int64{}
+	for _, dbID := range targetAccountIDs {
 		s.chatSyncMu.Lock()
 		if _, running := s.chatSyncCancel[dbID]; running {
 			alreadyRunning = append(alreadyRunning, dbID)
@@ -988,7 +991,7 @@ func (s *Server) loadChatSyncStates(ctx context.Context, accID *int64) []map[str
 		where = "WHERE account_id = ?"
 		args = append(args, *accID)
 	}
-	rows, err := s.Store.DB.QueryContext(ctx, `
+	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT account_id, status, mode, phase, conversations_total, conversations_done,
 		       messages_imported, messages_skipped, started_at, finished_at, last_success_at,
 		       last_incremental_at, error, risk_paused_until

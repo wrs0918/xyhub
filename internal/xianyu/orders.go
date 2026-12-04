@@ -763,13 +763,12 @@ func MatchProductIDForItem(ctx context.Context, store *db.Store, accountDBID int
 		return nil
 	}
 	lowerTitle := strings.ToLower(title)
-	rows, err := store.DB.QueryContext(ctx, `
+	rows, err := store.Reader().QueryContext(ctx, `
 		SELECT id, title_keywords_json FROM products WHERE active = 1 ORDER BY id ASC
 	`)
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
 
 	var bestPID *int64
 	bestLen := 0
@@ -798,6 +797,7 @@ func MatchProductIDForItem(ctx context.Context, store *db.Store, accountDBID int
 			}
 		}
 	}
+	_ = rows.Close()
 
 	if bestPID != nil && iid != "" {
 		_, _ = store.DB.ExecContext(ctx, `
@@ -1179,7 +1179,7 @@ func SyncAccountSellerOrders(
 	}
 
 	var cookie, accountKey string
-	if qErr := store.DB.QueryRowContext(ctx, `SELECT cookie, account_id FROM accounts WHERE id = ?`, accountDBID).Scan(&cookie, &accountKey); qErr != nil {
+	if qErr := store.Reader().QueryRowContext(ctx, `SELECT cookie, account_id FROM accounts WHERE id = ?`, accountDBID).Scan(&cookie, &accountKey); qErr != nil {
 		return 0, 0, nil, fmt.Errorf("account %d not found: %w", accountDBID, qErr)
 	}
 	if strings.TrimSpace(cookie) == "" {
