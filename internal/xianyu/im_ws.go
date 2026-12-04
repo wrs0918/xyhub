@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -16,9 +18,10 @@ import (
 )
 
 const (
-	WSURL       = "wss://wss-goofish.dingtalk.com/"
-	IMTokenAPI  = "mtop.taobao.idlemessage.pc.login.token"
-	LWPUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+	WSURL              = "wss://wss-goofish.dingtalk.com/"
+	IMTokenAPI         = "mtop.taobao.idlemessage.pc.login.token"
+	LWPUserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+	MaxSafeJSTimestamp = int64(9007199254740991)
 )
 
 // XianyuLive is a per-account Goofish DingTalk LWP WebSocket client.
@@ -33,6 +36,7 @@ type XianyuLive struct {
 	OnMessage      func(ctx context.Context, frame map[string]any)
 	OnCookieUpdate func(ctx context.Context, newCookie string) error
 	OnStatusChange func(ctx context.Context, connected bool, errMsg string)
+	OnSyncTooLong  func(ctx context.Context)
 
 	mu        sync.Mutex
 	cookie    string
@@ -41,6 +45,10 @@ type XianyuLive struct {
 	connected bool
 	stopped   bool
 	cancel    context.CancelFunc
+
+	pendingMu  sync.Mutex
+	pending    map[string]chan map[string]any
+	syncAcking atomic.Bool
 }
 
 // NewXianyuLive constructs a XianyuLive WebSocket client for the given account and cookie.
@@ -58,6 +66,7 @@ func NewXianyuLive(accountID, cookie string) (*XianyuLive, error) {
 		HeartbeatInterval: 15 * time.Second,
 		WSURL:             WSURL,
 		cookie:            cookie,
+		pending:           make(map[string]chan map[string]any),
 	}, nil
 }
 
@@ -128,6 +137,106 @@ func (c *XianyuLive) RefreshToken(ctx context.Context) (string, error) {
 	return token, nil
 }
 
+// CallLWP sends an LWP RPC request frame and waits for the correlated response by mid.
+func (c *XianyuLive) CallLWP(ctx context.Context, lwpPath string, headers map[string]any, body []any) (map[string]any, error) {
+	c.mu.Lock()
+	conn := c.conn
+	stopped := c.stopped
+	connected := c.connected
+	c.mu.Unlock()
+	if conn == nil || stopped || (lwpPath != "/reg" && !connected) {
+		return nil, errors.New("WebSocket 未连接")
+	}
+
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+	}
+
+	mid := GenerateMID()
+	mergedHeaders := make(map[string]any, len(headers)+1)
+	for k, v := range headers {
+		mergedHeaders[k] = v
+	}
+	mergedHeaders["mid"] = mid
+
+	frame := map[string]any{
+		"lwp":     lwpPath,
+		"headers": mergedHeaders,
+	}
+	if !(body == nil && lwpPath == "/reg") {
+		if body == nil {
+			frame["body"] = []any{}
+		} else {
+			frame["body"] = body
+		}
+	}
+
+	respCh := make(chan map[string]any, 1)
+	c.pendingMu.Lock()
+	if c.pending == nil {
+		c.pending = make(map[string]chan map[string]any)
+	}
+	c.pending[mid] = respCh
+	c.pendingMu.Unlock()
+
+	defer func() {
+		c.pendingMu.Lock()
+		delete(c.pending, mid)
+		c.pendingMu.Unlock()
+	}()
+
+	if err := c.writeJSON(ctx, conn, frame); err != nil {
+		return nil, fmt.Errorf("LWP %s 发送失败: %w", lwpPath, err)
+	}
+
+	select {
+	case resp, ok := <-respCh:
+		if !ok || resp == nil {
+			return nil, fmt.Errorf("LWP %s 连接已断开", lwpPath)
+		}
+		code := asInt(resp["code"])
+		if code != 200 {
+			reason := firstNonEmpty(asString(resp["reason"]), mapStr(asMap(resp["headers"]), "reason"))
+			hdrBytes, _ := json.Marshal(resp["headers"])
+			return resp, fmt.Errorf("LWP %s 返回非 200 (code=%d, reason=%q, headers=%s)", lwpPath, code, reason, string(hdrBytes))
+		}
+		return resp, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("LWP %s 超时或已取消: %w", lwpPath, ctx.Err())
+	}
+}
+
+func (c *XianyuLive) clearPending() {
+	c.pendingMu.Lock()
+	for mid, ch := range c.pending {
+		delete(c.pending, mid)
+		close(ch)
+	}
+	c.pendingMu.Unlock()
+}
+
+func (c *XianyuLive) ackSyncHead(ctx context.Context, triggerCallback bool) {
+	if !c.syncAcking.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.syncAcking.Store(false)
+
+	ackCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	resp, err := c.CallLWP(ackCtx, "/r/SyncStatus/getState", nil, []any{map[string]any{"topic": "sync"}})
+	if err != nil || resp == nil || resp["body"] == nil {
+		return
+	}
+	_, _ = c.CallLWP(ackCtx, "/r/SyncStatus/ackDiff", nil, []any{resp["body"]})
+
+	if triggerCallback && c.OnSyncTooLong != nil {
+		c.OnSyncTooLong(ctx)
+	}
+}
+
 // Run connects to the Goofish LWP WebSocket, registers, maintains heartbeats, and dispatches frames.
 func (c *XianyuLive) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
@@ -145,6 +254,7 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 		conn := c.conn
 		c.conn = nil
 		c.mu.Unlock()
+		c.clearPending()
 		if conn != nil {
 			_ = conn.Close(websocket.StatusNormalClosure, "bye")
 		}
@@ -176,22 +286,75 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 	c.conn = conn
 	c.mu.Unlock()
 
-	initFrame := map[string]any{
-		"lwp": "/reg",
-		"headers": map[string]any{
-			"cache-header": "app-key token ua wv",
-			"app-key":      IMAppKey,
-			"token":        token,
-			"ua":           LWPUserAgent,
-			"dt":           "j",
-			"wv":           "im:3,au:3,sy:6",
-			"sync":         "0,0;0;0;",
-			"did":          c.DeviceID,
-			"mid":          GenerateMID(),
-		},
+	readErrCh := make(chan error, 1)
+	go func() {
+		defer c.clearPending()
+		for {
+			_, data, rErr := conn.Read(runCtx)
+			if rErr != nil {
+				readErrCh <- rErr
+				return
+			}
+			var msg map[string]any
+			if err := json.Unmarshal(data, &msg); err != nil {
+				continue
+			}
+			lwp := asString(msg["lwp"])
+			if lwp == "/!" {
+				continue
+			}
+			headers := asMap(msg["headers"])
+			mid := mapStr(headers, "mid")
+			if strings.HasPrefix(lwp, "/s/") {
+				if mid != "" {
+					_ = c.writeJSON(runCtx, conn, map[string]any{
+						"code":    200,
+						"headers": map[string]any{"mid": mid},
+					})
+				}
+				syncExtra := asMap(asMap(msg["body"])["syncExtraType"])
+				if t := asInt(syncExtra["type"]); t == 1 || t == 2 {
+					go c.ackSyncHead(runCtx, true)
+					continue
+				}
+				if _, hasBody := msg["body"]; hasBody && c.OnMessage != nil {
+					c.OnMessage(runCtx, msg)
+				}
+				continue
+			}
+			if mid != "" {
+				c.pendingMu.Lock()
+				ch, ok := c.pending[mid]
+				if ok {
+					delete(c.pending, mid)
+				}
+				c.pendingMu.Unlock()
+				if ok {
+					select {
+					case ch <- msg:
+					default:
+					}
+					continue
+				}
+			}
+		}
+	}()
+
+	regHeaders := map[string]any{
+		"cache-header": "app-key token ua wv",
+		"app-key":      IMAppKey,
+		"token":        token,
+		"ua":           LWPUserAgent,
+		"dt":           "j",
+		"wv":           "im:3,au:3,sy:6",
+		"sync":         "0,0;0;0;",
+		"did":          c.DeviceID,
 	}
-	if err := c.writeJSON(runCtx, conn, initFrame); err != nil {
+	if _, err := c.CallLWP(runCtx, "/reg", regHeaders, nil); err != nil {
 		errMsg = err.Error()
+		cancel()
+		_ = conn.Close(websocket.StatusNormalClosure, "reg failed")
+		<-readErrCh
 		return err
 	}
 
@@ -201,6 +364,8 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 	if c.OnStatusChange != nil {
 		c.OnStatusChange(runCtx, true, "")
 	}
+
+	go c.ackSyncHead(runCtx, false)
 
 	hbDone := make(chan struct{})
 	go func() {
@@ -231,34 +396,12 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 		<-hbDone
 	}()
 
-	for {
-		_, data, err := conn.Read(runCtx)
-		if err != nil {
-			if runCtx.Err() != nil {
-				return nil
-			}
-			errMsg = err.Error()
-			return err
-		}
-		var msg map[string]any
-		if err := json.Unmarshal(data, &msg); err != nil {
-			continue
-		}
-		if asString(msg["lwp"]) == "/!" {
-			continue
-		}
-		headers := asMap(msg["headers"])
-		mid := mapStr(headers, "mid")
-		if mid != "" && strings.HasPrefix(asString(msg["lwp"]), "/s/") {
-			_ = c.writeJSON(runCtx, conn, map[string]any{
-				"code":    200,
-				"headers": map[string]any{"mid": mid},
-			})
-		}
-		if _, hasBody := msg["body"]; hasBody && c.OnMessage != nil {
-			c.OnMessage(runCtx, msg)
-		}
+	rErr := <-readErrCh
+	if runCtx.Err() != nil {
+		return nil
 	}
+	errMsg = rErr.Error()
+	return rErr
 }
 
 // Stop cleanly closes the active WebSocket connection and stops heartbeats.
@@ -271,6 +414,7 @@ func (c *XianyuLive) Stop() {
 	c.conn = nil
 	c.mu.Unlock()
 
+	c.clearPending()
 	if cancel != nil {
 		cancel()
 	}
@@ -279,23 +423,134 @@ func (c *XianyuLive) Stop() {
 	}
 }
 
+// ListConversationsPagination calls /r/Conversation/listNewestPagination over LWP.
+func (c *XianyuLive) ListConversationsPagination(ctx context.Context, cursorMs int64, limit int) (userConvs []map[string]any, nextCursor int64, hasMore bool, err error) {
+	if cursorMs <= 0 {
+		cursorMs = MaxSafeJSTimestamp
+	}
+	if limit <= 0 {
+		limit = 30
+	}
+	resp, err := c.CallLWP(ctx, "/r/Conversation/listNewestPagination", nil, []any{cursorMs, limit})
+	if err != nil {
+		return nil, 0, false, err
+	}
+	body := asMap(resp["body"])
+	for _, raw := range asSlice(body["userConvs"]) {
+		if m := asMap(raw); m != nil {
+			userConvs = append(userConvs, m)
+		}
+	}
+	hasMore = asBool(body["hasMore"])
+	nextCursor = asInt64(body["nextCursor"])
+	return userConvs, nextCursor, hasMore, nil
+}
+
+// ListUserMessages calls /r/MessageManager/listUserMessages over LWP.
+func (c *XianyuLive) ListUserMessages(ctx context.Context, conversationID string, cursorMs int64, count int) (models []map[string]any, nextCursor int64, hasMore bool, err error) {
+	if cursorMs <= 0 {
+		cursorMs = MaxSafeJSTimestamp
+	}
+	if count <= 0 {
+		count = 30
+	}
+	resp, err := c.CallLWP(ctx, "/r/MessageManager/listUserMessages", nil, []any{
+		ensureGoofishJID(conversationID),
+		false,
+		cursorMs,
+		count,
+		false,
+	})
+	if err != nil {
+		return nil, 0, false, err
+	}
+	body := asMap(resp["body"])
+	for _, raw := range asSlice(body["userMessageModels"]) {
+		if m := asMap(raw); m != nil {
+			models = append(models, m)
+		}
+	}
+	hasMore = asBool(body["hasMore"])
+	nextCursor = asInt64(body["nextCursor"])
+	return models, nextCursor, hasMore, nil
+}
+
+// CreateSingleConversation calls /r/SingleChatConversation/create to get or create a 1:1 conversation ID.
+func (c *XianyuLive) CreateSingleConversation(ctx context.Context, peerUID, itemID, orderNo string) (string, error) {
+	myID := stripGoofishDomain(c.MyID)
+	peerID := stripGoofishDomain(peerUID)
+	if myID == "" || peerID == "" {
+		return "", errors.New("创建单聊会话失败：缺少己方或对方用户 ID")
+	}
+
+	first, second := myID, peerID
+	myNum, err1 := strconv.ParseInt(myID, 10, 64)
+	peerNum, err2 := strconv.ParseInt(peerID, 10, 64)
+	if err1 == nil && err2 == nil {
+		if peerNum < myNum {
+			first, second = peerID, myID
+		}
+	} else if peerID < myID {
+		first, second = peerID, myID
+	}
+
+	resp, err := c.CallLWP(ctx, "/r/SingleChatConversation/create", nil, []any{
+		map[string]any{
+			"pairFirst":  first + "@goofish",
+			"pairSecond": second + "@goofish",
+			"bizType":    "1",
+			"extension": map[string]string{
+				"itemId":  strings.TrimSpace(itemID),
+				"orderId": strings.TrimSpace(orderNo),
+				"source":  "",
+			},
+			"ctx": map[string]string{
+				"appVersion": "1.0",
+				"platform":   "web",
+			},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	body := asMap(resp["body"])
+	cid := firstNonEmpty(
+		mapStr(asMap(body["singleChatConversation"]), "cid"),
+		mapStr(body, "cid"),
+	)
+	cid = stripGoofishDomain(cid)
+	if cid == "" {
+		return "", errors.New("创建单聊会话未返回有效 cid")
+	}
+	return cid, nil
+}
+
 // SendText sends a plain-text chat message over the LWP WebSocket.
 func (c *XianyuLive) SendText(ctx context.Context, conversationID, receiverID, text string) error {
 	msgText := strings.TrimSpace(text)
 	if msgText == "" {
 		return errors.New("消息内容不能为空")
 	}
-	c.mu.Lock()
-	conn := c.conn
-	ok := c.connected && conn != nil && !c.stopped
-	c.mu.Unlock()
-	if !ok {
+	if !c.Connected() {
 		return errors.New("WebSocket 未连接")
 	}
 
-	cid := ensureGoofishJID(conversationID)
-	rid := ensureGoofishJID(receiverID)
-	myJID := ensureGoofishJID(c.MyID)
+	cidRaw := stripGoofishDomain(conversationID)
+	ridRaw := stripGoofishDomain(receiverID)
+	if cidRaw == "" && ridRaw != "" {
+		created, err := c.CreateSingleConversation(ctx, ridRaw, "", "")
+		if err != nil {
+			return fmt.Errorf("缺少会话 conversation_id 且无法创建单聊会话: %w", err)
+		}
+		cidRaw = created
+	}
+	if cidRaw == "" {
+		return errors.New("缺少会话 conversation_id 且无法创建单聊会话")
+	}
+
+	cid := ensureGoofishJID(cidRaw)
+	rid := ensureGoofishJID(ridRaw)
+	myJID := ensureGoofishJID(stripGoofishDomain(c.MyID))
 
 	contentBytes, err := marshalCompactJSON(map[string]any{
 		"contentType": 1,
@@ -305,30 +560,27 @@ func (c *XianyuLive) SendText(ctx context.Context, conversationID, receiverID, t
 		return err
 	}
 	encoded := base64.StdEncoding.EncodeToString(contentBytes)
-	frame := map[string]any{
-		"lwp":     "/r/MessageSend/sendByReceiverScope",
-		"headers": map[string]any{"mid": GenerateMID()},
-		"body": []any{
-			map[string]any{
-				"uuid":                 GenerateUUID(),
-				"cid":                  cid,
-				"conversationType":     1,
-				"content":              map[string]any{"contentType": 101, "custom": map[string]any{"type": 1, "data": encoded}},
-				"redPointPolicy":       0,
-				"extension":            map[string]any{"extJson": "{}"},
-				"ctx":                  map[string]any{"appVersion": "1.0", "platform": "web"},
-				"mtags":                map[string]any{},
-				"msgReadStatusSetting": 1,
-			},
-			map[string]any{
-				"actualReceivers": []string{rid, myJID},
-			},
+	receivers := []string{myJID}
+	if ridRaw != "" {
+		receivers = []string{rid, myJID}
+	}
+	body := []any{
+		map[string]any{
+			"uuid":                 GenerateUUID(),
+			"cid":                  cid,
+			"conversationType":     1,
+			"content":              map[string]any{"contentType": 101, "custom": map[string]any{"type": 1, "data": encoded}},
+			"redPointPolicy":       0,
+			"extension":            map[string]any{"extJson": "{}"},
+			"ctx":                  map[string]any{"appVersion": "1.0", "platform": "web"},
+			"mtags":                map[string]any{},
+			"msgReadStatusSetting": 1,
+		},
+		map[string]any{
+			"actualReceivers": receivers,
 		},
 	}
-	if err := c.writeJSON(ctx, conn, frame); err != nil {
-		c.mu.Lock()
-		c.connected = false
-		c.mu.Unlock()
+	if _, err := c.CallLWP(ctx, "/r/MessageSend/sendByReceiverScope", nil, body); err != nil {
 		return err
 	}
 	return nil
@@ -357,6 +609,10 @@ type ConnectionManager struct {
 	store     *db.Store
 	guard     *RiskGuard
 	onMessage func(ctx context.Context, accountDBID int64, frame map[string]any)
+
+	OnSyncTooLong func(ctx context.Context, accountDBID int64)
+	WSURL         string
+	MTOPOpts      *MTOPOptions
 
 	mu      sync.Mutex
 	clients map[int64]*XianyuLive
@@ -461,15 +717,113 @@ func (m *ConnectionManager) StopAccount(ctx context.Context, accountDBID int64) 
 	m.setStatus(ctx, accountDBID, false, "")
 }
 
-// SendText sends a plain-text chat message through the active WebSocket for accountDBID.
-func (m *ConnectionManager) SendText(ctx context.Context, accountDBID int64, conversationID, receiverID, text string) error {
+// SetOnMessage updates the live WebSocket frame handler callback.
+func (m *ConnectionManager) SetOnMessage(fn func(ctx context.Context, accountDBID int64, frame map[string]any)) {
 	m.mu.Lock()
-	client := m.clients[accountDBID]
+	m.onMessage = fn
 	m.mu.Unlock()
-	if client == nil {
+}
+
+// WithClient executes fn with an active XianyuLive client for accountDBID.
+// Reuses the persistent managed client if connected; otherwise opens an ephemeral LWP connection.
+func (m *ConnectionManager) WithClient(ctx context.Context, accountDBID int64, fn func(ctx context.Context, cli *XianyuLive) error) error {
+	if fn == nil {
+		return nil
+	}
+	m.mu.Lock()
+	existing := m.clients[accountDBID]
+	wsURL := m.WSURL
+	mtopOpts := m.MTOPOpts
+	m.mu.Unlock()
+
+	if existing != nil && existing.Connected() {
+		return fn(ctx, existing)
+	}
+
+	if m.store == nil || m.store.DB == nil {
 		return errors.New("账号 WebSocket 未连接")
 	}
-	return client.SendText(ctx, conversationID, receiverID, text)
+	var acctID, cookie string
+	err := m.store.DB.QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accountDBID).
+		Scan(&acctID, &cookie)
+	if err != nil {
+		return fmt.Errorf("加载账号失败: %w", err)
+	}
+	if strings.TrimSpace(cookie) == "" {
+		return errors.New("账号未配置 Cookie")
+	}
+
+	cli, err := NewXianyuLive(acctID, cookie)
+	if err != nil {
+		return err
+	}
+	if wsURL != "" {
+		cli.WSURL = wsURL
+	}
+	if mtopOpts != nil {
+		cli.MTOPOpts = mtopOpts
+	}
+	cli.OnCookieUpdate = MakeCookieUpdater(m.store, accountDBID)
+
+	readyCh := make(chan struct{})
+	var readyOnce sync.Once
+	cli.OnStatusChange = func(_ context.Context, connected bool, _ string) {
+		if connected {
+			readyOnce.Do(func() { close(readyCh) })
+		}
+	}
+
+	ephCtx, ephCancel := context.WithCancel(ctx)
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- cli.Run(ephCtx)
+	}()
+	defer func() {
+		cli.Stop()
+		ephCancel()
+		<-runErrCh
+	}()
+
+	connectTimeout := 15 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 && rem < connectTimeout {
+			connectTimeout = rem
+		}
+	}
+	timer := time.NewTimer(connectTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-readyCh:
+		return fn(ctx, cli)
+	case rErr := <-runErrCh:
+		if rErr != nil {
+			return rErr
+		}
+		return errors.New("临时 LWP 连接已提前关闭")
+	case <-timer.C:
+		return errors.New("临时 LWP 连接超时")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CreateSingleConversation gets or creates a 1:1 Goofish conversation ID via LWP.
+func (m *ConnectionManager) CreateSingleConversation(ctx context.Context, accountDBID int64, peerUID, itemID, orderNo string) (string, error) {
+	var cid string
+	err := m.WithClient(ctx, accountDBID, func(cctx context.Context, cli *XianyuLive) error {
+		var cErr error
+		cid, cErr = cli.CreateSingleConversation(cctx, peerUID, itemID, orderNo)
+		return cErr
+	})
+	return cid, err
+}
+
+// SendText sends a plain-text chat message through the active WebSocket (or ephemeral LWP connection) for accountDBID.
+func (m *ConnectionManager) SendText(ctx context.Context, accountDBID int64, conversationID, receiverID, text string) error {
+	return m.WithClient(ctx, accountDBID, func(cctx context.Context, cli *XianyuLive) error {
+		return cli.SendText(cctx, conversationID, receiverID, text)
+	})
 }
 
 func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
@@ -499,17 +853,36 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 			sleepWithCtx(ctx, 60*time.Second)
 			continue
 		}
+		m.mu.Lock()
+		if m.WSURL != "" {
+			client.WSURL = m.WSURL
+		}
+		if m.MTOPOpts != nil {
+			client.MTOPOpts = m.MTOPOpts
+		}
+		m.mu.Unlock()
 		client.OnCookieUpdate = MakeCookieUpdater(m.store, accountDBID)
 		client.OnStatusChange = func(cbCtx context.Context, connected bool, errMsg string) {
 			m.setStatus(cbCtx, accountDBID, connected, errMsg)
+		}
+		client.OnSyncTooLong = func(cbCtx context.Context) {
+			m.mu.Lock()
+			cb := m.OnSyncTooLong
+			m.mu.Unlock()
+			if cb != nil {
+				cb(cbCtx, accountDBID)
+			}
 		}
 		client.OnMessage = func(cbCtx context.Context, frame map[string]any) {
 			if m.store != nil && m.store.DB != nil {
 				nowStr := db.FormatUTCTime(db.NowUTC())
 				_, _ = m.store.DB.ExecContext(cbCtx, `UPDATE accounts SET last_seen_at = ? WHERE id = ?`, nowStr, accountDBID)
 			}
-			if m.onMessage != nil {
-				m.onMessage(cbCtx, accountDBID, frame)
+			m.mu.Lock()
+			cb := m.onMessage
+			m.mu.Unlock()
+			if cb != nil {
+				cb(cbCtx, accountDBID, frame)
 			}
 		}
 

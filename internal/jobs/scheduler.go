@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ type Scheduler struct {
 	Watchdog   *watchdog.Watchdog
 	RiskGuard  *xianyu.RiskGuard
 	NotifySvc  *notify.Service
+	ConnMgr    *xianyu.ConnectionManager
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -38,6 +40,7 @@ func NewScheduler(
 	wd *watchdog.Watchdog,
 	riskGuard *xianyu.RiskGuard,
 	notifySvc *notify.Service,
+	connMgr *xianyu.ConnectionManager,
 ) *Scheduler {
 	return &Scheduler{
 		Cfg:        cfg,
@@ -46,6 +49,7 @@ func NewScheduler(
 		Watchdog:   wd,
 		RiskGuard:  riskGuard,
 		NotifySvc:  notifySvc,
+		ConnMgr:    connMgr,
 	}
 }
 
@@ -65,16 +69,36 @@ func (s *Scheduler) Start(ctx context.Context) {
 		pollSec = 45
 	}
 
+	// 0. Initial startup sync 5 seconds after boot (orders + incremental chats)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-runCtx.Done():
+			return
+		case <-timer.C:
+			initCtx, c := context.WithTimeout(runCtx, 90*time.Second)
+			s.pollOrdersTick(initCtx)
+			s.syncChatsTick(initCtx)
+			c()
+		}
+	}()
+
 	// 1. Read-only order poll + optional auto-fulfill when automation_enabled=true
 	s.spawnLoop(runCtx, time.Duration(pollSec)*time.Second, s.pollOrdersTick)
 
-	// 2. Low-frequency read-only item sync (every 10 minutes)
+	// 2. Incremental App/IM chat sync (every 2 minutes)
+	s.spawnLoop(runCtx, 2*time.Minute, s.syncChatsTick)
+
+	// 3. Low-frequency read-only item sync (every 10 minutes)
 	s.spawnLoop(runCtx, 10*time.Minute, s.syncItemsTick)
 
-	// 3. Upstream Watchdog loop (every 5 minutes when automation_enabled=true)
+	// 4. Upstream Watchdog loop (every 5 minutes when automation_enabled=true)
 	s.spawnLoop(runCtx, 5*time.Minute, s.watchdogTick)
 
-	// 4. Maintenance loop: polish / auto-rate / scheduled drafts (every 5 minutes when automation_enabled=true)
+	// 5. Maintenance loop: polish / auto-rate / scheduled drafts (every 5 minutes when automation_enabled=true)
 	s.spawnLoop(runCtx, 5*time.Minute, s.maintenanceTick)
 }
 
@@ -119,34 +143,132 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	defer rows.Close()
+	type acctRow struct {
+		id           int64
+		cookie       string
+		autoDelivery bool
+	}
+	var accts []acctRow
+	for rows.Next() {
+		var a acctRow
+		if rows.Scan(&a.id, &a.cookie, &a.autoDelivery) == nil {
+			accts = append(accts, a)
+		}
+	}
+	_ = rows.Close()
 
+	for _, a := range accts {
+		if s.RiskGuard != nil {
+			if open, _ := s.RiskGuard.IsCircuitOpen(a.id); open {
+				continue
+			}
+		}
+
+		// Collect active knownOrderNos for C2C fallback hydration.
+		var knownNos []string
+		if kRows, kErr := s.Store.DB.QueryContext(ctx, `
+			SELECT order_no FROM orders
+			WHERE account_id = ? AND LOWER(status) IN ('pending_pay', 'paid', 'shipped', 'refunding')
+			ORDER BY id DESC LIMIT 30
+		`, a.id); kErr == nil {
+			for kRows.Next() {
+				var ono string
+				if kRows.Scan(&ono) == nil && strings.TrimSpace(ono) != "" {
+					knownNos = append(knownNos, ono)
+				}
+			}
+			_ = kRows.Close()
+		}
+
+		pageRes := xianyu.ListSellerOrders(ctx, a.cookie, 1, 20, knownNos, &xianyu.MTOPOptions{
+			OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, a.id),
+		})
+		for _, node := range pageRes.Orders {
+			var prevStatus string
+			_ = s.Store.DB.QueryRowContext(ctx, `SELECT LOWER(status) FROM orders WHERE order_no = ?`, node.OrderNo).Scan(&prevStatus)
+
+			ord, _, err := xianyu.UpsertSyncedOrder(ctx, s.Store, a.id, node, "live", false)
+			if err != nil || ord == nil {
+				continue
+			}
+			if prevStatus != "refunding" && ord.Status == "refunding" && s.NotifySvc != nil {
+				s.NotifySvc.Send(ctx, "order_refunding", "买家申请退款告警",
+					fmt.Sprintf("订单 `%s`（%s，¥%.2f）已进入退款中状态，请及时处理或导出举证包。", ord.OrderNo, ord.ItemTitle, ord.Amount), false)
+			}
+			// Active mutation ONLY when automation_enabled=true AND account auto_delivery=true
+			if autoEnabled && a.autoDelivery && s.FulfillSvc != nil && xianyu.ShouldTriggerAutoFulfill(ord) {
+				if _, fErr := s.FulfillSvc.Fulfill(ctx, ord.ID, fulfillment.FulfillOptions{}); fErr != nil {
+					log.Printf("[scheduler] auto-fulfill order %s failed: %v", ord.OrderNo, fErr)
+				}
+			}
+		}
+
+		// Sweep local DB for unfulfilled live paid orders within last 24h (2m cooldown on failed).
+		if autoEnabled && a.autoDelivery && s.FulfillSvc != nil {
+			cutoff24h := db.FormatUTCTime(db.NowUTC().Add(-24 * time.Hour))
+			cutoff2m := db.FormatUTCTime(db.NowUTC().Add(-2 * time.Minute))
+			sRows, sErr := s.Store.DB.QueryContext(ctx, `
+				SELECT o.id, o.order_no
+				FROM orders o
+				LEFT JOIN fulfillments f ON f.order_id = o.id
+				WHERE o.account_id = ?
+				  AND LOWER(o.status) = 'paid'
+				  AND o.is_history = 0
+				  AND LOWER(COALESCE(o.source, '')) != 'history'
+				  AND COALESCE(o.paid_at, o.created_at) >= ?
+				  AND (f.id IS NULL OR (f.status = 'failed' AND f.updated_at <= ?))
+				ORDER BY o.id ASC
+				LIMIT 10
+			`, a.id, cutoff24h, cutoff2m)
+			if sErr == nil {
+				var pendingIDs []int64
+				var pendingNos []string
+				for sRows.Next() {
+					var oid int64
+					var ono string
+					if sRows.Scan(&oid, &ono) == nil {
+						pendingIDs = append(pendingIDs, oid)
+						pendingNos = append(pendingNos, ono)
+					}
+				}
+				_ = sRows.Close()
+				for idx, oid := range pendingIDs {
+					if _, fErr := s.FulfillSvc.Fulfill(ctx, oid, fulfillment.FulfillOptions{}); fErr != nil {
+						log.Printf("[scheduler] sweep auto-fulfill order %s failed: %v", pendingNos[idx], fErr)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *Scheduler) syncChatsTick(ctx context.Context) {
+	if s.ConnMgr == nil {
+		return
+	}
+	rows, err := s.Store.DB.QueryContext(ctx, `
+		SELECT id FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''
+	`)
+	if err != nil {
+		return
+	}
+	var ids []int64
 	for rows.Next() {
 		var accID int64
-		var cookie string
-		var autoDelivery bool
-		if rows.Scan(&accID, &cookie, &autoDelivery) != nil {
-			continue
+		if rows.Scan(&accID) == nil {
+			ids = append(ids, accID)
 		}
+	}
+	_ = rows.Close()
+
+	for _, accID := range ids {
 		if s.RiskGuard != nil {
 			if open, _ := s.RiskGuard.IsCircuitOpen(accID); open {
 				continue
 			}
 		}
-		pageRes := xianyu.ListSellerOrders(ctx, cookie, 1, 20, nil, &xianyu.MTOPOptions{
-			OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
-		})
-		for _, node := range pageRes.Orders {
-			ord, _, err := xianyu.UpsertSyncedOrder(ctx, s.Store, accID, node, "live", false)
-			if err != nil || ord == nil {
-				continue
-			}
-			// Active mutation ONLY when automation_enabled=true AND account auto_delivery=true
-			if autoEnabled && autoDelivery && s.FulfillSvc != nil && xianyu.ShouldTriggerAutoFulfill(ord) {
-				if _, fErr := s.FulfillSvc.Fulfill(ctx, ord.ID, fulfillment.FulfillOptions{}); fErr != nil {
-					log.Printf("[scheduler] auto-fulfill order %s failed: %v", ord.OrderNo, fErr)
-				}
-			}
+		if _, _, err := xianyu.SyncAccountChats(ctx, s.Store, s.ConnMgr, s.RiskGuard, accID, "incremental"); err != nil {
+			log.Printf("[scheduler] incremental chat sync account=%d error: %v", accID, err)
 		}
 	}
 }

@@ -92,39 +92,41 @@ func runServer() {
 		notifySvc.Send(c, event, title, md, false)
 	})
 
-	connMgr := xianyu.NewConnectionManager(store, riskGuard, func(c context.Context, accountDBID int64, frame map[string]any) {
-		ev := xianyu.ExtractChatEvent(frame)
-		if ev == nil || strings.TrimSpace(ev.Content) == "" {
-			return
-		}
-		_, _ = xianyu.UpsertChatMessage(c, store, accountDBID, xianyu.NormalizedMessage{
-			ExternalID: ev.ExternalID,
-			SessionID:  ev.ConversationID,
-			SenderID:   ev.SenderID,
-			SenderNick: ev.BuyerName,
-			ItemID:     ev.ItemID,
-			OrderNo:    ev.OrderID,
-			Direction:  "in",
-			Content:    ev.Content,
-			Type:       "text",
-		}, "live")
-	})
+	connMgr := xianyu.NewConnectionManager(store, riskGuard, nil)
 
 	webFS, err := xyhub.WebDistFS()
 	if err != nil {
 		log.Printf("[xyhub] warn: embedded web/dist unavailable: %v", err)
 	}
 
-	// Build API server first so FulfillSvc is wired cleanly, then attach MCP handler.
+	// Build API server first so FulfillSvc is wired cleanly, then attach MCP handler & WS callbacks.
 	srv := api.NewServer(cfg, store, &api.Options{
 		WebFS:     webFS,
 		ConnMgr:   connMgr,
 		RiskGuard: riskGuard,
 		NotifySvc: notifySvc,
 	})
+	connMgr.SetOnMessage(srv.HandleLiveWSFrame)
+	connMgr.OnSyncTooLong = func(_ context.Context, accountDBID int64) {
+		srv.TriggerIncrementalChatSync(accountDBID)
+		go func(accID int64) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			var cookie string
+			if err := store.DB.QueryRowContext(bgCtx, `SELECT cookie FROM accounts WHERE id = ?`, accID).Scan(&cookie); err != nil || strings.TrimSpace(cookie) == "" {
+				return
+			}
+			pageRes := xianyu.ListSellerOrders(bgCtx, cookie, 1, 20, nil, &xianyu.MTOPOptions{
+				OnCookieUpdate: xianyu.MakeCookieUpdater(store, accID),
+			})
+			for _, node := range pageRes.Orders {
+				_, _, _ = xianyu.UpsertSyncedOrder(bgCtx, store, accID, node, "live", false)
+			}
+		}(accountDBID)
+	}
 	srv.MCPHandler = mcp.NewHandler(cfg, store, srv.FulfillSvc, connMgr, riskGuard)
 
-	scheduler := jobs.NewScheduler(cfg, store, srv.FulfillSvc, srv.Watchdog, riskGuard, notifySvc)
+	scheduler := jobs.NewScheduler(cfg, store, srv.FulfillSvc, srv.Watchdog, riskGuard, notifySvc, connMgr)
 	scheduler.Start(ctx)
 	defer scheduler.Stop()
 

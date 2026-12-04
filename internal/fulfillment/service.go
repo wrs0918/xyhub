@@ -38,11 +38,13 @@ type FulfillOptions struct {
 // Service orchestrates idempotent, per-order-locked fulfillment across text, stock,
 // supplier, and webhook delivery modes.
 type Service struct {
-	Store           *db.Store
-	SendMessage     SendMessageFn
-	ConfirmShipment ConfirmShipmentFn
-	Notify          NotifyFn
-	SupplierOpts    []suppliers.BuildOption
+	Store               *db.Store
+	SendMessage         SendMessageFn
+	ConfirmShipment     ConfirmShipmentFn
+	Notify              NotifyFn
+	ResolveProduct      func(ctx context.Context, order *db.Order) (*int64, error)
+	ResolveConversation func(ctx context.Context, account *db.Account, order *db.Order) (string, error)
+	SupplierOpts        []suppliers.BuildOption
 
 	locksMu sync.Mutex
 	locks   map[int64]*sync.Mutex
@@ -75,7 +77,7 @@ var (
 	}
 	shippableOrderStatuses = map[string]bool{
 		"paid": true, "pending_ship": true, "待发货": true,
-		"买家已付款": true, "已付款": true, "shipped": true,
+		"买家已付款": true, "已付款": true,
 	}
 )
 
@@ -177,14 +179,28 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 	if !opts.BypassSwitches && (!account.Enabled || !account.AutoDelivery) {
 		return nil, fmt.Errorf("账号未启用或未开启自动发货开关")
 	}
-	if !opts.BypassSwitches && (order.IsHistory || order.Source == "history") {
+	if !opts.BypassSwitches && (order.IsHistory || strings.EqualFold(strings.TrimSpace(order.Source), "history")) {
 		return nil, fmt.Errorf("历史导入订单仅作归档展示，禁止自动触发发货")
 	}
-	if blockedOrderStatuses[strings.ToLower(order.Status)] || !shippableOrderStatuses[strings.ToLower(order.Status)] || order.PaidAt == nil {
-		return nil, fmt.Errorf("订单未确认付款或处于退款/关闭状态，已严格拦截")
+	statusLower := strings.ToLower(strings.TrimSpace(order.Status))
+	allowShippedRetry := statusLower == "shipped" && opts.ForceRetry && (rec == nil || rec.Status != "delivered")
+	if blockedOrderStatuses[statusLower] || (!shippableOrderStatuses[statusLower] && !allowShippedRetry) {
+		return nil, fmt.Errorf("订单未确认付款或处于已发货/退款/关闭状态，已严格拦截")
+	}
+	if order.PaidAt == nil {
+		nowUTC := db.NowUTC()
+		order.PaidAt = &nowUTC
+		nowStr := db.FormatUTCTime(nowUTC)
+		_, _ = s.Store.DB.ExecContext(ctx, `UPDATE orders SET paid_at = COALESCE(paid_at, ?), updated_at = ? WHERE id = ?`, nowStr, nowStr, order.ID)
 	}
 	if order.Quantity != 1 {
 		return nil, fmt.Errorf("多件订单（quantity != 1）请人工核对处理")
+	}
+	if order.ProductID == nil && s.ResolveProduct != nil {
+		if resolvedPID, rErr := s.ResolveProduct(ctx, order); rErr == nil && resolvedPID != nil && *resolvedPID > 0 {
+			order.ProductID = resolvedPID
+			_, _ = s.Store.DB.ExecContext(ctx, `UPDATE orders SET product_id = ?, updated_at = ? WHERE id = ?`, *resolvedPID, db.FormatUTCTime(db.NowUTC()), order.ID)
+		}
 	}
 	if order.ProductID == nil {
 		return nil, fmt.Errorf("订单未绑定有效的自动发货商品规则")
@@ -318,12 +334,48 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 	// Step 2: Deliver to buyer (Xianyu IM + ConfirmShipment) unless skipped or non-Xianyu channel.
 	isXianyu := order.Channel == "" || strings.EqualFold(order.Channel, "xianyu")
 	if isXianyu && !opts.SkipPlatformDelivery {
+		if strings.TrimSpace(order.ConversationID) == "" && s.ResolveConversation != nil {
+			if resolvedCID, rErr := s.ResolveConversation(ctx, account, order); rErr == nil && strings.TrimSpace(resolvedCID) != "" {
+				order.ConversationID = strings.TrimSpace(resolvedCID)
+				_, _ = s.Store.DB.ExecContext(ctx, `UPDATE orders SET conversation_id = ?, updated_at = ? WHERE id = ?`, order.ConversationID, db.FormatUTCTime(db.NowUTC()), order.ID)
+			}
+		}
+
 		jitterEnabled := s.isJitterEnabled(ctx)
 		outboundText := ApplyJitter(renderedText, order.OrderNo, time.Now().UTC(), jitterEnabled)
 
 		if s.SendMessage != nil {
 			if err := s.SendMessage(ctx, account.ID, order.ConversationID, order.BuyerID, outboundText); err != nil {
 				return s.failFulfillment(ctx, rec, fmt.Sprintf("站内发货消息发送失败: %v", err))
+			}
+			// Persist outbound fulfillment message and update chat_conversations.
+			sentAt := db.FormatUTCTime(db.NowUTC())
+			extID := fmt.Sprintf("fulfill-%d", order.ID)
+			_, _ = s.Store.DB.ExecContext(ctx, `
+				INSERT OR IGNORE INTO messages
+				(account_id, external_id, conversation_id, sender_id, sender_nick, buyer_name, item_id, direction, content, handled, created_at, msg_type, source)
+				VALUES (?, ?, ?, ?, ?, ?, ?, 'out', ?, 1, ?, 'text', 'auto')
+			`, account.ID, extID, order.ConversationID, account.AccountID, account.Nickname, order.BuyerNick, order.ItemID, outboundText, sentAt)
+			if strings.TrimSpace(order.ConversationID) != "" {
+				_, _ = s.Store.DB.ExecContext(ctx, `
+					INSERT INTO chat_conversations
+					(account_id, conversation_id, role, buyer_id, buyer_nick, item_id, item_title,
+					 last_message, last_message_at, last_message_direction, order_no, unread_count, message_count, created_at, updated_at)
+					VALUES (?, ?, 'seller', ?, ?, ?, ?, ?, ?, 'out', ?, 0, 1, ?, ?)
+					ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+						buyer_id = CASE WHEN excluded.buyer_id != '' THEN excluded.buyer_id ELSE chat_conversations.buyer_id END,
+						buyer_nick = CASE WHEN excluded.buyer_nick != '' THEN excluded.buyer_nick ELSE chat_conversations.buyer_nick END,
+						item_id = CASE WHEN excluded.item_id != '' THEN excluded.item_id ELSE chat_conversations.item_id END,
+						item_title = CASE WHEN excluded.item_title != '' THEN excluded.item_title ELSE chat_conversations.item_title END,
+						last_message = excluded.last_message,
+						last_message_at = excluded.last_message_at,
+						last_message_direction = 'out',
+						order_no = CASE WHEN excluded.order_no != '' THEN excluded.order_no ELSE chat_conversations.order_no END,
+						unread_count = 0,
+						message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
+						updated_at = excluded.updated_at
+				`, account.ID, order.ConversationID, order.BuyerID, order.BuyerNick, order.ItemID, order.ItemTitle,
+					outboundText, sentAt, order.OrderNo, sentAt, sentAt, account.ID, order.ConversationID)
 			}
 		}
 		if s.ConfirmShipment != nil && !rec.ShipConfirmed {

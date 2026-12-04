@@ -136,6 +136,44 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 			return nil
 		}
 	}
+	if fulfillSvc.ResolveProduct == nil {
+		fulfillSvc.ResolveProduct = func(ctx context.Context, order *db.Order) (*int64, error) {
+			if order == nil {
+				return nil, nil
+			}
+			return xianyu.MatchProductIDForItem(ctx, store, order.AccountID, order.ItemID, order.ItemTitle), nil
+		}
+	}
+	if fulfillSvc.ResolveConversation == nil {
+		fulfillSvc.ResolveConversation = func(ctx context.Context, account *db.Account, order *db.Order) (string, error) {
+			if order == nil || store == nil || store.DB == nil {
+				return "", nil
+			}
+			var cid string
+			if order.OrderNo != "" {
+				if err := store.DB.QueryRowContext(ctx, `
+					SELECT conversation_id FROM chat_conversations
+					WHERE account_id = ? AND order_no = ? AND TRIM(conversation_id) != ''
+					ORDER BY id DESC LIMIT 1
+				`, order.AccountID, order.OrderNo).Scan(&cid); err == nil && strings.TrimSpace(cid) != "" {
+					return strings.TrimSpace(cid), nil
+				}
+			}
+			if order.BuyerID != "" {
+				if err := store.DB.QueryRowContext(ctx, `
+					SELECT conversation_id FROM chat_conversations
+					WHERE account_id = ? AND buyer_id = ? AND TRIM(conversation_id) != ''
+					ORDER BY last_message_at DESC, id DESC LIMIT 1
+				`, order.AccountID, order.BuyerID).Scan(&cid); err == nil && strings.TrimSpace(cid) != "" {
+					return strings.TrimSpace(cid), nil
+				}
+			}
+			if s.ConnMgr != nil && order.BuyerID != "" {
+				return s.ConnMgr.CreateSingleConversation(ctx, order.AccountID, order.BuyerID, order.ItemID, order.OrderNo)
+			}
+			return "", nil
+		}
+	}
 
 	s.Watchdog = &watchdog.Watchdog{
 		Store:        store,

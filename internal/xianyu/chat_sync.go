@@ -18,9 +18,11 @@ import (
 )
 
 const (
-	IMSessionSyncAPI = "mtop.taobao.idlemessage.pc.session.sync"
-	IMMessageSyncAPI = "mtop.taobao.idlemessage.pc.message.sync"
-	IMLoginUserAPI   = "mtop.taobao.idlemessage.pc.loginuser.get"
+	IMSessionSyncAPI   = "mtop.taobao.idlemessage.pc.session.sync"
+	IMMessageSyncAPI   = "mtop.taobao.idlemessage.pc.message.sync"
+	IMLoginUserAPI     = "mtop.taobao.idlemessage.pc.loginuser.get"
+	IMUserQueryPCAPI   = "mtop.taobao.idlemessage.pc.user.query"
+	IMUserQueryBaseAPI = "mtop.taobao.idlemessage.user.query"
 
 	CTText        = 1
 	CTImage       = 2
@@ -61,21 +63,23 @@ var (
 	}
 )
 
-// NormalizedSession represents a Goofish IM conversation from pc.session.sync v3.0.
+// NormalizedSession represents a Goofish IM conversation from IMPaas LWP or pc.session.sync v3.0.
 type NormalizedSession struct {
-	ConversationID string     `json:"conversation_id"`
-	Role           string     `json:"role"` // seller | buyer
-	PeerID         string     `json:"peer_id"`
-	PeerNick       string     `json:"peer_nick"`
-	PeerAvatar     string     `json:"peer_avatar"`
-	ItemID         string     `json:"item_id"`
-	ItemTitle      string     `json:"item_title"`
-	ItemImage      string     `json:"item_image"`
-	LastMessage    string     `json:"last_message"`
-	LastMessageAt  *time.Time `json:"last_message_at"`
-	Unread         int        `json:"unread"`
-	Version        int64      `json:"version"`
-	SortIndex      int64      `json:"sort_index"`
+	ConversationID       string     `json:"conversation_id"`
+	Role                 string     `json:"role"` // seller | buyer | ""
+	PeerID               string     `json:"peer_id"`
+	PeerNick             string     `json:"peer_nick"`
+	PeerAvatar           string     `json:"peer_avatar"`
+	ItemID               string     `json:"item_id"`
+	ItemTitle            string     `json:"item_title"`
+	ItemImage            string     `json:"item_image"`
+	LastMessage          string     `json:"last_message"`
+	LastMessageAt        *time.Time `json:"last_message_at"`
+	LastMessageDirection string     `json:"last_message_direction"`
+	OrderNo              string     `json:"order_no"`
+	Unread               int        `json:"unread"`
+	Version              int64      `json:"version"`
+	SortIndex            int64      `json:"sort_index"`
 }
 
 // NormalizedMessage represents a Goofish IM message from pc.message.sync v1.0.
@@ -126,12 +130,23 @@ type LiveChatEvent struct {
 	ExternalID     string   `json:"external_id"`
 	ConversationID string   `json:"conversation_id"`
 	SenderID       string   `json:"sender_id"`
+	Receivers      []string `json:"receivers"`
 	BuyerName      string   `json:"buyer_name"`
 	ItemID         string   `json:"item_id"`
 	Content        string   `json:"content"`
+	MsgType        string   `json:"msg_type"`
 	OrderID        string   `json:"order_id"`
 	IsPaidEvent    bool     `json:"is_paid_event"`
 	AmountCNY      *float64 `json:"amount_cny"`
+}
+
+// stripGoofishDomain strips any "@goofish" (or "@...") JID suffix and trims whitespace.
+func stripGoofishDomain(id string) string {
+	s := strings.TrimSpace(id)
+	if idx := strings.IndexByte(s, '@'); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
 }
 
 // MSToTime converts an epoch millisecond (or second) timestamp to *time.Time in UTC.
@@ -419,6 +434,367 @@ func NormalizeMessage(raw map[string]any, myIDs map[string]bool, role, peerID st
 	}
 }
 
+// NormalizeIMPaasConversation normalizes one IMPaas LWP userConv entry into NormalizedSession.
+func NormalizeIMPaasConversation(entry map[string]any, myUID string) *NormalizedSession {
+	if entry == nil {
+		return nil
+	}
+	uc := asMap(entry["singleChatUserConversation"])
+	if uc == nil {
+		uc = entry
+	}
+	sc := asMap(uc["singleChatConversation"])
+	if sc == nil {
+		sc = uc
+	}
+	cid := stripGoofishDomain(firstNonEmpty(mapStr(sc, "cid"), mapStr(uc, "cid")))
+	if cid == "" {
+		return nil
+	}
+	bizType := firstNonEmpty(mapStr(sc, "bizType"), mapStr(uc, "bizType"))
+	if bizType == "3" {
+		return nil
+	}
+
+	myClean := stripGoofishDomain(myUID)
+	pairFirst := stripGoofishDomain(mapStr(sc, "pairFirst"))
+	pairSecond := stripGoofishDomain(mapStr(sc, "pairSecond"))
+	peerID := ""
+	if myClean != "" {
+		if pairFirst == myClean && pairSecond != "" {
+			peerID = pairSecond
+		} else if pairSecond == myClean && pairFirst != "" {
+			peerID = pairFirst
+		}
+	}
+	if peerID == "" {
+		if pairFirst != "" && pairFirst != myClean {
+			peerID = pairFirst
+		} else if pairSecond != "" && pairSecond != myClean {
+			peerID = pairSecond
+		}
+	}
+	if peerID == "" {
+		return nil
+	}
+
+	ext := asMap(sc["extension"])
+	if ext == nil {
+		ext = asMap(uc["extension"])
+	}
+	itemID := firstNonEmpty(mapStr(ext, "itemId"), mapStr(ext, "item_id"))
+	itemTitle := firstNonEmpty(mapStr(ext, "itemTitle"), mapStr(ext, "title"))
+	itemImage := firstNonEmpty(mapStr(ext, "itemMainPic"), mapStr(ext, "itemPic"), mapStr(ext, "mainPic"))
+	itemSeller := stripGoofishDomain(firstNonEmpty(mapStr(ext, "itemSellerId"), mapStr(ext, "ownerUserId"), mapStr(ext, "sellerId")))
+
+	role := ""
+	if itemSeller != "" && myClean != "" {
+		if itemSeller == myClean {
+			role = "seller"
+		} else {
+			role = "buyer"
+		}
+	}
+
+	unread := asInt(uc["redPoint"])
+	if unread < 0 {
+		unread = 0
+	}
+	lastMS := asInt64(firstNonNil(uc["last_message_time"], uc["lastMessageTime"], uc["modifyTime"], sc["modifyTime"]))
+	lastAt := MSToTime(lastMS)
+	version := asInt64(asMap(uc["conversationVersion"])["convVersion"])
+	if version == 0 {
+		version = asInt64(asMap(sc["conversationVersion"])["convVersion"])
+	}
+
+	out := &NormalizedSession{
+		ConversationID: cid,
+		Role:           role,
+		PeerID:         peerID,
+		ItemID:         itemID,
+		ItemTitle:      itemTitle,
+		ItemImage:      itemImage,
+		LastMessageAt:  lastAt,
+		Unread:         unread,
+		Version:        version,
+		SortIndex:      lastMS,
+	}
+
+	lastMsgRaw := asMap(uc["lastMessage"])
+	if lastMsgRaw == nil {
+		lastMsgRaw = asMap(entry["lastMessage"])
+	}
+	if lastMsgRaw != nil {
+		if lm := NormalizeIMPaasMessage(lastMsgRaw, myClean); lm != nil {
+			out.LastMessage = lm.Content
+			out.LastMessageDirection = lm.Direction
+			if lm.OrderNo != "" {
+				out.OrderNo = lm.OrderNo
+			}
+			if out.ItemID == "" && lm.ItemID != "" {
+				out.ItemID = lm.ItemID
+			}
+			if out.LastMessageAt == nil && lm.CreatedAt != nil {
+				out.LastMessageAt = lm.CreatedAt
+			}
+			if out.SortIndex == 0 && lm.TimestampMS > 0 {
+				out.SortIndex = lm.TimestampMS
+			}
+		}
+	}
+	return out
+}
+
+// NormalizeIMPaasMessage normalizes one IMPaas LWP userMessageModel into NormalizedMessage.
+func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessage {
+	if rawUM == nil {
+		return nil
+	}
+	msg := asMap(rawUM["message"])
+	if msg == nil {
+		msg = rawUM
+	}
+	ext := asMap(msg["extension"])
+	extJSON := parseJSONMap(ext["extJson"])
+	if mapStr(extJSON, "msgArg1") == "MsgTips" {
+		return nil
+	}
+
+	cid := stripGoofishDomain(firstNonEmpty(mapStr(msg, "cid"), mapStr(rawUM, "cid")))
+	senderID := stripGoofishDomain(firstNonEmpty(
+		mapStr(asMap(msg["sender"]), "uid"),
+		mapStr(msg, "senderId"),
+		mapStr(msg, "senderUserId"),
+	))
+	myClean := stripGoofishDomain(myUID)
+	isMe := myClean != "" && senderID != "" && senderID == myClean
+
+	tsMS := asInt64(firstNonNil(msg["createAt"], rawUM["createAt"], msg["timeStamp"]))
+	version := asInt64(asMap(rawUM["conversationVersion"])["convVersion"])
+	if version == 0 {
+		version = asInt64(asMap(msg["conversationVersion"])["convVersion"])
+	}
+
+	externalID := firstNonEmpty(
+		mapStr(msg, "messageId"),
+		mapStr(rawUM, "messageId"),
+		mapStr(extJSON, "messageId"),
+		mapStr(msg, "uuid"),
+	)
+	if externalID == "" && cid != "" && tsMS > 0 {
+		externalID = fmt.Sprintf("im-%s-%d", cid, tsMS)
+	}
+	if externalID == "" {
+		return nil
+	}
+
+	msgStatus := asInt(firstNonNil(rawUM["msgStatus"], msg["msgStatus"]))
+	payload := make(map[string]any)
+	text := ""
+	msgType := "unknown"
+	ct := -1
+	orderNo := ""
+	itemID := ""
+
+	if msgStatus == 2 {
+		msgType = "withdraw"
+		ct = CTWithdraw
+		text = "[撤回了一条消息]"
+	} else {
+		content := asMap(msg["content"])
+		if content != nil && content["contentType"] != nil {
+			ct = asInt(content["contentType"])
+		}
+		effectiveContent := content
+		if ct == 101 && content != nil {
+			if customData := asMap(content["custom"])["data"]; customData != nil {
+				if decoded := decodeContentBlob(customData); len(decoded) > 0 {
+					if nested := asMap(decoded["content"]); nested != nil {
+						effectiveContent = nested
+					} else {
+						effectiveContent = decoded
+					}
+					if effectiveContent["contentType"] != nil {
+						ct = asInt(effectiveContent["contentType"])
+					}
+				}
+			}
+		}
+
+		if effectiveContent != nil {
+			switch ct {
+			case CTText:
+				msgType = "text"
+				text = mapStr(asMap(effectiveContent["text"]), "text")
+			case CTImage:
+				msgType = "image"
+				pics := asSlice(asMap(effectiveContent["image"])["pics"])
+				var urls []string
+				for i, p := range pics {
+					if pm := asMap(p); pm != nil {
+						if u := mapStr(pm, "url"); u != "" {
+							urls = append(urls, u)
+						}
+						if i == 0 {
+							payload["width"] = pm["width"]
+							payload["height"] = pm["height"]
+						}
+					}
+				}
+				payload["urls"] = urls
+				text = "[图片]"
+			case CTVideo:
+				msgType = "video"
+				vid := asMap(effectiveContent["video"])
+				var urls []string
+				if u := mapStr(vid, "url"); u != "" {
+					urls = append(urls, u)
+				}
+				payload["urls"] = urls
+				payload["snapshot"] = mapStr(vid, "snapshot")
+				payload["duration"] = vid["duration"]
+				text = "[视频]"
+			case CTTextCard:
+				msgType = "card"
+				card := asMap(effectiveContent["textCard"])
+				title := StripHTML(mapStr(card, "title"))
+				body := StripHTML(mapStr(card, "content"))
+				text = strings.TrimSpace(title + " " + body)
+				payload["title"] = title
+				payload["desc"] = body
+				col := &cardCollected{}
+				collectCard(card, col)
+				payload["url"] = col.url
+				orderNo = col.orderNo
+				itemID = col.itemID
+			case CTTip:
+				msgType = "tip"
+				text = StripHTML(mapStr(asMap(effectiveContent["tip"]), "tip"))
+			case CTTransfer:
+				msgType = "transfer"
+				tr := asMap(effectiveContent["transfer"])
+				title := StripHTML(mapStr(tr, "title"))
+				body := StripHTML(mapStr(tr, "content"))
+				text = firstNonEmpty(strings.TrimSpace(title+" "+body), "[系统通知]")
+				pageURL := mapStr(asMap(asMap(tr["action"])["page"]), "url")
+				payload["title"] = title
+				payload["desc"] = body
+				payload["url"] = pageURL
+				orderNo = OrderNoFromURL(pageURL)
+			case CTDXCardA, CTDXCardB:
+				msgType = "card"
+				col := &cardCollected{}
+				collectCard(asMap(effectiveContent["dxCard"]), col)
+				if len(col.texts) > 0 {
+					limit := len(col.texts)
+					if limit > 4 {
+						limit = 4
+					}
+					text = strings.Join(col.texts[:limit], " · ")
+					payload["title"] = col.texts[0]
+					if limit > 1 {
+						payload["desc"] = strings.Join(col.texts[1:limit], " ")
+					}
+				} else {
+					text = "[卡片消息]"
+				}
+				payload["url"] = col.url
+				orderNo = col.orderNo
+				itemID = col.itemID
+			case CTWithdraw:
+				msgType = "withdraw"
+				wd := asMap(effectiveContent["withdrawTip"])
+				text = firstNonEmpty(mapStr(wd, "withdrawText"), "[撤回了一条消息]")
+			case CTEmptySystem:
+				msgType = "tip"
+				text = "[系统消息]"
+			default:
+				if summary := StripHTML(mapStr(asMap(effectiveContent["lite"]), "summary")); summary != "" {
+					msgType = "card"
+					text = summary
+				}
+			}
+
+			if text == "" {
+				if summary := StripHTML(mapStr(asMap(effectiveContent["lite"]), "summary")); summary != "" {
+					text = summary
+				}
+			}
+			walked := walkPayloadMetadata(effectiveContent)
+			if orderNo == "" && walked.orderID != "" {
+				orderNo = walked.orderID
+			}
+			if itemID == "" && walked.itemID != "" {
+				itemID = walked.itemID
+			}
+			if text == "" && len(walked.texts) > 0 {
+				text = walked.texts[0]
+			}
+		}
+
+		if text == "" {
+			if rem := StripHTML(mapStr(ext, "reminderContent")); rem != "" {
+				text = rem
+				if msgType == "unknown" {
+					msgType = "tip"
+				}
+			}
+		}
+		if text == "" && ct >= 0 {
+			text = fmt.Sprintf("[暂不支持的消息类型 %d]", ct)
+		}
+	}
+
+	urlItemID, urlOrderID := extractQueryIDs(mapStr(ext, "reminderUrl"))
+	if orderNo == "" {
+		orderNo = firstNonEmpty(
+			mapStr(ext, "orderId"), mapStr(ext, "bizOrderId"),
+			mapStr(extJSON, "orderId"), mapStr(extJSON, "bizOrderId"),
+			urlOrderID,
+		)
+	}
+	if itemID == "" {
+		itemID = firstNonEmpty(
+			mapStr(ext, "itemId"),
+			mapStr(extJSON, "itemId"),
+			urlItemID,
+		)
+	}
+	if orderNo != "" {
+		payload["order_no"] = orderNo
+	}
+	if itemID != "" {
+		payload["item_id"] = itemID
+	}
+
+	direction := "system"
+	if msgType == "text" || msgType == "image" || msgType == "video" {
+		if isMe {
+			direction = "out"
+		} else {
+			direction = "in"
+		}
+	}
+
+	senderNick := firstNonEmpty(mapStr(ext, "reminderTitle"), mapStr(ext, "senderNick"))
+	return &NormalizedMessage{
+		ExternalID:  externalID,
+		Type:        msgType,
+		ContentType: ct,
+		Content:     text,
+		Payload:     payload,
+		SenderID:    senderID,
+		SenderNick:  senderNick,
+		Direction:   direction,
+		CreatedAt:   MSToTime(tsMS),
+		TimestampMS: tsMS,
+		Version:     version,
+		OrderNo:     orderNo,
+		ItemID:      itemID,
+		SessionID:   cid,
+	}
+}
+
 // FetchSessionsPage calls mtop.taobao.idlemessage.pc.session.sync v3.0.
 func FetchSessionsPage(ctx context.Context, cookie string, myIDs map[string]bool, fetchNum int, sortIndex int64, sessionID string, opts *MTOPOptions) *SessionsPageResult {
 	if fetchNum <= 0 {
@@ -428,7 +804,7 @@ func FetchSessionsPage(ctx context.Context, cookie string, myIDs map[string]bool
 		fetchNum = 50
 	}
 	reqData := map[string]any{
-		"sessionTypes": "[1]",
+		"sessionTypes": "[1,19,15,32,65,3,44,51,52,24]",
 		"fetchNum":     fetchNum,
 	}
 	if sortIndex > 0 {
@@ -536,6 +912,43 @@ func FetchLoginUser(ctx context.Context, cookie string, opts *MTOPOptions) (user
 	return mapStr(d, "userId"), mapStr(d, "mainUserId"), nil
 }
 
+// FetchIMUserInfo queries peer nickname and avatar via mtop.taobao.idlemessage.pc.user.query v4.0
+// with fallback to mtop.taobao.idlemessage.user.query v1.0.
+func FetchIMUserInfo(ctx context.Context, cookie, sessionID, peerUID string, isOwner bool, opts *MTOPOptions) (nick, avatar string) {
+	peerUID = stripGoofishDomain(peerUID)
+	if strings.TrimSpace(cookie) == "" || peerUID == "" {
+		return "", ""
+	}
+	o := cloneMTOPOptions(opts, nil)
+	o.Version = "4.0"
+	req := map[string]any{
+		"sessionId": strings.TrimSpace(sessionID),
+		"userId":    peerUID,
+		"isOwner":   isOwner,
+	}
+	res := MTOPCall(ctx, cookie, IMUserQueryPCAPI, req, o)
+	if !res.Success && !res.SessionExpired && !res.RGV587 {
+		o2 := cloneMTOPOptions(opts, nil)
+		o2.Version = "1.0"
+		res2 := MTOPCall(ctx, cookie, IMUserQueryBaseAPI, map[string]any{
+			"userId": peerUID,
+		}, o2)
+		if res2.Success {
+			res = res2
+		}
+	}
+	if !res.Success {
+		return "", ""
+	}
+	d := res.InnerData()
+	if ui := asMap(d["userInfo"]); ui != nil {
+		d = ui
+	}
+	nick = firstNonEmpty(mapStr(d, "fishNick"), mapStr(d, "userNick"), mapStr(d, "nick"))
+	avatar = firstNonEmpty(mapStr(d, "logo"), mapStr(d, "avatar"), mapStr(d, "headPic"))
+	return nick, avatar
+}
+
 // ExtractChatEvent parses a live LWP WebSocket frame (plain dict, Base64 JSON, or Base64+MsgPack)
 // into a normalized LiveChatEvent (including paid-order event detection).
 func ExtractChatEvent(rawFrame any) *LiveChatEvent {
@@ -572,9 +985,39 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 
 		reminderContent := mapStr(meta, "reminderContent")
 		text := reminderContent
-		senderID := strings.SplitN(firstNonEmpty(mapStr(meta, "senderUserId"), mapStr(meta, "fromId")), "@", 2)[0]
+		senderID := stripGoofishDomain(firstNonEmpty(mapStr(meta, "senderUserId"), mapStr(meta, "fromId")))
 		buyerName := firstNonEmpty(mapStr(meta, "reminderTitle"), mapStr(meta, "senderNick"), mapStr(meta, "buyerNick"), mapStr(meta, "nick"))
-		cid := strings.SplitN(firstNonEmpty(asString(message["2"]), mapStr(meta, "cid")), "@", 2)[0]
+		cid := stripGoofishDomain(firstNonEmpty(asString(message["2"]), mapStr(meta, "cid")))
+
+		var receivers []string
+		seenRec := make(map[string]bool)
+		addReceiver := func(raw any) {
+			switch x := raw.(type) {
+			case []any:
+				for _, item := range x {
+					if r := stripGoofishDomain(asString(item)); r != "" && !seenRec[r] {
+						seenRec[r] = true
+						receivers = append(receivers, r)
+					}
+				}
+			case []string:
+				for _, item := range x {
+					if r := stripGoofishDomain(item); r != "" && !seenRec[r] {
+						seenRec[r] = true
+						receivers = append(receivers, r)
+					}
+				}
+			case string:
+				for _, part := range strings.Split(x, ",") {
+					if r := stripGoofishDomain(part); r != "" && !seenRec[r] {
+						seenRec[r] = true
+						receivers = append(receivers, r)
+					}
+				}
+			}
+		}
+		addReceiver(message["11"])
+		addReceiver(meta["receivers"])
 
 		externalID := firstNonEmpty(
 			mapStr(bizTag, "messageId"),
@@ -610,6 +1053,7 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 			}
 		}
 
+		msgType := "text"
 		extraTexts := []string{mapStr(bizTag, "taskName"), mapStr(extJSON, "taskName")}
 		payload3 := asMap(asMap(message["6"])["3"])
 		for _, blobKey := range []string{"5", "1", "2"} {
@@ -625,17 +1069,40 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 			if contentNode == nil {
 				contentNode = decoded
 			}
-			if asInt(contentNode["contentType"]) == 1 {
+			ct := asInt(contentNode["contentType"])
+			if ct == 101 {
+				if customData := asMap(contentNode["custom"])["data"]; customData != nil {
+					inner := decodeContentBlob(customData)
+					if len(inner) > 0 {
+						if nested := asMap(inner["content"]); nested != nil {
+							contentNode = nested
+						} else {
+							contentNode = inner
+						}
+						ct = asInt(contentNode["contentType"])
+					}
+				}
+			}
+			switch ct {
+			case CTText:
+				msgType = "text"
 				if t := mapStr(asMap(contentNode["text"]), "text"); t != "" {
 					text = t
 				}
-			} else if asInt(contentNode["contentType"]) == 101 {
-				if customData := asMap(contentNode["custom"])["data"]; customData != nil {
-					inner := decodeContentBlob(customData)
-					if t := mapStr(asMap(inner["text"]), "text"); t != "" {
-						text = t
-					}
+			case CTImage:
+				msgType = "image"
+				if text == "" {
+					text = "[图片]"
 				}
+			case CTVideo:
+				msgType = "video"
+				if text == "" {
+					text = "[视频]"
+				}
+			case CTTextCard, CTDXCardA, CTDXCardB, CTTransfer:
+				msgType = "card"
+			case CTTip, CTEmptySystem:
+				msgType = "tip"
 			}
 			walked := walkPayloadMetadata(decoded)
 			if walked.orderID != "" && orderID == "" {
@@ -657,8 +1124,8 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 
 		if amountCNY == nil {
 			allTexts := append([]string{text, reminderContent}, extraTexts...)
-			for _, ct := range allTexts {
-				if m := amountRe.FindStringSubmatch(ct); len(m) >= 2 {
+			for _, ctStr := range allTexts {
+				if m := amountRe.FindStringSubmatch(ctStr); len(m) >= 2 {
 					if amt, ok := parseEventAmount(m[1], false); ok {
 						amountCNY = &amt
 						break
@@ -668,14 +1135,22 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 		}
 
 		isPaid := detectPaidEvent(append([]string{reminderContent, text}, extraTexts...)...)
+		if text == "" && (orderID != "" || isPaid) {
+			text = "[订单消息]"
+			if msgType == "text" {
+				msgType = "card"
+			}
+		}
 		if text != "" && senderID != "" && cid != "" {
 			return &LiveChatEvent{
 				ExternalID:     externalID,
 				ConversationID: cid,
 				SenderID:       senderID,
+				Receivers:      receivers,
 				BuyerName:      buyerName,
 				ItemID:         itemID,
 				Content:        text,
+				MsgType:        msgType,
 				OrderID:        orderID,
 				IsPaidEvent:    isPaid,
 				AmountCNY:      amountCNY,
@@ -685,18 +1160,84 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 	return nil
 }
 
-// UpsertChatConversation persists a NormalizedSession to chat_conversations.
+// UpsertChatConversation persists a NormalizedSession to chat_conversations,
+// enriches missing metadata from local DB, refreshes message_count, and backfills orders.conversation_id.
 func UpsertChatConversation(ctx context.Context, store *db.Store, accountDBID int64, s NormalizedSession) error {
 	if store == nil || store.DB == nil || s.ConversationID == "" {
 		return nil
 	}
+	s.ConversationID = stripGoofishDomain(s.ConversationID)
+	s.PeerID = stripGoofishDomain(s.PeerID)
+
+	// 1. Resolve empty Role via platform_items / orders, defaulting to "seller".
+	if s.Role == "" {
+		var existingRole string
+		_ = store.DB.QueryRowContext(ctx, `SELECT role FROM chat_conversations WHERE account_id = ? AND conversation_id = ?`, accountDBID, s.ConversationID).Scan(&existingRole)
+		if existingRole != "" {
+			s.Role = existingRole
+		} else if s.ItemID != "" {
+			var found int
+			if err := store.DB.QueryRowContext(ctx, `SELECT 1 FROM platform_items WHERE account_id = ? AND item_id = ? LIMIT 1`, accountDBID, s.ItemID).Scan(&found); err == nil {
+				s.Role = "seller"
+			}
+		}
+		if s.Role == "" && s.OrderNo != "" {
+			var found int
+			if err := store.DB.QueryRowContext(ctx, `SELECT 1 FROM orders WHERE account_id = ? AND order_no = ? LIMIT 1`, accountDBID, s.OrderNo).Scan(&found); err == nil {
+				s.Role = "seller"
+			}
+		}
+		if s.Role == "" {
+			s.Role = "seller"
+		}
+	}
+
+	// 2. Enrich empty ItemTitle / ItemImage from platform_items or orders.
+	if (s.ItemTitle == "" || s.ItemImage == "") && s.ItemID != "" {
+		var piTitle, piImgs string
+		if err := store.DB.QueryRowContext(ctx, `SELECT title, image_urls_json FROM platform_items WHERE account_id = ? AND item_id = ? LIMIT 1`, accountDBID, s.ItemID).Scan(&piTitle, &piImgs); err == nil {
+			if s.ItemTitle == "" && piTitle != "" {
+				s.ItemTitle = piTitle
+			}
+			if s.ItemImage == "" && piImgs != "" {
+				var urls []string
+				if json.Unmarshal([]byte(piImgs), &urls) == nil && len(urls) > 0 {
+					s.ItemImage = urls[0]
+				}
+			}
+		}
+	}
+	if (s.ItemTitle == "" || s.ItemImage == "" || s.PeerNick == "") && (s.OrderNo != "" || s.PeerID != "") {
+		var oTitle, oImage, oNick, oOrderNo string
+		var qErr error
+		if s.OrderNo != "" {
+			qErr = store.DB.QueryRowContext(ctx, `SELECT item_title, item_image, buyer_nick, order_no FROM orders WHERE account_id = ? AND order_no = ? LIMIT 1`, accountDBID, s.OrderNo).Scan(&oTitle, &oImage, &oNick, &oOrderNo)
+		} else {
+			qErr = store.DB.QueryRowContext(ctx, `SELECT item_title, item_image, buyer_nick, order_no FROM orders WHERE account_id = ? AND buyer_id = ? ORDER BY id DESC LIMIT 1`, accountDBID, s.PeerID).Scan(&oTitle, &oImage, &oNick, &oOrderNo)
+		}
+		if qErr == nil {
+			if s.ItemTitle == "" && oTitle != "" {
+				s.ItemTitle = oTitle
+			}
+			if s.ItemImage == "" && oImage != "" {
+				s.ItemImage = oImage
+			}
+			if s.PeerNick == "" && oNick != "" {
+				s.PeerNick = oNick
+			}
+			if s.OrderNo == "" && oOrderNo != "" {
+				s.OrderNo = oOrderNo
+			}
+		}
+	}
+
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	lastAt := db.FormatUTCTimePtr(s.LastMessageAt)
 	_, err := store.DB.ExecContext(ctx, `
 		INSERT INTO chat_conversations
 		(account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar, item_id, item_title, item_image,
-		 last_message, last_message_at, unread_count, platform_version, sort_index, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 last_message, last_message_at, last_message_direction, order_no, unread_count, platform_version, sort_index, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, conversation_id) DO UPDATE SET
 			role = CASE WHEN excluded.role != '' THEN excluded.role ELSE chat_conversations.role END,
 			buyer_id = CASE WHEN excluded.buyer_id != '' THEN excluded.buyer_id ELSE chat_conversations.buyer_id END,
@@ -707,13 +1248,52 @@ func UpsertChatConversation(ctx context.Context, store *db.Store, accountDBID in
 			item_image = CASE WHEN excluded.item_image != '' THEN excluded.item_image ELSE chat_conversations.item_image END,
 			last_message = CASE WHEN excluded.last_message != '' THEN excluded.last_message ELSE chat_conversations.last_message END,
 			last_message_at = COALESCE(excluded.last_message_at, chat_conversations.last_message_at),
+			last_message_direction = CASE WHEN excluded.last_message_direction != '' THEN excluded.last_message_direction ELSE chat_conversations.last_message_direction END,
+			order_no = CASE WHEN excluded.order_no != '' THEN excluded.order_no ELSE chat_conversations.order_no END,
 			unread_count = excluded.unread_count,
 			platform_version = MAX(chat_conversations.platform_version, excluded.platform_version),
 			sort_index = MAX(chat_conversations.sort_index, excluded.sort_index),
 			updated_at = excluded.updated_at
 	`, accountDBID, s.ConversationID, s.Role, s.PeerID, s.PeerNick, s.PeerAvatar, s.ItemID, s.ItemTitle, s.ItemImage,
-		s.LastMessage, lastAt, s.Unread, s.Version, s.SortIndex, nowStr, nowStr)
-	return err
+		s.LastMessage, lastAt, s.LastMessageDirection, s.OrderNo, s.Unread, s.Version, s.SortIndex, nowStr, nowStr)
+	if err != nil {
+		return err
+	}
+
+	// 3. Refresh message_count.
+	_, _ = store.DB.ExecContext(ctx, `
+		UPDATE chat_conversations
+		SET message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?)
+		WHERE account_id = ? AND conversation_id = ?
+	`, accountDBID, s.ConversationID, accountDBID, s.ConversationID)
+
+	// 4. Backfill orders.conversation_id where empty.
+	BackfillOrderConversationID(ctx, store, accountDBID, s.ConversationID, s.OrderNo, s.PeerID)
+	return nil
+}
+
+// BackfillOrderConversationID fills empty orders.conversation_id for matching (account_id, order_no) or (account_id, buyer_id).
+func BackfillOrderConversationID(ctx context.Context, store *db.Store, accountDBID int64, conversationID, orderNo, buyerID string) {
+	if store == nil || store.DB == nil {
+		return
+	}
+	cid := stripGoofishDomain(conversationID)
+	if cid == "" {
+		return
+	}
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	if strings.TrimSpace(orderNo) != "" {
+		_, _ = store.DB.ExecContext(ctx, `
+			UPDATE orders SET conversation_id = ?, updated_at = ?
+			WHERE account_id = ? AND order_no = ? AND TRIM(COALESCE(conversation_id, '')) = ''
+		`, cid, nowStr, accountDBID, strings.TrimSpace(orderNo))
+	}
+	if pid := stripGoofishDomain(buyerID); pid != "" {
+		_, _ = store.DB.ExecContext(ctx, `
+			UPDATE orders SET conversation_id = ?, updated_at = ?
+			WHERE account_id = ? AND buyer_id = ? AND TRIM(COALESCE(conversation_id, '')) = ''
+		`, cid, nowStr, accountDBID, pid)
+	}
 }
 
 // UpsertChatMessage persists a NormalizedMessage to messages (deduplicated by external_id).
@@ -738,6 +1318,307 @@ func UpsertChatMessage(ctx context.Context, store *db.Store, accountDBID int64, 
 	}
 	affected, _ := res.RowsAffected()
 	return affected > 0, nil
+}
+
+// SyncAccountChats synchronizes conversations and messages for an account via IMPaas LWP RPCs
+// (falling back to MTOP pc.session.sync/pc.message.sync only if LWP fails), and updates chat_sync_states.
+func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionManager, guard *RiskGuard, accountDBID int64, mode string) (convsTotal int, msgsImported int, err error) {
+	if store == nil || store.DB == nil {
+		return 0, 0, fmt.Errorf("database store is nil")
+	}
+	if mode != "incremental" && mode != "history" {
+		mode = "incremental"
+	}
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO chat_sync_states (account_id, status, mode, phase, error, started_at, updated_at, created_at)
+		VALUES (?, 'running', ?, 'sessions', '', ?, ?, ?)
+		ON CONFLICT(account_id) DO UPDATE SET
+			status = 'running', mode = excluded.mode, phase = 'sessions', error = '',
+			started_at = excluded.started_at, updated_at = excluded.updated_at
+	`, accountDBID, mode, nowStr, nowStr, nowStr)
+
+	markFailed := func(syncErr error) (int, int, error) {
+		finStr := db.FormatUTCTime(db.NowUTC())
+		errMsg := truncateRunes(syncErr.Error(), 1000)
+		_, _ = store.DB.ExecContext(context.Background(), `
+			UPDATE chat_sync_states
+			SET status = 'error', phase = 'error', error = ?, finished_at = ?, updated_at = ?
+			WHERE account_id = ?
+		`, errMsg, finStr, finStr, accountDBID)
+		return convsTotal, msgsImported, syncErr
+	}
+
+	var acctID, cookie string
+	if qErr := store.DB.QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accountDBID).Scan(&acctID, &cookie); qErr != nil {
+		return markFailed(fmt.Errorf("加载账号失败: %w", qErr))
+	}
+	if strings.TrimSpace(cookie) == "" {
+		return markFailed(fmt.Errorf("账号未配置 Cookie"))
+	}
+	if guard != nil {
+		if open, rem := guard.IsCircuitOpen(accountDBID); open {
+			return markFailed(&RiskControlError{Message: "账号风控冷却中", Remaining: rem})
+		}
+	}
+
+	var mtopOpts *MTOPOptions
+	if connMgr != nil && connMgr.MTOPOpts != nil {
+		mtopOpts = cloneMTOPOptions(connMgr.MTOPOpts, MakeCookieUpdater(store, accountDBID))
+	} else {
+		mtopOpts = &MTOPOptions{OnCookieUpdate: MakeCookieUpdater(store, accountDBID)}
+	}
+
+	// Snapshot existing conversation versions/timestamps/message_counts/nicks before upserting.
+	type prevConvInfo struct {
+		version      int64
+		sortIndex    int64
+		messageCount int
+		buyerNick    string
+	}
+	prevMap := make(map[string]prevConvInfo)
+	if pRows, pErr := store.DB.QueryContext(ctx, `SELECT conversation_id, platform_version, sort_index, message_count, buyer_nick FROM chat_conversations WHERE account_id = ?`, accountDBID); pErr == nil {
+		for pRows.Next() {
+			var cid, bnick string
+			var ver, sortIdx int64
+			var mCnt int
+			if pRows.Scan(&cid, &ver, &sortIdx, &mCnt, &bnick) == nil {
+				prevMap[cid] = prevConvInfo{version: ver, sortIndex: sortIdx, messageCount: mCnt, buyerNick: bnick}
+			}
+		}
+		_ = pRows.Close()
+	}
+
+	myUID := firstNonEmpty(ExtractAccountID(cookie), acctID)
+	myIDs := map[string]bool{myUID: true}
+	if acctID != "" {
+		myIDs[acctID] = true
+	}
+
+	maxConvPages := 1
+	convPageSize := 30
+	if mode == "history" {
+		maxConvPages = 10
+		convPageSize = 50
+	}
+
+	var sessions []NormalizedSession
+	seenCID := make(map[string]bool)
+	usedLWP := false
+
+	// Primary path: LWP IMPaas RPCs
+	var lwpErr error
+	if connMgr != nil {
+		lwpErr = connMgr.WithClient(ctx, accountDBID, func(cctx context.Context, cli *XianyuLive) error {
+			cursor := MaxSafeJSTimestamp
+			for page := 0; page < maxConvPages; page++ {
+				convs, nextCursor, hasMore, err := cli.ListConversationsPagination(cctx, cursor, convPageSize)
+				if err != nil {
+					return err
+				}
+				for _, raw := range convs {
+					if norm := NormalizeIMPaasConversation(raw, myUID); norm != nil && !seenCID[norm.ConversationID] {
+						seenCID[norm.ConversationID] = true
+						sessions = append(sessions, *norm)
+					}
+				}
+				if !hasMore || nextCursor <= 0 || nextCursor == cursor {
+					break
+				}
+				cursor = nextCursor
+			}
+			usedLWP = true
+
+			// Enrich up to 15 sessions missing PeerNick via MTOP FetchIMUserInfo.
+			enriched := 0
+			for i := range sessions {
+				if enriched >= 15 {
+					break
+				}
+				if sessions[i].PeerNick != "" || prevMap[sessions[i].ConversationID].buyerNick != "" {
+					continue
+				}
+				if sessions[i].PeerID == "" {
+					continue
+				}
+				enriched++
+				infoCtx, infoCancel := context.WithTimeout(cctx, 4*time.Second)
+				nick, avatar := FetchIMUserInfo(infoCtx, cookie, sessions[i].ConversationID, sessions[i].PeerID, sessions[i].Role != "buyer", mtopOpts)
+				infoCancel()
+				if nick != "" {
+					sessions[i].PeerNick = nick
+				}
+				if avatar != "" {
+					sessions[i].PeerAvatar = avatar
+				}
+			}
+
+			convsTotal = len(sessions)
+			_, _ = store.DB.ExecContext(cctx, `
+				UPDATE chat_sync_states SET phase = 'messages', conversations_total = ?, updated_at = ? WHERE account_id = ?
+			`, convsTotal, db.FormatUTCTime(db.NowUTC()), accountDBID)
+
+			// Determine which sessions need message sync.
+			msgFetchedConvs := 0
+			for idx, sess := range sessions {
+				_ = UpsertChatConversation(cctx, store, accountDBID, sess)
+
+				needMsgs := mode == "history"
+				if mode == "incremental" {
+					prev, existed := prevMap[sess.ConversationID]
+					changed := !existed || prev.messageCount == 0 ||
+						(sess.Version > 0 && sess.Version > prev.version) ||
+						(sess.SortIndex > 0 && sess.SortIndex > prev.sortIndex)
+					if changed && msgFetchedConvs < 15 {
+						needMsgs = true
+					}
+				}
+
+				if needMsgs {
+					msgFetchedConvs++
+					maxMsgPages := 1
+					msgPageSize := 30
+					if mode == "history" {
+						maxMsgPages = 3
+						msgPageSize = 50
+					}
+					mCursor := MaxSafeJSTimestamp
+					discoveredOrderNo := sess.OrderNo
+					for mp := 0; mp < maxMsgPages; mp++ {
+						models, nextMC, mHasMore, mErr := cli.ListUserMessages(cctx, sess.ConversationID, mCursor, msgPageSize)
+						if mErr != nil {
+							break
+						}
+						for _, rm := range models {
+							nm := NormalizeIMPaasMessage(rm, myUID)
+							if nm == nil {
+								continue
+							}
+							if nm.SessionID == "" {
+								nm.SessionID = sess.ConversationID
+							}
+							if nm.OrderNo != "" && discoveredOrderNo == "" {
+								discoveredOrderNo = nm.OrderNo
+							}
+							if ins, _ := UpsertChatMessage(cctx, store, accountDBID, *nm, mode); ins {
+								msgsImported++
+							}
+						}
+						if !mHasMore || nextMC <= 0 || nextMC == mCursor {
+							break
+						}
+						mCursor = nextMC
+					}
+					_, _ = store.DB.ExecContext(cctx, `
+						UPDATE chat_conversations
+						SET message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
+						    order_no = CASE WHEN ? != '' THEN ? ELSE order_no END,
+						    updated_at = ?
+						WHERE account_id = ? AND conversation_id = ?
+					`, accountDBID, sess.ConversationID, discoveredOrderNo, discoveredOrderNo, db.FormatUTCTime(db.NowUTC()), accountDBID, sess.ConversationID)
+					if discoveredOrderNo != "" {
+						BackfillOrderConversationID(cctx, store, accountDBID, sess.ConversationID, discoveredOrderNo, sess.PeerID)
+					}
+				}
+
+				_, _ = store.DB.ExecContext(cctx, `
+					UPDATE chat_sync_states SET conversations_done = ?, messages_imported = ?, updated_at = ? WHERE account_id = ?
+				`, idx+1, msgsImported, db.FormatUTCTime(db.NowUTC()), accountDBID)
+			}
+			return nil
+		})
+	} else {
+		lwpErr = fmt.Errorf("IM 连接管理器未初始化")
+	}
+
+	// Fallback path: MTOP pc.session.sync / pc.message.sync ONLY if LWP failed.
+	if !usedLWP {
+		var sortIndex int64
+		var nextSID string
+		mtopOK := false
+		var mtopErrMsg string
+		for page := 0; page < maxConvPages; page++ {
+			res := FetchSessionsPage(ctx, cookie, myIDs, convPageSize, sortIndex, nextSID, mtopOpts)
+			if !res.Success {
+				mtopErrMsg = firstNonEmpty(res.Error, "MTOP 会话同步失败")
+				if guard != nil {
+					guard.InspectPlatformResultForRisk(ctx, store, accountDBID, map[string]any{
+						"success":         false,
+						"error":           mtopErrMsg,
+						"session_expired": res.SessionExpired,
+						"risk_control":    res.RiskBlocked,
+					})
+				}
+				break
+			}
+			mtopOK = true
+			if res.Cookie != "" {
+				cookie = res.Cookie
+			}
+			for _, item := range res.Items {
+				if !seenCID[item.ConversationID] {
+					seenCID[item.ConversationID] = true
+					sessions = append(sessions, item)
+				}
+			}
+			if !res.HasMore || res.NextSortIndex <= 0 || res.NextSortIndex == sortIndex {
+				break
+			}
+			sortIndex = res.NextSortIndex
+			nextSID = res.NextSessionID
+		}
+		if !mtopOK {
+			return markFailed(fmt.Errorf("LWP 会话同步失败(%v) 且 MTOP 降级失败(%s)", lwpErr, mtopErrMsg))
+		}
+
+		convsTotal = len(sessions)
+		for idx, sess := range sessions {
+			_ = UpsertChatConversation(ctx, store, accountDBID, sess)
+			mPage := FetchMessagesPage(ctx, cookie, sess.ConversationID, myIDs, sess.Role, sess.PeerID, 30, 0, mtopOpts)
+			discoveredOrderNo := sess.OrderNo
+			for _, m := range mPage.Items {
+				if m.OrderNo != "" && discoveredOrderNo == "" {
+					discoveredOrderNo = m.OrderNo
+				}
+				if ins, _ := UpsertChatMessage(ctx, store, accountDBID, m, mode); ins {
+					msgsImported++
+				}
+			}
+			_, _ = store.DB.ExecContext(ctx, `
+				UPDATE chat_conversations
+				SET message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
+				    order_no = CASE WHEN ? != '' THEN ? ELSE order_no END,
+				    updated_at = ?
+				WHERE account_id = ? AND conversation_id = ?
+			`, accountDBID, sess.ConversationID, discoveredOrderNo, discoveredOrderNo, db.FormatUTCTime(db.NowUTC()), accountDBID, sess.ConversationID)
+			if discoveredOrderNo != "" {
+				BackfillOrderConversationID(ctx, store, accountDBID, sess.ConversationID, discoveredOrderNo, sess.PeerID)
+			}
+			_, _ = store.DB.ExecContext(ctx, `
+				UPDATE chat_sync_states SET conversations_done = ?, messages_imported = ?, updated_at = ? WHERE account_id = ?
+			`, idx+1, msgsImported, db.FormatUTCTime(db.NowUTC()), accountDBID)
+		}
+	}
+
+	finStr := db.FormatUTCTime(db.NowUTC())
+	if mode == "incremental" {
+		_, _ = store.DB.ExecContext(context.Background(), `
+			UPDATE chat_sync_states
+			SET status = 'done', phase = 'done', conversations_total = ?, conversations_done = ?,
+			    messages_imported = ?, error = '', finished_at = ?, last_success_at = ?, last_incremental_at = ?, updated_at = ?
+			WHERE account_id = ?
+		`, convsTotal, convsTotal, msgsImported, finStr, finStr, finStr, finStr, accountDBID)
+	} else {
+		_, _ = store.DB.ExecContext(context.Background(), `
+			UPDATE chat_sync_states
+			SET status = 'done', phase = 'done', conversations_total = ?, conversations_done = ?,
+			    messages_imported = ?, error = '', finished_at = ?, last_success_at = ?, history_imported_at = ?, updated_at = ?
+			WHERE account_id = ?
+		`, convsTotal, convsTotal, msgsImported, finStr, finStr, finStr, finStr, accountDBID)
+	}
+
+	return convsTotal, msgsImported, nil
 }
 
 // --- internal helpers ---

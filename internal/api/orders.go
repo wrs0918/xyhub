@@ -12,6 +12,7 @@ import (
 
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/fulfillment"
+	"github.com/wrs0918/xyhub/internal/suppliers"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
@@ -271,8 +272,12 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 		args = append(args, *accID)
 	}
 	if status != "" && status != "all" {
-		conds = append(conds, "LOWER(o.status) = LOWER(?)")
-		args = append(args, status)
+		if strings.EqualFold(status, "refunded") {
+			conds = append(conds, "LOWER(o.status) IN ('refunded', 'refunding')")
+		} else {
+			conds = append(conds, "LOWER(o.status) = LOWER(?)")
+			args = append(args, status)
+		}
 	}
 	if channel != "" && channel != "all" {
 		conds = append(conds, "LOWER(COALESCE(NULLIF(o.channel, ''), 'xianyu')) = LOWER(?)")
@@ -485,12 +490,118 @@ func (s *Server) handleFulfillOrder(w http.ResponseWriter, r *http.Request) {
 	_ = decodeJSON(r, &body)
 
 	if body.DryRun {
+		ctx := r.Context()
+		var (
+			ord     db.Order
+			prodID  sql.NullInt64
+			channel sql.NullString
+		)
+		err := s.Store.DB.QueryRowContext(ctx, `
+			SELECT id, account_id, order_no, product_id, item_id, item_title, buyer_id, buyer_nick,
+			       conversation_id, amount, quantity, status, COALESCE(NULLIF(channel, ''), 'xianyu')
+			FROM orders WHERE id = ?
+		`, id).Scan(
+			&ord.ID, &ord.AccountID, &ord.OrderNo, &prodID, &ord.ItemID, &ord.ItemTitle,
+			&ord.BuyerID, &ord.BuyerNick, &ord.ConversationID, &ord.Amount, &ord.Quantity, &ord.Status, &channel,
+		)
+		if err == sql.ErrNoRows {
+			writeError(w, http.StatusNotFound, "订单不存在")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ord.Channel = channel.String
+		if prodID.Valid {
+			v := prodID.Int64
+			ord.ProductID = &v
+		} else {
+			ord.ProductID = xianyu.MatchProductIDForItem(ctx, s.Store, ord.AccountID, ord.ItemID, ord.ItemTitle)
+		}
+		convID := strings.TrimSpace(ord.ConversationID)
+		if convID == "" {
+			_ = s.Store.DB.QueryRowContext(ctx, `
+				SELECT conversation_id FROM chat_conversations
+				WHERE account_id = ? AND (order_no = ? OR buyer_id = ?) AND TRIM(conversation_id) != ''
+				ORDER BY CASE WHEN order_no = ? THEN 0 ELSE 1 END, id DESC LIMIT 1
+			`, ord.AccountID, ord.OrderNo, ord.BuyerID, ord.OrderNo).Scan(&convID)
+		}
+
+		preview := map[string]any{
+			"order_id":        ord.ID,
+			"order_no":        ord.OrderNo,
+			"status":          ord.Status,
+			"conversation_id": convID,
+			"product_id":      ord.ProductID,
+		}
+		if ord.ProductID == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      false,
+				"dry_run": true,
+				"status":  "dry_run",
+				"preview": preview,
+				"message": "试运行失败：订单未匹配到有效的自动发货商品规则",
+			})
+			return
+		}
+		prod, pErr := s.loadProductRow(ctx, *ord.ProductID)
+		if pErr != nil || prod == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":      false,
+				"dry_run": true,
+				"status":  "dry_run",
+				"preview": preview,
+				"message": "试运行失败：关联的商品规则不存在",
+			})
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(prod.DeliveryMode))
+		if mode == "" {
+			mode = "stock"
+		}
+		preview["product_name"] = prod.Name
+		preview["sku_code"] = prod.SKUCode
+		preview["delivery_mode"] = mode
+
+		ok := true
+		msg := "订单履约试运行预览成功（未执行实际发货）"
+		switch mode {
+		case "supplier":
+			var sup *db.Supplier
+			if prod.SupplierID != nil {
+				sup, _ = s.loadSupplierRow(ctx, *prod.SupplierID)
+			}
+			dryRes := suppliers.DryRunDelivery(ctx, sup, prod, ord.Amount, s.SupplierOpts...)
+			preview["supplier_dry_run"] = dryRes
+			ok = dryRes.OK
+			msg = dryRes.Message
+		case "stock":
+			var avail int
+			_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_items WHERE product_id = ? AND consumed_at IS NULL`, prod.ID).Scan(&avail)
+			preview["stock_available"] = avail
+			preview["rendered_preview"] = fulfillment.RenderDeliveryTemplate(prod.DeliveryTemplate, "<卡密占位符>", &ord, prod)
+			if avail <= 0 {
+				ok = false
+				msg = "试运行提示：本地卡密库存不足（可用 0）"
+			}
+		case "text":
+			rendered := fulfillment.RenderDeliveryTemplate(prod.DeliveryTemplate, "", &ord, prod)
+			preview["rendered_preview"] = rendered
+			if strings.TrimSpace(rendered) == "" {
+				ok = false
+				msg = "试运行提示：固定话术渲染结果为空"
+			}
+		default:
+			preview["rendered_preview"] = fulfillment.RenderDeliveryTemplate(prod.DeliveryTemplate, "<Webhook 响应内容>", &ord, prod)
+		}
+
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
+			"ok":      ok,
 			"dry_run": true,
 			"status":  "dry_run",
-			"preview": map[string]any{"order_id": id},
-			"message": "订单履约试运行预览（未执行实际发货）",
+			"preview": preview,
+			"message": msg,
 		})
 		return
 	}

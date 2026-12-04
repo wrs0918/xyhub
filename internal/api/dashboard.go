@@ -222,6 +222,19 @@ func (s *Server) handleSyncTouch(w http.ResponseWriter, r *http.Request) {
 			defer cancel()
 			_, _ = xianyu.SyncAccountItems(bgCtx, s.Store, s.RiskGuard, accID, "all", 2, nil)
 		}()
+		s.TriggerIncrementalChatSync(accID)
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			if cookie, err := s.getAccountCookie(bgCtx, accID); err == nil {
+				pageRes := xianyu.ListSellerOrders(bgCtx, cookie, 1, 20, nil, &xianyu.MTOPOptions{
+					OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
+				})
+				for _, node := range pageRes.Orders {
+					_, _, _ = xianyu.UpsertSyncedOrder(bgCtx, s.Store, accID, node, "live", false)
+				}
+			}
+		}()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

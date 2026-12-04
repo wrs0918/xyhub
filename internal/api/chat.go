@@ -3,13 +3,16 @@ package api
 import (
 	"context"
 	"database/sql"
+	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/fulfillment"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
@@ -102,11 +105,23 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	nowStr := db.FormatUTCTime(db.NowUTC())
+	nowUTC := db.NowUTC()
+	nowStr := db.FormatUTCTime(nowUTC)
+	extID := "manual-" + xianyu.GenerateUUID()
 	_, _ = s.Store.DB.ExecContext(r.Context(), `
 		INSERT INTO messages (account_id, external_id, conversation_id, sender_id, direction, content, handled, created_at, msg_type, source)
-		VALUES (?, '', ?, 'me', 'out', ?, 1, ?, 'text', 'manual')
-	`, body.AccountID, body.ConversationID, body.Content, nowStr)
+		VALUES (?, ?, ?, 'me', 'out', ?, 1, ?, 'text', 'manual')
+	`, body.AccountID, extID, body.ConversationID, body.Content, nowStr)
+	if strings.TrimSpace(body.ConversationID) != "" {
+		_ = xianyu.UpsertChatConversation(r.Context(), s.Store, body.AccountID, xianyu.NormalizedSession{
+			ConversationID:       body.ConversationID,
+			PeerID:               body.ReceiverID,
+			LastMessage:          body.Content,
+			LastMessageAt:        &nowUTC,
+			LastMessageDirection: "out",
+			Unread:               0,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"dry_run": false,
@@ -448,14 +463,20 @@ func (s *Server) handleReplyConversation(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	nowStr := db.FormatUTCTime(db.NowUTC())
+	nowUTC := db.NowUTC()
+	nowStr := db.FormatUTCTime(nowUTC)
+	extID := "manual-" + xianyu.GenerateUUID()
 	_, _ = s.Store.DB.ExecContext(ctx, `
 		INSERT INTO messages (account_id, external_id, conversation_id, sender_id, direction, content, handled, created_at, msg_type, source)
-		VALUES (?, '', ?, 'me', 'out', ?, 1, ?, 'text', 'manual')
-	`, accID, convID, body.Content, nowStr)
+		VALUES (?, ?, ?, 'me', 'out', ?, 1, ?, 'text', 'manual')
+	`, accID, extID, convID, body.Content, nowStr)
 	_, _ = s.Store.DB.ExecContext(ctx, `
-		UPDATE chat_conversations SET last_message = ?, last_message_at = ?, last_message_direction = 'out', unread_count = 0, updated_at = ? WHERE id = ?
-	`, body.Content, nowStr, nowStr, convDBID)
+		UPDATE chat_conversations
+		SET last_message = ?, last_message_at = ?, last_message_direction = 'out', unread_count = 0,
+		    message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
+		    updated_at = ?
+		WHERE id = ?
+	`, body.Content, nowStr, accID, convID, nowStr, convDBID)
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "回复已发送"})
 }
@@ -510,35 +531,17 @@ func (s *Server) handleStartChatSync(w http.ResponseWriter, r *http.Request) {
 			ON CONFLICT(account_id) DO UPDATE SET status = 'running', mode = excluded.mode, phase = 'sessions', error = '', started_at = excluded.started_at, updated_at = excluded.updated_at
 		`, dbID, body.Mode, nowStr, nowStr, nowStr)
 
-		go func(id int64, uid, ck, mode string, cctx context.Context, stop context.CancelFunc) {
+		go func(id int64, mode string, cctx context.Context, stop context.CancelFunc) {
 			defer func() {
 				stop()
 				s.chatSyncMu.Lock()
 				delete(s.chatSyncCancel, id)
 				s.chatSyncMu.Unlock()
 			}()
-			myIDs := map[string]bool{uid: true}
-			page := xianyu.FetchSessionsPage(cctx, ck, myIDs, 50, 0, "", &xianyu.MTOPOptions{
-				OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, id),
-			})
-			imported := 0
-			for _, sess := range page.Items {
-				_ = xianyu.UpsertChatConversation(cctx, s.Store, id, sess)
-				mPage := xianyu.FetchMessagesPage(cctx, ck, sess.ConversationID, myIDs, sess.Role, sess.PeerID, 30, 0, nil)
-				for _, m := range mPage.Items {
-					if ins, _ := xianyu.UpsertChatMessage(cctx, s.Store, id, m, mode); ins {
-						imported++
-					}
-				}
+			if _, _, err := xianyu.SyncAccountChats(cctx, s.Store, s.ConnMgr, s.RiskGuard, id, mode); err != nil {
+				log.Printf("[chat] sync account=%d mode=%s error: %v", id, mode, err)
 			}
-			finStr := db.FormatUTCTime(db.NowUTC())
-			_, _ = s.Store.DB.ExecContext(context.Background(), `
-				UPDATE chat_sync_states
-				SET status = 'done', phase = 'done', conversations_total = ?, conversations_done = ?,
-				    messages_imported = ?, finished_at = ?, last_success_at = ?, updated_at = ?
-				WHERE account_id = ?
-			`, len(page.Items), len(page.Items), imported, finStr, finStr, finStr, id)
-		}(dbID, accKey, cookie, body.Mode, syncCtx, cancel)
+		}(dbID, body.Mode, syncCtx, cancel)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -631,4 +634,262 @@ func (s *Server) loadChatSyncStates(ctx context.Context, accID *int64) []map[str
 		})
 	}
 	return out
+}
+
+// TriggerIncrementalChatSync starts a non-blocking incremental chat sync for accountDBID if not already running.
+func (s *Server) TriggerIncrementalChatSync(accountDBID int64) {
+	if s == nil || s.Store == nil || accountDBID <= 0 {
+		return
+	}
+	s.chatSyncMu.Lock()
+	if _, running := s.chatSyncCancel[accountDBID]; running {
+		s.chatSyncMu.Unlock()
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	s.chatSyncCancel[accountDBID] = cancel
+	s.chatSyncMu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			s.chatSyncMu.Lock()
+			delete(s.chatSyncCancel, accountDBID)
+			s.chatSyncMu.Unlock()
+		}()
+		if _, _, err := xianyu.SyncAccountChats(syncCtx, s.Store, s.ConnMgr, s.RiskGuard, accountDBID, "incremental"); err != nil {
+			log.Printf("[chat] incremental sync account=%d error: %v", accountDBID, err)
+		}
+	}()
+}
+
+// HandleLiveWSFrame processes a live Goofish LWP WebSocket push frame:
+// persists message & conversation, backfills order conversation_id, triggers paid-order sync/fulfillment,
+// and executes enabled auto-reply rules.
+func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame map[string]any) {
+	if s == nil || s.Store == nil || s.Store.DB == nil {
+		return
+	}
+	ev := xianyu.ExtractChatEvent(frame)
+	if ev == nil || strings.TrimSpace(ev.ConversationID) == "" {
+		return
+	}
+
+	var acctID, nickname, cookie string
+	var autoReply, autoDelivery bool
+	if err := s.Store.DB.QueryRowContext(ctx, `
+		SELECT account_id, nickname, cookie, auto_reply, auto_delivery
+		FROM accounts WHERE id = ?
+	`, accountDBID).Scan(&acctID, &nickname, &cookie, &autoReply, &autoDelivery); err != nil {
+		return
+	}
+
+	myUID := strings.TrimSpace(acctID)
+	if myUID == "" {
+		myUID = xianyu.ExtractAccountID(cookie)
+	}
+	isMe := myUID != "" && ev.SenderID == myUID
+
+	peerID := ""
+	if !isMe {
+		peerID = ev.SenderID
+	} else {
+		for _, r := range ev.Receivers {
+			if r != "" && r != myUID {
+				peerID = r
+				break
+			}
+		}
+		if peerID == "" {
+			_ = s.Store.DB.QueryRowContext(ctx, `
+				SELECT buyer_id FROM chat_conversations WHERE account_id = ? AND conversation_id = ?
+			`, accountDBID, ev.ConversationID).Scan(&peerID)
+		}
+	}
+
+	msgType := ev.MsgType
+	if msgType == "" {
+		msgType = "text"
+	}
+	direction := "system"
+	if msgType == "text" || msgType == "image" || msgType == "video" {
+		if isMe {
+			direction = "out"
+		} else {
+			direction = "in"
+		}
+	}
+
+	nowUTC := db.NowUTC()
+	nowStr := db.FormatUTCTime(nowUTC)
+	extID := ev.ExternalID
+	if extID == "" {
+		extID = "live-" + xianyu.GenerateUUID()
+	}
+	senderNick := ev.BuyerName
+	if isMe && nickname != "" {
+		senderNick = nickname
+	}
+
+	inserted, _ := xianyu.UpsertChatMessage(ctx, s.Store, accountDBID, xianyu.NormalizedMessage{
+		ExternalID: extID,
+		SessionID:  ev.ConversationID,
+		SenderID:   ev.SenderID,
+		SenderNick: senderNick,
+		ItemID:     ev.ItemID,
+		OrderNo:    ev.OrderID,
+		Direction:  direction,
+		Content:    ev.Content,
+		Type:       msgType,
+		CreatedAt:  &nowUTC,
+	}, "live")
+
+	// Upsert chat_conversations with unread tracking (increment on "in", reset 0 on "out").
+	var prevUnread int
+	_ = s.Store.DB.QueryRowContext(ctx, `
+		SELECT unread_count FROM chat_conversations WHERE account_id = ? AND conversation_id = ?
+	`, accountDBID, ev.ConversationID).Scan(&prevUnread)
+	newUnread := prevUnread
+	if direction == "in" && inserted {
+		newUnread = prevUnread + 1
+	} else if direction == "out" {
+		newUnread = 0
+	}
+
+	peerNick := ""
+	if !isMe {
+		peerNick = ev.BuyerName
+	}
+	_ = xianyu.UpsertChatConversation(ctx, s.Store, accountDBID, xianyu.NormalizedSession{
+		ConversationID:       ev.ConversationID,
+		PeerID:               peerID,
+		PeerNick:             peerNick,
+		ItemID:               ev.ItemID,
+		LastMessage:          ev.Content,
+		LastMessageAt:        &nowUTC,
+		LastMessageDirection: direction,
+		OrderNo:              ev.OrderID,
+		Unread:               newUnread,
+	})
+	xianyu.BackfillOrderConversationID(ctx, s.Store, accountDBID, ev.ConversationID, ev.OrderID, peerID)
+
+	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg != nil && s.Cfg.AutomationEnabled)
+
+	// 1. Order / Paid event -> hydrate order detail and auto-fulfill if eligible.
+	if ev.OrderID != "" || ev.IsPaidEvent {
+		orderNo := ev.OrderID
+		convID := ev.ConversationID
+		buyerID := peerID
+		ck := cookie
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			if orderNo == "" || strings.TrimSpace(ck) == "" {
+				return
+			}
+			var mtopOpts *xianyu.MTOPOptions
+			if s.ConnMgr != nil && s.ConnMgr.MTOPOpts != nil {
+				cp := *s.ConnMgr.MTOPOpts
+				cp.OnCookieUpdate = xianyu.MakeCookieUpdater(s.Store, accountDBID)
+				mtopOpts = &cp
+			} else {
+				mtopOpts = &xianyu.MTOPOptions{OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accountDBID)}
+			}
+			det := xianyu.FetchOrderDetail(bgCtx, ck, orderNo, mtopOpts)
+			if det == nil || !det.Success || !det.IsSeller {
+				return
+			}
+			node := det.OrderNode
+			if node.ConversationID == "" {
+				node.ConversationID = convID
+			}
+			if node.BuyerID == "" {
+				node.BuyerID = buyerID
+			}
+			ord, _, err := xianyu.UpsertSyncedOrder(bgCtx, s.Store, accountDBID, node, "ws", false)
+			if err != nil || ord == nil {
+				return
+			}
+			if autoEnabled && autoDelivery && s.FulfillSvc != nil && xianyu.ShouldTriggerAutoFulfill(ord) {
+				if _, fErr := s.FulfillSvc.Fulfill(bgCtx, ord.ID, fulfillment.FulfillOptions{}); fErr != nil {
+					log.Printf("[ws] auto-fulfill order %s failed: %v", ord.OrderNo, fErr)
+				}
+			}
+		}()
+	}
+
+	// 2. Auto-reply matching for incoming non-paid buyer messages.
+	if inserted && direction == "in" && !ev.IsPaidEvent && autoEnabled && autoReply && s.ConnMgr != nil {
+		if replyText := s.matchReplyRule(ctx, accountDBID, ev.ItemID, ev.Content); replyText != "" {
+			if err := s.ConnMgr.SendText(ctx, accountDBID, ev.ConversationID, peerID, replyText); err == nil {
+				replyAt := db.NowUTC()
+				replyStr := db.FormatUTCTime(replyAt)
+				replyExtID := "autoreply-" + xianyu.GenerateUUID()
+				_, _ = s.Store.DB.ExecContext(ctx, `
+					INSERT OR IGNORE INTO messages
+					(account_id, external_id, conversation_id, sender_id, sender_nick, item_id, direction, content, handled, created_at, msg_type, source)
+					VALUES (?, ?, ?, ?, ?, ?, 'out', ?, 1, ?, 'text', 'auto')
+				`, accountDBID, replyExtID, ev.ConversationID, myUID, nickname, ev.ItemID, replyText, replyStr)
+				_ = xianyu.UpsertChatConversation(ctx, s.Store, accountDBID, xianyu.NormalizedSession{
+					ConversationID:       ev.ConversationID,
+					PeerID:               peerID,
+					ItemID:               ev.ItemID,
+					LastMessage:          replyText,
+					LastMessageAt:        &replyAt,
+					LastMessageDirection: "out",
+					Unread:               0,
+				})
+				_ = nowStr
+			} else {
+				log.Printf("[ws] auto-reply send failed account=%d conv=%s: %v", accountDBID, ev.ConversationID, err)
+			}
+		}
+	}
+}
+
+func (s *Server) matchReplyRule(ctx context.Context, accountDBID int64, itemID, content string) string {
+	text := strings.TrimSpace(content)
+	if text == "" {
+		return ""
+	}
+	rows, err := s.Store.DB.QueryContext(ctx, `
+		SELECT item_id, keyword, match_type, reply_text
+		FROM reply_rules
+		WHERE enabled = 1 AND (account_id IS NULL OR account_id = ?)
+		ORDER BY id ASC
+	`, accountDBID)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+
+	lowerText := strings.ToLower(text)
+	for rows.Next() {
+		var ruleItemID, kw, matchType, replyText string
+		if rows.Scan(&ruleItemID, &kw, &matchType, &replyText) != nil {
+			continue
+		}
+		if strings.TrimSpace(ruleItemID) != "" && strings.TrimSpace(ruleItemID) != strings.TrimSpace(itemID) {
+			continue
+		}
+		k := strings.TrimSpace(kw)
+		if k == "" || strings.TrimSpace(replyText) == "" {
+			continue
+		}
+		matched := false
+		switch strings.ToLower(strings.TrimSpace(matchType)) {
+		case "exact":
+			matched = strings.EqualFold(text, k)
+		case "regex":
+			if re, rErr := regexp.Compile(k); rErr == nil {
+				matched = re.MatchString(text)
+			}
+		default: // contains
+			matched = strings.Contains(lowerText, strings.ToLower(k))
+		}
+		if matched {
+			return replyText
+		}
+	}
+	return ""
 }

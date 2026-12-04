@@ -652,38 +652,136 @@ func HydrateOrdersByIDs(ctx context.Context, cookie string, orderNos []string, c
 	}
 }
 
+// MatchProductIDForItem resolves the bound product_id for an item via:
+// 1) platform_items.product_id by (account_id, item_id)
+// 2) listings.product_id by (account_id, item_id)
+// 3) active products title_keywords_json case-insensitive match against itemTitle (longest keyword wins),
+//    backfilling platform_items.product_id where NULL when itemID != "".
+func MatchProductIDForItem(ctx context.Context, store *db.Store, accountDBID int64, itemID, itemTitle string) *int64 {
+	if store == nil || store.DB == nil {
+		return nil
+	}
+	iid := strings.TrimSpace(itemID)
+	title := strings.TrimSpace(itemTitle)
+
+	// 1. platform_items.product_id
+	if iid != "" {
+		var pid sql.NullInt64
+		if err := store.DB.QueryRowContext(ctx, `
+			SELECT product_id FROM platform_items
+			WHERE account_id = ? AND item_id = ? AND product_id IS NOT NULL
+			LIMIT 1
+		`, accountDBID, iid).Scan(&pid); err == nil && pid.Valid {
+			v := pid.Int64
+			return &v
+		}
+		// 2. listings.product_id
+		if err := store.DB.QueryRowContext(ctx, `
+			SELECT product_id FROM listings
+			WHERE account_id = ? AND item_id = ? AND product_id IS NOT NULL
+			ORDER BY id DESC LIMIT 1
+		`, accountDBID, iid).Scan(&pid); err == nil && pid.Valid {
+			v := pid.Int64
+			_, _ = store.DB.ExecContext(ctx, `
+				UPDATE platform_items SET product_id = ?, updated_at = ?
+				WHERE account_id = ? AND item_id = ? AND product_id IS NULL
+			`, v, db.FormatUTCTime(db.NowUTC()), accountDBID, iid)
+			return &v
+		}
+	}
+
+	// 3. Active products title_keywords_json (longest keyword wins, case-insensitive)
+	if title == "" {
+		return nil
+	}
+	lowerTitle := strings.ToLower(title)
+	rows, err := store.DB.QueryContext(ctx, `
+		SELECT id, title_keywords_json FROM products WHERE active = 1 ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var bestPID *int64
+	bestLen := 0
+	for rows.Next() {
+		var pid int64
+		var kwJSON string
+		if rows.Scan(&pid, &kwJSON) != nil {
+			continue
+		}
+		var keywords []string
+		if err := json.Unmarshal([]byte(kwJSON), &keywords); err != nil {
+			continue
+		}
+		for _, kw := range keywords {
+			k := strings.TrimSpace(kw)
+			if k == "" {
+				continue
+			}
+			if strings.Contains(lowerTitle, strings.ToLower(k)) {
+				kLen := len([]rune(k))
+				if kLen > bestLen {
+					bestLen = kLen
+					v := pid
+					bestPID = &v
+				}
+			}
+		}
+	}
+
+	if bestPID != nil && iid != "" {
+		_, _ = store.DB.ExecContext(ctx, `
+			UPDATE platform_items SET product_id = ?, updated_at = ?
+			WHERE account_id = ? AND item_id = ? AND product_id IS NULL
+		`, *bestPID, db.FormatUTCTime(db.NowUTC()), accountDBID, iid)
+	}
+	return bestPID
+}
+
 // ListSellerOrders lists seller orders via merchant.sold.get, falling back to C2C IM discovery
 // plus knownOrderNos batch hydration when personal sellers get an empty list.
 func ListSellerOrders(ctx context.Context, cookie string, page, pageSize int, knownOrderNos []string, opts *MTOPOptions) *MerchantSoldPageResult {
 	res := FetchMerchantSoldPage(ctx, cookie, "ALL", page, pageSize, nil, opts)
-	if !res.Success || len(res.Orders) > 0 || page > 1 {
+	if !res.Success {
 		return res
 	}
-	sellerUID := ExtractAccountID(cookie)
-	convMap := DiscoverPersonalSellerOrdersViaIM(ctx, cookie, sellerUID, 12, opts)
+	if len(res.Orders) == 0 && page <= 1 {
+		sellerUID := ExtractAccountID(cookie)
+		convMap := DiscoverPersonalSellerOrdersViaIM(ctx, cookie, sellerUID, 12, opts)
 
-	var candidates []string
-	seen := make(map[string]bool)
-	for oid := range convMap {
-		if !seen[oid] {
-			seen[oid] = true
-			candidates = append(candidates, oid)
+		var candidates []string
+		seen := make(map[string]bool)
+		for oid := range convMap {
+			if !seen[oid] {
+				seen[oid] = true
+				candidates = append(candidates, oid)
+			}
+		}
+		for _, k := range knownOrderNos {
+			c := strings.TrimSpace(k)
+			if c != "" && !seen[c] {
+				seen[c] = true
+				candidates = append(candidates, c)
+			}
+		}
+		if len(candidates) > 0 {
+			hydrated := HydrateOrdersByIDs(ctx, cookie, candidates, convMap, false, opts)
+			res.Orders = hydrated.Orders
+			res.TotalCount = len(hydrated.Orders)
 		}
 	}
-	for _, k := range knownOrderNos {
-		c := strings.TrimSpace(k)
-		if c != "" && !seen[c] {
-			seen[c] = true
-			candidates = append(candidates, c)
+
+	// Hydrate any shippable order missing PaidTime or ConversationID via FetchOrderDetail.
+	for i := range res.Orders {
+		if res.Orders[i].CanShip && (res.Orders[i].PaidTime == "" || res.Orders[i].ConversationID == "") {
+			det := FetchOrderDetail(ctx, cookie, res.Orders[i].OrderNo, opts)
+			if det != nil && det.Success && det.IsSeller {
+				res.Orders[i] = mergeOrderNodes(res.Orders[i], det.OrderNode)
+			}
 		}
 	}
-	if len(candidates) == 0 {
-		return res
-	}
-
-	hydrated := HydrateOrdersByIDs(ctx, cookie, candidates, convMap, false, opts)
-	res.Orders = hydrated.Orders
-	res.TotalCount = len(hydrated.Orders)
 	return res
 }
 
@@ -702,30 +800,107 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 	}
 
 	status := mapOrderStatusText(node)
-	nowStr := db.FormatUTCTime(db.NowUTC())
-	isHistInt := 0
-	if isHistory {
-		isHistInt = 1
+	nowUTC := db.NowUTC()
+	nowStr := db.FormatUTCTime(nowUTC)
+
+	orderCreatedAt := ParseOrderTime(node.CreateTime)
+	paidAt := ParseOrderTime(node.PaidTime)
+	shippedAt := ParseOrderTime(node.ShippedTime)
+	completedAt := ParseOrderTime(node.CompletedTime)
+	closedAt := ParseOrderTime(node.ClosedTime)
+	refundAt := ParseOrderTime(node.RefundTime)
+
+	if paidAt == nil && (status == "paid" || status == "shipped" || status == "completed") {
+		if orderCreatedAt != nil {
+			t := *orderCreatedAt
+			paidAt = &t
+		} else if status == "paid" {
+			t := nowUTC
+			paidAt = &t
+		} else if shippedAt != nil {
+			t := *shippedAt
+			paidAt = &t
+		} else if completedAt != nil {
+			t := *completedAt
+			paidAt = &t
+		} else {
+			t := nowUTC
+			paidAt = &t
+		}
+	}
+
+	convID := stripGoofishDomain(node.ConversationID)
+	if convID == "" {
+		var foundCID string
+		if err := store.DB.QueryRowContext(ctx, `
+			SELECT conversation_id FROM chat_conversations
+			WHERE account_id = ? AND order_no = ? AND TRIM(conversation_id) != ''
+			ORDER BY id DESC LIMIT 1
+		`, accountDBID, node.OrderNo).Scan(&foundCID); err == nil && foundCID != "" {
+			convID = stripGoofishDomain(foundCID)
+		} else if node.BuyerID != "" {
+			if err := store.DB.QueryRowContext(ctx, `
+				SELECT conversation_id FROM chat_conversations
+				WHERE account_id = ? AND buyer_id = ? AND TRIM(conversation_id) != ''
+				ORDER BY last_message_at DESC, id DESC LIMIT 1
+			`, accountDBID, stripGoofishDomain(node.BuyerID)).Scan(&foundCID); err == nil && foundCID != "" {
+				convID = stripGoofishDomain(foundCID)
+			}
+		}
 	}
 
 	var existingID int64
-	err := store.DB.QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ?`, node.OrderNo).Scan(&existingID)
+	var existingProdID sql.NullInt64
+	var existingConvID, existingItemID, existingItemTitle, existingSource string
+	var existingIsHist bool
+	err := store.DB.QueryRowContext(ctx, `
+		SELECT id, product_id, conversation_id, item_id, item_title, is_history, source
+		FROM orders WHERE order_no = ?
+	`, node.OrderNo).Scan(&existingID, &existingProdID, &existingConvID, &existingItemID, &existingItemTitle, &existingIsHist, &existingSource)
+
+	var productID *int64
+	if err == nil && existingProdID.Valid {
+		v := existingProdID.Int64
+		productID = &v
+	}
+	if productID == nil {
+		effItemID := firstNonEmpty(node.ItemID, existingItemID)
+		effItemTitle := firstNonEmpty(node.ItemTitle, existingItemTitle)
+		productID = MatchProductIDForItem(ctx, store, accountDBID, effItemID, effItemTitle)
+	}
+	if convID == "" && existingConvID != "" {
+		convID = stripGoofishDomain(existingConvID)
+	}
+
 	if err == sql.ErrNoRows {
-		res, err := store.DB.ExecContext(ctx, `
+		isHistInt := 0
+		if isHistory {
+			isHistInt = 1
+		}
+		res, insErr := store.DB.ExecContext(ctx, `
 			INSERT INTO orders
-			(account_id, order_no, item_id, item_title, item_image, buyer_id, buyer_nick, conversation_id,
-			 amount, quantity, status, source, channel, is_history, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xianyu', ?, ?, ?)
-		`, accountDBID, node.OrderNo, node.ItemID, node.ItemTitle, node.ItemImage, node.BuyerID, node.BuyerNick, node.ConversationID,
-			node.AmountCNY, node.Quantity, status, source, isHistInt, nowStr, nowStr)
-		if err != nil {
-			return nil, false, err
+			(account_id, order_no, product_id, item_id, item_title, item_image, buyer_id, buyer_nick, conversation_id,
+			 amount, quantity, status, source, channel, is_history,
+			 order_created_at, paid_at, shipped_at, completed_at, closed_at, refund_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xianyu', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, accountDBID, node.OrderNo, productID, node.ItemID, node.ItemTitle, node.ItemImage, node.BuyerID, node.BuyerNick, convID,
+			node.AmountCNY, node.Quantity, status, source, isHistInt,
+			db.FormatUTCTimePtr(orderCreatedAt), db.FormatUTCTimePtr(paidAt), db.FormatUTCTimePtr(shippedAt),
+			db.FormatUTCTimePtr(completedAt), db.FormatUTCTimePtr(closedAt), db.FormatUTCTimePtr(refundAt),
+			nowStr, nowStr)
+		if insErr != nil {
+			return nil, false, insErr
 		}
 		existingID, _ = res.LastInsertId()
 	} else if err == nil {
-		_, err = store.DB.ExecContext(ctx, `
+		if existingIsHist || strings.EqualFold(existingSource, "history") {
+			isHistory = true
+			source = existingSource
+		}
+		_, updErr := store.DB.ExecContext(ctx, `
 			UPDATE orders
-			SET item_id = CASE WHEN ? != '' THEN ? ELSE item_id END,
+			SET product_id = COALESCE(product_id, ?),
+			    item_id = CASE WHEN ? != '' THEN ? ELSE item_id END,
 			    item_title = CASE WHEN ? != '' THEN ? ELSE item_title END,
 			    item_image = CASE WHEN ? != '' THEN ? ELSE item_image END,
 			    buyer_id = CASE WHEN ? != '' THEN ? ELSE buyer_id END,
@@ -733,13 +908,23 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 			    conversation_id = CASE WHEN ? != '' THEN ? ELSE conversation_id END,
 			    amount = CASE WHEN ? > 0 THEN ? ELSE amount END,
 			    status = ?,
+			    order_created_at = COALESCE(order_created_at, ?),
+			    paid_at = COALESCE(paid_at, ?),
+			    shipped_at = COALESCE(shipped_at, ?),
+			    completed_at = COALESCE(completed_at, ?),
+			    closed_at = COALESCE(closed_at, ?),
+			    refund_at = COALESCE(refund_at, ?),
 			    updated_at = ?
 			WHERE id = ?
-		`, node.ItemID, node.ItemID, node.ItemTitle, node.ItemTitle, node.ItemImage, node.ItemImage,
-			node.BuyerID, node.BuyerID, node.BuyerNick, node.BuyerNick, node.ConversationID, node.ConversationID,
-			node.AmountCNY, node.AmountCNY, status, nowStr, existingID)
-		if err != nil {
-			return nil, false, err
+		`, productID,
+			node.ItemID, node.ItemID, node.ItemTitle, node.ItemTitle, node.ItemImage, node.ItemImage,
+			node.BuyerID, node.BuyerID, node.BuyerNick, node.BuyerNick, convID, convID,
+			node.AmountCNY, node.AmountCNY, status,
+			db.FormatUTCTimePtr(orderCreatedAt), db.FormatUTCTimePtr(paidAt), db.FormatUTCTimePtr(shippedAt),
+			db.FormatUTCTimePtr(completedAt), db.FormatUTCTimePtr(closedAt), db.FormatUTCTimePtr(refundAt),
+			nowStr, existingID)
+		if updErr != nil {
+			return nil, false, updErr
 		}
 	} else {
 		return nil, false, err
@@ -749,18 +934,25 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 		ID:             existingID,
 		AccountID:      accountDBID,
 		OrderNo:        node.OrderNo,
-		ItemID:         node.ItemID,
-		ItemTitle:      node.ItemTitle,
+		ProductID:      productID,
+		ItemID:         firstNonEmpty(node.ItemID, existingItemID),
+		ItemTitle:      firstNonEmpty(node.ItemTitle, existingItemTitle),
 		ItemImage:      node.ItemImage,
 		BuyerID:        node.BuyerID,
 		BuyerNick:      node.BuyerNick,
-		ConversationID: node.ConversationID,
+		ConversationID: convID,
 		Amount:         node.AmountCNY,
 		Quantity:       node.Quantity,
 		Status:         status,
 		Source:         source,
 		Channel:        "xianyu",
 		IsHistory:      isHistory,
+		OrderCreatedAt: orderCreatedAt,
+		PaidAt:         paidAt,
+		ShippedAt:      shippedAt,
+		CompletedAt:    completedAt,
+		ClosedAt:       closedAt,
+		RefundAt:       refundAt,
 	}
 	return ord, ShouldTriggerAutoFulfill(ord), nil
 }
@@ -1139,6 +1331,10 @@ func mergeOrderNodes(base, extra OrderNode) OrderNode {
 func mapOrderStatusText(n OrderNode) string {
 	st := n.StatusText
 	switch {
+	case containsAny(st, []string{"退款成功", "已退款", "钱款已原路退返"}):
+		return "refunded"
+	case containsAny(st, []string{"退款中", "退货中", "待卖家处理", "买家申请退款"}):
+		return "refunding"
 	case containsAny(st, []string{"退款", "退货", "REFUND"}):
 		return "refunded"
 	case containsAny(st, []string{"已关闭", "交易关闭", "TRADE_CLOSED"}):
