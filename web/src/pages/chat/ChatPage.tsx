@@ -90,17 +90,100 @@ export interface ChatPageProps {
   onOpenOrder?: (orderNo: string) => void
 }
 
-async function fetchConversations(accountId?: number): Promise<NormalizedConversation[]> {
+interface ConversationsPage {
+  items: NormalizedConversation[]
+  total: number
+}
+
+interface ConversationMessagesPage {
+  items: NormalizedMessage[]
+  hasMore: boolean
+  nextBefore: number | null
+}
+
+function parseTimestampMs(raw: string): number {
+  if (!raw) return Number.NaN
+  const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T')
+  return Date.parse(normalized)
+}
+
+function payloadRichness(msg: NormalizedMessage): number {
+  let score = msg.orderNo ? 1 : 0
+  if (!msg.payload) return score
+  for (const val of Object.values(msg.payload)) {
+    if (Array.isArray(val)) {
+      if (val.length > 0) score += 2
+    } else if (val !== undefined && val !== null && val !== '' && val !== false) {
+      score += 1
+    }
+  }
+  return score
+}
+
+function pickPreferredMessage(
+  a: NormalizedMessage,
+  b: NormalizedMessage
+): NormalizedMessage {
+  const scoreA = payloadRichness(a)
+  const scoreB = payloadRichness(b)
+  if (scoreA !== scoreB) {
+    return scoreA > scoreB ? a : b
+  }
+  if (a.id !== null && b.id !== null) {
+    return a.id <= b.id ? a : b
+  }
+  return a.id !== null ? a : b
+}
+
+function dedupMessages(list: NormalizedMessage[]): NormalizedMessage[] {
+  const seenIds = new Set<number>()
+  const uniqueById: NormalizedMessage[] = []
+  for (const msg of list) {
+    if (msg.id !== null) {
+      if (seenIds.has(msg.id)) continue
+      seenIds.add(msg.id)
+    }
+    uniqueById.push(msg)
+  }
+
+  const result: NormalizedMessage[] = []
+  for (const msg of uniqueById) {
+    const prev = result[result.length - 1]
+    if (
+      prev &&
+      prev.direction === msg.direction &&
+      prev.content === msg.content
+    ) {
+      const prevTs = parseTimestampMs(prev.createdAt)
+      const currTs = parseTimestampMs(msg.createdAt)
+      if (
+        !Number.isNaN(prevTs) &&
+        !Number.isNaN(currTs) &&
+        Math.abs(currTs - prevTs) <= 5000
+      ) {
+        result[result.length - 1] = pickPreferredMessage(prev, msg)
+        continue
+      }
+    }
+    result.push(msg)
+  }
+  return result
+}
+
+async function fetchConversations(
+  accountId?: number,
+  limit = 200
+): Promise<ConversationsPage> {
   try {
     const raw = await api<Record<string, unknown>>(
-      `/chat/conversations${buildQuery({ account_id: accountId, limit: 200 })}`
+      `/chat/conversations${buildQuery({ account_id: accountId, limit })}`
     )
     const list = Array.isArray(raw)
       ? raw
       : Array.isArray(raw?.items)
         ? (raw.items as Record<string, unknown>[])
         : []
-    return list.map((c, idx) => {
+    const items: NormalizedConversation[] = list.map((c, idx) => {
       const accId = Number(c.account_id ?? 0)
       const convId = String(c.conversation_id ?? c.session_id ?? c.id ?? idx)
       const localId = typeof c.id === 'number' ? c.id : null
@@ -123,9 +206,14 @@ async function fetchConversations(accountId?: number): Promise<NormalizedConvers
         role: String(c.role ?? ''),
       }
     })
+    const total =
+      !Array.isArray(raw) && typeof raw?.total === 'number'
+        ? raw.total
+        : items.length
+    return { items, total }
   } catch {
     // Fallback to /messages aggregation
-    const msgs = await apiClient.listMessages({ account_id: accountId, limit: 200 })
+    const msgs = await apiClient.listMessages({ account_id: accountId, limit })
     const map = new Map<string, NormalizedConversation>()
     for (const m of msgs) {
       const key = `${m.account_id}:${m.conversation_id}`
@@ -150,24 +238,32 @@ async function fetchConversations(accountId?: number): Promise<NormalizedConvers
         })
       }
     }
-    return Array.from(map.values())
+    const items = Array.from(map.values())
+    return { items, total: items.length }
   }
 }
 
 async function fetchConversationMessages(
-  conv: NormalizedConversation
-): Promise<NormalizedMessage[]> {
+  conv: NormalizedConversation,
+  opts?: { sync?: boolean; before?: number; limit?: number }
+): Promise<ConversationMessagesPage> {
+  const limit = opts?.limit ?? 100
   if (conv.localId !== null) {
     try {
+      const qs = buildQuery({
+        limit,
+        sync: opts?.sync ? 1 : undefined,
+        before: opts?.before,
+      })
       const raw = await api<Record<string, unknown>>(
-        `/chat/conversations/${conv.localId}/messages?limit=100`
+        `/chat/conversations/${conv.localId}/messages${qs}`
       )
       const list = Array.isArray(raw)
         ? raw
         : Array.isArray(raw?.items)
           ? (raw.items as Record<string, unknown>[])
           : []
-      return list.map((m, idx) => {
+      const items: NormalizedMessage[] = list.map((m, idx) => {
         const dir = String(m.direction ?? 'in')
         const card = (m.card ?? m.extra) as Record<string, unknown> | undefined
         const payload = (
@@ -192,27 +288,41 @@ async function fetchConversationMessages(
           orderNo,
         }
       })
-    } catch {
+      const hasMore = Boolean(!Array.isArray(raw) && raw?.has_more)
+      const nextBeforeRaw = !Array.isArray(raw) ? raw?.next_before : null
+      const nextBefore =
+        typeof nextBeforeRaw === 'number' && Number.isFinite(nextBeforeRaw)
+          ? nextBeforeRaw
+          : null
+      return { items, hasMore, nextBefore }
+    } catch (err) {
+      if (opts?.before !== undefined) {
+        throw err
+      }
       // Fallback below
     }
   }
   const msgs: ChatMessageRecord[] = await apiClient.listMessages({
     account_id: conv.accountId,
     conversation_id: conv.conversationId,
-    limit: 100,
+    limit,
   })
-  return msgs
-    .slice()
-    .reverse()
-    .map((m) => ({
-      key: String(m.id),
-      id: m.id,
-      direction: m.direction === 'out' ? 'out' : 'in',
-      sender: m.sender_id,
-      content: m.content,
-      createdAt: m.created_at,
-      msgType: 'text',
-    }))
+  return {
+    items: msgs
+      .slice()
+      .reverse()
+      .map((m) => ({
+        key: String(m.id),
+        id: m.id,
+        direction: m.direction === 'out' ? 'out' : 'in',
+        sender: m.sender_id,
+        content: m.content,
+        createdAt: m.created_at,
+        msgType: 'text',
+      })),
+    hasMore: false,
+    nextBefore: null,
+  }
 }
 
 export function ChatPage(props: ChatPageProps = {}) {
@@ -265,6 +375,23 @@ function ChatWorkspace(props: ChatPageProps) {
     ? `${targetAccountId}|${targetConversationId}|${targetBuyerId}|${targetOrderNo}|${targetItemId}`
     : ''
 
+  // Pagination & thread sync state
+  const [convLimit, setConvLimit] = useState(200)
+  const syncedConvAtRef = useRef<Record<string, number>>({})
+  const pendingSyncConvRef = useRef<Record<string, boolean>>({})
+  const prevActiveKeyRef = useRef<string>('')
+  const [manualSyncing, setManualSyncing] = useState(false)
+  const [olderMessagesByConv, setOlderMessagesByConv] = useState<
+    Record<string, NormalizedMessage[]>
+  >({})
+  const [olderHasMoreByConv, setOlderHasMoreByConv] = useState<
+    Record<string, boolean>
+  >({})
+  const [olderNextBeforeByConv, setOlderNextBeforeByConv] = useState<
+    Record<string, number | null>
+  >({})
+  const [loadingOlder, setLoadingOlder] = useState(false)
+
   // Composer state
   const [draftText, setDraftText] = useState('')
   const [dryRun, setDryRun] = useState(false)
@@ -287,11 +414,13 @@ function ChatWorkspace(props: ChatPageProps) {
   })
 
   const conversationsQuery = useQuery({
-    queryKey: ['chat-conversations', accountFilter],
+    queryKey: ['chat-conversations', accountFilter, convLimit],
     queryFn: () =>
       fetchConversations(
-        accountFilter !== 'all' ? Number(accountFilter) : undefined
+        accountFilter !== 'all' ? Number(accountFilter) : undefined,
+        convLimit
       ),
+    placeholderData: (prev) => prev,
     refetchInterval: 10_000,
   })
 
@@ -305,7 +434,9 @@ function ChatWorkspace(props: ChatPageProps) {
   })
 
   const accounts = accountsQuery.data ?? []
-  const conversations = conversationsQuery.data ?? []
+  const conversations = conversationsQuery.data?.items ?? []
+  const conversationsTotal =
+    conversationsQuery.data?.total ?? conversations.length
   const allOrders = ordersQuery.data ?? []
   const syncItems = syncStatusQuery.data?.items ?? []
   const activeSync = syncItems.find((s) => s.status === 'running')
@@ -426,18 +557,105 @@ function ChatWorkspace(props: ChatPageProps) {
     return filteredConversations[0] ?? null
   }, [conversations, filteredConversations, selectedKey, isResolvingUrlTarget])
 
+  if (activeConv?.key && prevActiveKeyRef.current !== activeConv.key) {
+    prevActiveKeyRef.current = activeConv.key
+    const now = Date.now()
+    const lastSynced = syncedConvAtRef.current[activeConv.key] ?? 0
+    if (now - lastSynced >= 25_000) {
+      pendingSyncConvRef.current[activeConv.key] = true
+    }
+  }
+
   const messagesQuery = useQuery({
     queryKey: ['chat-messages', activeConv?.key],
-    queryFn: () => fetchConversationMessages(activeConv!),
+    queryFn: () => {
+      const conv = activeConv!
+      const shouldSync = Boolean(pendingSyncConvRef.current[conv.key])
+      if (shouldSync) {
+        delete pendingSyncConvRef.current[conv.key]
+        syncedConvAtRef.current[conv.key] = Date.now()
+      }
+      return fetchConversationMessages(conv, { sync: shouldSync, limit: 100 })
+    },
     enabled: Boolean(activeConv),
     refetchInterval: 8000,
   })
 
-  const messages = messagesQuery.data ?? []
+  const activeConvKey = activeConv?.key ?? ''
+  const latestMessages = messagesQuery.data?.items ?? []
+  const olderMessages = activeConvKey
+    ? (olderMessagesByConv[activeConvKey] ?? [])
+    : []
+  const hasLoadedOlder = activeConvKey
+    ? Object.prototype.hasOwnProperty.call(olderHasMoreByConv, activeConvKey)
+    : false
+  const hasMore = hasLoadedOlder
+    ? Boolean(olderHasMoreByConv[activeConvKey])
+    : Boolean(messagesQuery.data?.hasMore)
+  const nextBefore = hasLoadedOlder
+    ? (olderNextBeforeByConv[activeConvKey] ?? null)
+    : (messagesQuery.data?.nextBefore ?? null)
+
+  const messages = useMemo(
+    () => dedupMessages([...olderMessages, ...latestMessages]),
+    [olderMessages, latestMessages]
+  )
+
+  const lastLatestMessageKey =
+    latestMessages.length > 0
+      ? latestMessages[latestMessages.length - 1]?.key
+      : ''
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [activeConv?.key, messages.length])
+  }, [activeConv?.key, lastLatestMessageKey])
+
+  const handleRefreshThread = async () => {
+    if (!activeConv) return
+    setManualSyncing(true)
+    try {
+      pendingSyncConvRef.current[activeConv.key] = true
+      await messagesQuery.refetch()
+      void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
+    } finally {
+      setManualSyncing(false)
+    }
+  }
+
+  const handleLoadOlderMessages = async () => {
+    if (
+      !activeConv ||
+      activeConv.localId === null ||
+      nextBefore === null ||
+      loadingOlder
+    ) {
+      return
+    }
+    const convKey = activeConv.key
+    setLoadingOlder(true)
+    try {
+      const page = await fetchConversationMessages(activeConv, {
+        before: nextBefore,
+        limit: 100,
+      })
+      setOlderMessagesByConv((prev) => ({
+        ...prev,
+        [convKey]: [...page.items, ...(prev[convKey] ?? [])],
+      }))
+      setOlderHasMoreByConv((prev) => ({
+        ...prev,
+        [convKey]: page.hasMore,
+      }))
+      setOlderNextBeforeByConv((prev) => ({
+        ...prev,
+        [convKey]: page.nextBefore,
+      }))
+    } catch (err) {
+      toast.error(errorMessage(err, '加载更早历史消息失败'))
+    } finally {
+      setLoadingOlder(false)
+    }
+  }
 
   const relatedOrders = useMemo<OrderRecord[]>(() => {
     if (!activeConv) return []
@@ -559,7 +777,7 @@ function ChatWorkspace(props: ChatPageProps) {
           totalUnread > 0 ? (
             <Badge variant="destructive">未读 {totalUnread}</Badge>
           ) : (
-            <Badge variant="secondary">{conversations.length} 个会话</Badge>
+            <Badge variant="secondary">{conversationsTotal} 个会话</Badge>
           )
         }
         actions={
@@ -626,7 +844,7 @@ function ChatWorkspace(props: ChatPageProps) {
       {/* 3-Pane IM Workspace */}
       <div className="grid h-[calc(100vh-15.5rem)] min-h-[540px] grid-cols-1 overflow-hidden rounded-xl border bg-card lg:grid-cols-12">
         {/* LEFT PANE: Session List */}
-        <div className="flex flex-col border-b lg:col-span-3 lg:border-r lg:border-b-0 min-h-0">
+        <div className="flex flex-col border-b lg:col-span-3 lg:border-r lg:border-b-0 min-h-0 min-w-0 overflow-hidden">
           <div className="space-y-2 border-b p-3">
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -638,8 +856,14 @@ function ChatWorkspace(props: ChatPageProps) {
               />
             </div>
             <div className="flex items-center justify-between gap-2">
-              <Select value={accountFilter} onValueChange={setAccountFilter}>
-                <SelectTrigger className="h-8 text-xs flex-1">
+              <Select
+                value={accountFilter}
+                onValueChange={(val) => {
+                  setAccountFilter(val)
+                  setConvLimit(200)
+                }}
+              >
+                <SelectTrigger className="h-8 text-xs flex-1 min-w-0">
                   <SelectValue placeholder="全部账号" />
                 </SelectTrigger>
                 <SelectContent>
@@ -681,7 +905,7 @@ function ChatWorkspace(props: ChatPageProps) {
             </div>
           </div>
 
-          <ScrollArea className="flex-1 min-h-0">
+          <ScrollArea className="flex-1 min-h-0 w-full">
             {conversationsQuery.isLoading ? (
               <div className="space-y-2 p-3">
                 {Array.from({ length: 6 }).map((_, i) => (
@@ -693,7 +917,7 @@ function ChatWorkspace(props: ChatPageProps) {
                 暂无匹配的客服会话
               </div>
             ) : (
-              <div className="divide-y">
+              <div className="w-full min-w-0 divide-y">
                 {filteredConversations.map((conv) => {
                   const isActive = activeConv?.key === conv.key
                   return (
@@ -705,7 +929,7 @@ function ChatWorkspace(props: ChatPageProps) {
                         void handleMarkRead(conv)
                       }}
                       className={cn(
-                        'flex w-full items-start gap-2.5 px-3 py-2.5 text-left transition-colors cursor-pointer',
+                        'flex w-full max-w-full min-w-0 overflow-hidden items-start gap-2.5 px-3 py-2.5 text-left transition-colors cursor-pointer',
                         isActive ? 'bg-primary/10' : 'hover:bg-muted/60'
                       )}
                     >
@@ -724,7 +948,7 @@ function ChatWorkspace(props: ChatPageProps) {
                         </div>
                       )}
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center justify-between gap-1">
+                        <div className="flex min-w-0 items-center justify-between gap-1">
                           <div className="flex min-w-0 items-center gap-1">
                             <span className="truncate text-xs font-semibold">
                               {conv.buyerNick}
@@ -747,14 +971,14 @@ function ChatWorkspace(props: ChatPageProps) {
                             {conv.itemTitle}
                           </div>
                         )}
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center justify-between gap-2">
                           <span className="truncate text-xs text-muted-foreground">
                             {conv.lastMessage || '（无文本消息）'}
                           </span>
                           {conv.unreadCount > 0 && (
                             <Badge
                               variant="destructive"
-                              className="h-4 min-w-4 px-1 text-[10px]"
+                              className="h-4 min-w-4 shrink-0 px-1 text-[10px]"
                             >
                               {conv.unreadCount}
                             </Badge>
@@ -764,13 +988,31 @@ function ChatWorkspace(props: ChatPageProps) {
                     </button>
                   )
                 })}
+                {conversationsTotal > conversations.length && convLimit < 500 && (
+                  <div className="p-2.5 text-center">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 w-full text-xs"
+                      disabled={conversationsQuery.isFetching}
+                      onClick={() =>
+                        setConvLimit((prev) => Math.min(500, prev + 200))
+                      }
+                    >
+                      {conversationsQuery.isFetching && (
+                        <Loader2 className="size-3 animate-spin" />
+                      )}
+                      加载更多会话（已显示 {conversations.length} / {conversationsTotal}）
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
           </ScrollArea>
         </div>
 
         {/* CENTER PANE: Message Thread & Composer */}
-        <div className="flex flex-col lg:col-span-6 lg:border-r min-h-0">
+        <div className="flex flex-col lg:col-span-6 lg:border-r min-h-0 min-w-0 overflow-hidden">
           {!activeConv ? (
             isResolvingUrlTarget ? (
               <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
@@ -791,13 +1033,13 @@ function ChatWorkspace(props: ChatPageProps) {
           ) : (
             <>
               {/* Thread Header */}
-              <div className="flex items-center justify-between gap-2 border-b px-4 py-2.5">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between gap-2 border-b px-4 py-2.5 min-w-0">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 min-w-0">
                     <span className="truncate text-sm font-semibold">
                       {activeConv.buyerNick}
                     </span>
-                    <span className="font-mono text-[11px] text-muted-foreground">
+                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
                       {activeConv.buyerId}
                     </span>
                   </div>
@@ -807,33 +1049,66 @@ function ChatWorkspace(props: ChatPageProps) {
                     </div>
                   )}
                 </div>
-                {activeConv.unreadCount > 0 && (
+                <div className="flex items-center gap-1 shrink-0">
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="h-7 text-xs"
-                    onClick={() => void handleMarkRead(activeConv)}
+                    className="h-7 px-2 text-xs"
+                    disabled={manualSyncing || messagesQuery.isFetching}
+                    onClick={() => void handleRefreshThread()}
                   >
-                    <CheckCheck className="size-3.5" />
-                    标为已读
+                    <RefreshCw
+                      className={cn(
+                        'size-3.5',
+                        (manualSyncing || messagesQuery.isFetching) && 'animate-spin'
+                      )}
+                    />
+                    刷新对话
                   </Button>
-                )}
+                  {activeConv.unreadCount > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => void handleMarkRead(activeConv)}
+                    >
+                      <CheckCheck className="size-3.5" />
+                      标为已读
+                    </Button>
+                  )}
+                </div>
               </div>
 
               {/* Scrollable Messages */}
-              <ScrollArea className="flex-1 min-h-0 p-4">
+              <ScrollArea className="flex-1 min-h-0 w-full">
                 {messagesQuery.isLoading ? (
-                  <div className="space-y-3">
+                  <div className="w-full min-w-0 space-y-3 p-4">
                     {Array.from({ length: 5 }).map((_, i) => (
                       <Skeleton key={i} className="h-12 w-2/3 rounded-lg" />
                     ))}
                   </div>
                 ) : messages.length === 0 ? (
-                  <div className="py-12 text-center text-xs text-muted-foreground">
+                  <div className="w-full min-w-0 p-4 py-12 text-center text-xs text-muted-foreground">
                     暂无历史消息，可点击右上角「全量历史同步」拉取。
                   </div>
                 ) : (
-                  <div className="space-y-3">
+                  <div className="w-full min-w-0 space-y-3 p-4">
+                    {hasMore && nextBefore !== null && activeConv.localId !== null && (
+                      <div className="flex justify-center pb-1">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-3 text-xs"
+                          disabled={loadingOlder}
+                          onClick={() => void handleLoadOlderMessages()}
+                        >
+                          {loadingOlder && (
+                            <Loader2 className="size-3 animate-spin" />
+                          )}
+                          {loadingOlder ? '正在加载…' : '加载更早历史消息'}
+                        </Button>
+                      </div>
+                    )}
                     {messages.map((msg) => {
                       const isOut = msg.direction === 'out'
                       const isSys = msg.direction === 'system'
@@ -878,13 +1153,13 @@ function ChatWorkspace(props: ChatPageProps) {
                         <div
                           key={msg.key}
                           className={cn(
-                            'flex flex-col gap-1',
+                            'flex w-full min-w-0 flex-col gap-1',
                             isOut ? 'items-end' : 'items-start'
                           )}
                         >
                           <div
                             className={cn(
-                              'max-w-[78%] rounded-xl px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap break-words',
+                              'max-w-[82%] min-w-0 rounded-xl px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]',
                               isOut
                                 ? 'bg-primary text-primary-foreground'
                                 : 'bg-muted text-foreground'
@@ -976,7 +1251,7 @@ function ChatWorkspace(props: ChatPageProps) {
                                   <span>{msg.content || '[语音消息]'}</span>
                                   <button
                                     type="button"
-                                    onClick={() => void messagesQuery.refetch()}
+                                    onClick={() => void handleRefreshThread()}
                                     className={cn(
                                       'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] underline-offset-2 hover:underline cursor-pointer',
                                       isOut
@@ -1092,17 +1367,17 @@ function ChatWorkspace(props: ChatPageProps) {
         </div>
 
         {/* RIGHT PANE: Buyer & Order Context */}
-        <div className="hidden lg:flex lg:col-span-3 flex-col min-h-0">
+        <div className="hidden lg:flex lg:col-span-3 flex-col min-h-0 min-w-0 overflow-hidden">
           <div className="border-b px-3.5 py-2.5 text-xs font-semibold text-muted-foreground">
             买家与关联订单
           </div>
-          <ScrollArea className="flex-1 min-h-0 p-3.5">
+          <ScrollArea className="flex-1 min-h-0 w-full">
             {!activeConv ? (
-              <div className="py-8 text-center text-xs text-muted-foreground">
+              <div className="w-full min-w-0 p-3.5 py-8 text-center text-xs text-muted-foreground">
                 选择会话查看上下文
               </div>
             ) : (
-              <div className="space-y-4">
+              <div className="w-full min-w-0 space-y-4 p-3.5">
                 {/* Item Card */}
                 {activeConv.itemTitle && (
                   <div className="rounded-lg border bg-muted/20 p-2.5 space-y-2">

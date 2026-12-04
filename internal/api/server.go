@@ -197,10 +197,11 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 		},
 	}
 
-	// Seed default compliance rules and repair rounded 19-digit order numbers idempotently at server startup.
+	// Seed default compliance rules, repair rounded 19-digit order numbers, and deduplicate chat messages at server startup.
 	if store != nil {
 		_ = compliance.EnsureDefaultRules(context.Background(), store)
 		xianyu.RepairRoundedOrderNumbers(context.Background(), store)
+		xianyu.DeduplicateAllChatMessages(context.Background(), store)
 
 		// Startup check: 8 seconds after boot, backfill full history once for any enabled
 		// non-channel account whose local order count is lower than its sold platform_items count.

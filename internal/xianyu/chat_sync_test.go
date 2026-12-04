@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wrs0918/xyhub/internal/db"
 )
@@ -606,5 +607,272 @@ func TestV213_RepairPollutedChatData(t *testing.T) {
 	_ = store.DB.QueryRowContext(ctx, `SELECT buyer_avatar FROM chat_conversations WHERE account_id = ? AND conversation_id = 'c-valid'`, accID).Scan(&avatarAfter)
 	if avatarAfter != "https://img.alicdn.com/new.jpg" {
 		t.Fatalf("expected one-time avatar fix not to re-clear avatar, got %q", avatarAfter)
+	}
+}
+
+func TestV214_LiveAndSyncDeduplication(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "10001", "unb=10001; _m_h5_tk=abc_1")
+
+	// Case 1: Live WS push where bizTag.messageId differs from message["3"]
+	ev := ExtractChatEvent(map[string]any{
+		"body": map[string]any{
+			"syncPushPackage": map[string]any{
+				"data": []any{
+					map[string]any{
+						"1": map[string]any{
+							"2": "conv-dedup-1@goofish",
+							"3": "77001122334455@goofish",
+							"5": int64(1700000100000),
+							"10": map[string]any{
+								"senderUserId":    "20002@goofish",
+								"reminderTitle":   "买家A",
+								"reminderContent": "老板在吗",
+								"bizTag":          `{"messageId":"biz-9999"}`,
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	if ev == nil {
+		t.Fatalf("expected LiveChatEvent")
+	}
+	if ev.ExternalID != "77001122334455" {
+		t.Fatalf("expected canonical message['3'] first, got %q", ev.ExternalID)
+	}
+	if ev.TimestampMS != 1700000100000 {
+		t.Fatalf("expected TimestampMS=1700000100000, got %d", ev.TimestampMS)
+	}
+	if len(ev.CandidateIDs) < 2 {
+		t.Fatalf("expected at least 2 CandidateIDs, got %+v", ev.CandidateIDs)
+	}
+
+	evTime := MSToTime(ev.TimestampMS)
+	ins1, err := UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID:   ev.ExternalID,
+		CandidateIDs: ev.CandidateIDs,
+		SessionID:    ev.ConversationID,
+		SenderID:     ev.SenderID,
+		Direction:    "in",
+		Content:      ev.Content,
+		Type:         "text",
+		CreatedAt:    evTime,
+	}, "live")
+	if err != nil || !ins1 {
+		t.Fatalf("live upsert failed: ins=%v err=%v", ins1, err)
+	}
+
+	// Now ListUserMessages returns the same message with timestamp differing by 400ms
+	innerText, _ := json.Marshal(map[string]any{
+		"contentType": 1,
+		"text":        map[string]any{"text": "老板在吗"},
+	})
+	nm := NormalizeIMPaasMessage(map[string]any{
+		"message": map[string]any{
+			"messageId": "77001122334455",
+			"cid":       "conv-dedup-1@goofish",
+			"sender":    map[string]any{"uid": "20002@goofish"},
+			"createAt":  int64(1700000100400),
+			"content": map[string]any{
+				"contentType": 101,
+				"custom":      map[string]any{"data": base64.StdEncoding.EncodeToString(innerText)},
+			},
+		},
+	}, "10001")
+	if nm == nil {
+		t.Fatalf("expected NormalizedMessage")
+	}
+	ins2, err := UpsertChatMessage(ctx, store, accID, *nm, "incremental")
+	if err != nil || ins2 {
+		t.Fatalf("expected sync upsert to deduplicate (ins=false), got ins=%v err=%v", ins2, err)
+	}
+
+	// Case 2: Live WS push with synthetic lwp-* ID and timestamp 400ms earlier than sync canonical ID
+	tLive := time.UnixMilli(1700000200000).UTC()
+	ins3, err := UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "lwp-conv-dedup-1-20002-1700000200000",
+		SessionID:  "conv-dedup-1",
+		SenderID:   "20002",
+		Direction:  "in",
+		Content:    "能便宜点吗",
+		Type:       "text",
+		CreatedAt:  &tLive,
+	}, "live")
+	if err != nil || !ins3 {
+		t.Fatalf("synthetic live insert failed: ins=%v err=%v", ins3, err)
+	}
+
+	tSync := time.UnixMilli(1700000200400).UTC()
+	ins4, err := UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "88001122334466",
+		SessionID:  "conv-dedup-1",
+		SenderID:   "20002",
+		Direction:  "in",
+		Content:    "能便宜点吗",
+		Type:       "text",
+		CreatedAt:  &tSync,
+	}, "incremental")
+	if err != nil || ins4 {
+		t.Fatalf("expected 400ms cross-source dedup (ins=false), got ins=%v err=%v", ins4, err)
+	}
+
+	var total int
+	_ = store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = 'conv-dedup-1'`, accID).Scan(&total)
+	if total != 2 {
+		t.Fatalf("expected 2 total deduplicated messages, got %d", total)
+	}
+
+	// Verify synthetic lwp-* external_id was upgraded to canonical 88001122334466
+	var upgradedExtID string
+	_ = store.DB.QueryRowContext(ctx, `SELECT external_id FROM messages WHERE account_id = ? AND content = '能便宜点吗'`, accID).Scan(&upgradedExtID)
+	if upgradedExtID != "88001122334466" {
+		t.Fatalf("expected upgraded canonical external_id 88001122334466, got %q", upgradedExtID)
+	}
+}
+
+func TestV214_ManualSendAndEchoDeduplication(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "10001", "unb=10001; _m_h5_tk=abc_1")
+
+	// Verify extractSentMessageID handles common LWP response shapes
+	if got := extractSentMessageID(map[string]any{"messageId": "9001@goofish"}); got != "9001" {
+		t.Fatalf("extractSentMessageID map messageId = %q, want 9001", got)
+	}
+	if got := extractSentMessageID(map[string]any{"1": "9002"}); got != "9002" {
+		t.Fatalf("extractSentMessageID map 1 = %q, want 9002", got)
+	}
+	if got := extractSentMessageID([]any{map[string]any{"1": map[string]any{"messageId": "9003"}}}); got != "9003" {
+		t.Fatalf("extractSentMessageID slice nested = %q, want 9003", got)
+	}
+	if got := extractSentMessageID(map[string]any{"messageId": "0"}); got != "" {
+		t.Fatalf("extractSentMessageID sentinel 0 = %q, want empty", got)
+	}
+
+	// 1. Manual send persisted with manual-* fallback ID
+	tManual := time.UnixMilli(1700000300000).UTC()
+	ins1, err := UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "manual-uuid-1234",
+		SessionID:  "conv-echo-1",
+		SenderID:   "me",
+		Direction:  "out",
+		Content:    "好的，马上发货",
+		Type:       "text",
+		CreatedAt:  &tManual,
+	}, "manual")
+	if err != nil || !ins1 {
+		t.Fatalf("manual insert failed: ins=%v err=%v", ins1, err)
+	}
+
+	// 2. Live WS echo arrives 500ms later with canonical server ID
+	tEcho := time.UnixMilli(1700000300500).UTC()
+	ins2, err := UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "555666777888",
+		SessionID:  "conv-echo-1",
+		SenderID:   "10001",
+		Direction:  "out",
+		Content:    "好的，马上发货",
+		Type:       "text",
+		CreatedAt:  &tEcho,
+	}, "live")
+	if err != nil || ins2 {
+		t.Fatalf("expected live echo to dedup against manual-* (ins=false), got ins=%v err=%v", ins2, err)
+	}
+
+	// 3. Subsequent incremental sync arrives with same canonical server ID
+	ins3, err := UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "555666777888",
+		SessionID:  "conv-echo-1",
+		SenderID:   "10001",
+		Direction:  "out",
+		Content:    "好的，马上发货",
+		Type:       "text",
+		CreatedAt:  &tEcho,
+	}, "incremental")
+	if err != nil || ins3 {
+		t.Fatalf("expected incremental sync to dedup (ins=false), got ins=%v err=%v", ins3, err)
+	}
+
+	var cnt int
+	var extID string
+	_ = store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = 'conv-echo-1'`, accID).Scan(&cnt)
+	_ = store.DB.QueryRowContext(ctx, `SELECT external_id FROM messages WHERE account_id = ? AND conversation_id = 'conv-echo-1'`, accID).Scan(&extID)
+	if cnt != 1 || extID != "555666777888" {
+		t.Fatalf("expected 1 row with canonical external_id 555666777888, got cnt=%d extID=%q", cnt, extID)
+	}
+}
+
+func TestV214_DeduplicateChatMessages(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "10001", "unb=10001; _m_h5_tk=abc_1")
+	nowStr := db.FormatUTCTime(db.NowUTC())
+
+	_, err := store.DB.ExecContext(ctx, `
+		INSERT INTO chat_conversations (account_id, conversation_id, role, buyer_id, buyer_nick, last_message, message_count, created_at, updated_at)
+		VALUES (?, 'conv-clean-1', 'seller', '20002', '买家B', '你好', 99, ?, ?)
+	`, accID, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("seed conversation: %v", err)
+	}
+
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	insertRaw := func(extID, dir, content, msgType, source, payload string, offset time.Duration) {
+		_, err := store.DB.ExecContext(ctx, `
+			INSERT INTO messages (account_id, external_id, conversation_id, sender_id, buyer_name, item_id, direction, content, handled, created_at, msg_type, source, payload_json, sender_nick, platform_version)
+			VALUES (?, ?, 'conv-clean-1', '20002', '', '', ?, ?, 1, ?, ?, ?, ?, '', 0)
+		`, accID, extID, dir, content, db.FormatUTCTime(base.Add(offset)), msgType, source, payload)
+		if err != nil {
+			t.Fatalf("insertRaw %s: %v", extID, err)
+		}
+	}
+
+	// 1. Existing live + incremental duplicate pair (within 2s) -> should collapse to 1 (keeping canonical sync row)
+	insertRaw("lwp-dup-1", "in", "在不在", "text", "live", "{}", 0)
+	insertRaw("900001", "in", "在不在", "text", "incremental", `{"extra":"rich"}`, 1500*time.Millisecond)
+
+	// 2. Existing fulfill-* + sync echo pair -> should collapse to 1, keeping fulfill-*
+	insertRaw("fulfill-ord-1", "out", "卡密：ABCD-1234", "text", "auto", "{}", 20*time.Second)
+	insertRaw("900002", "out", "卡密：ABCD-1234", "text", "sync", "{}", 22*time.Second)
+
+	// 3. Two genuine separate buyer messages with same text 3s apart (both incremental, canonical IDs) -> keep BOTH
+	insertRaw("900003", "in", "你好", "text", "incremental", "{}", 60*time.Second)
+	insertRaw("900004", "in", "你好", "text", "incremental", "{}", 63*time.Second)
+
+	deleted := DeduplicateChatMessages(ctx, store, accID)
+	if deleted != 2 {
+		t.Fatalf("expected 2 duplicates deleted, got %d", deleted)
+	}
+
+	var remaining []string
+	rows, err := store.DB.QueryContext(ctx, `SELECT external_id FROM messages WHERE account_id = ? AND conversation_id = 'conv-clean-1' ORDER BY created_at ASC, id ASC`, accID)
+	if err != nil {
+		t.Fatalf("query remaining: %v", err)
+	}
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			remaining = append(remaining, id)
+		}
+	}
+	_ = rows.Close()
+
+	want := []string{"900001", "fulfill-ord-1", "900003", "900004"}
+	if len(remaining) != len(want) {
+		t.Fatalf("remaining = %v, want %v", remaining, want)
+	}
+	for i := range want {
+		if remaining[i] != want[i] {
+			t.Fatalf("remaining[%d] = %q, want %q (all=%v)", i, remaining[i], want[i], remaining)
+		}
+	}
+
+	var msgCount int
+	_ = store.DB.QueryRowContext(ctx, `SELECT message_count FROM chat_conversations WHERE account_id = ? AND conversation_id = 'conv-clean-1'`, accID).Scan(&msgCount)
+	if msgCount != 4 {
+		t.Fatalf("expected refreshed message_count=4, got %d", msgCount)
 	}
 }

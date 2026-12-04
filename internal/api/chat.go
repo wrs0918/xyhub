@@ -122,18 +122,25 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "IM 连接管理器未启动")
 		return
 	}
-	if err := s.ConnMgr.SendText(r.Context(), body.AccountID, body.ConversationID, body.ReceiverID, body.Content); err != nil {
+	serverMsgID, err := s.ConnMgr.SendTextWithID(r.Context(), body.AccountID, body.ConversationID, body.ReceiverID, body.Content)
+	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	nowUTC := db.NowUTC()
-	nowStr := db.FormatUTCTime(nowUTC)
-	extID := "manual-" + xianyu.GenerateUUID()
-	_, _ = s.Store.DB.ExecContext(r.Context(), `
-		INSERT INTO messages
-		(account_id, external_id, conversation_id, sender_id, buyer_name, item_id, sender_nick, direction, content, handled, created_at, msg_type, source, payload_json, platform_version)
-		VALUES (?, ?, ?, 'me', '', '', '', 'out', ?, 1, ?, 'text', 'manual', '{}', 0)
-	`, body.AccountID, extID, body.ConversationID, body.Content, nowStr)
+	extID := strings.TrimSpace(serverMsgID)
+	if extID == "" {
+		extID = "manual-" + xianyu.GenerateUUID()
+	}
+	_, _ = xianyu.UpsertChatMessage(r.Context(), s.Store, body.AccountID, xianyu.NormalizedMessage{
+		ExternalID: extID,
+		SessionID:  body.ConversationID,
+		SenderID:   "me",
+		Direction:  "out",
+		Content:    body.Content,
+		Type:       "text",
+		CreatedAt:  &nowUTC,
+	}, "manual")
 	if strings.TrimSpace(body.ConversationID) != "" {
 		_ = xianyu.UpsertChatConversation(r.Context(), s.Store, body.AccountID, xianyu.NormalizedSession{
 			ConversationID:       body.ConversationID,
@@ -222,8 +229,8 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	if limit < 1 {
 		limit = 1
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > 500 {
+		limit = 500
 	}
 	if offset < 0 {
 		offset = 0
@@ -589,57 +596,136 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 		}
 	}
 
-	conds := []string{"account_id = ?", "conversation_id = ?"}
-	args := []any{accID, convID}
+	var beforeCreatedAt string
 	if beforeID != nil {
-		conds = append(conds, "id < ?")
-		args = append(args, *beforeID)
+		_ = s.Store.DB.QueryRowContext(ctx, `
+			SELECT created_at FROM messages WHERE id = ? AND account_id = ? AND conversation_id = ?
+		`, *beforeID, accID, convID).Scan(&beforeCreatedAt)
 	}
-	args = append(args, limit+1)
 
-	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT id, account_id, conversation_id, sender_id, sender_nick, direction, content, msg_type,
-		       COALESCE(payload_json, '{}'), COALESCE(source, ''), created_at
-		FROM messages
-		WHERE `+strings.Join(conds, " AND ")+`
-		ORDER BY created_at DESC, id DESC
-		LIMIT ?
-	`, args...)
+	queryMessages := func() ([]map[string]any, error) {
+		conds := []string{"account_id = ?", "conversation_id = ?"}
+		args := []any{accID, convID}
+		if beforeID != nil {
+			if strings.TrimSpace(beforeCreatedAt) != "" {
+				conds = append(conds, "(created_at < ? OR (created_at = ? AND id < ?))")
+				args = append(args, beforeCreatedAt, beforeCreatedAt, *beforeID)
+			} else {
+				conds = append(conds, "id < ?")
+				args = append(args, *beforeID)
+			}
+		}
+		args = append(args, limit+1)
+
+		rows, qErr := s.Store.DB.QueryContext(ctx, `
+			SELECT id, account_id, conversation_id, sender_id, sender_nick, direction, content, msg_type,
+			       COALESCE(payload_json, '{}'), COALESCE(source, ''), created_at
+			FROM messages
+			WHERE `+strings.Join(conds, " AND ")+`
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?
+		`, args...)
+		if qErr != nil {
+			return nil, qErr
+		}
+		defer rows.Close()
+
+		out := []map[string]any{}
+		for rows.Next() {
+			var (
+				id, aID                   int64
+				cID, senderID, senderNick string
+				dir, content, msgType     string
+				payloadJSON, source       string
+				createdAt                 string
+			)
+			if rows.Scan(&id, &aID, &cID, &senderID, &senderNick, &dir, &content, &msgType, &payloadJSON, &source, &createdAt) == nil {
+				out = append(out, map[string]any{
+					"id":              id,
+					"account_id":      aID,
+					"conversation_id": cID,
+					"conversation_pk": convDBID,
+					"sender_id":       senderID,
+					"sender_nick":     senderNick,
+					"direction":       dir,
+					"content":         content,
+					"msg_type":        msgType,
+					"payload":         parsePayloadJSON(payloadJSON),
+					"auto":            source == "auto",
+					"created_at":      createdAt,
+				})
+			}
+		}
+		return out, nil
+	}
+
+	items, err := queryMessages()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer rows.Close()
 
-	items := []map[string]any{}
-	for rows.Next() {
-		var (
-			id, aID                   int64
-			cID, senderID, senderNick string
-			dir, content, msgType     string
-			payloadJSON, source       string
-			createdAt                 string
-		)
-		if rows.Scan(&id, &aID, &cID, &senderID, &senderNick, &dir, &content, &msgType, &payloadJSON, &source, &createdAt) == nil {
-			items = append(items, map[string]any{
-				"id":              id,
-				"account_id":      aID,
-				"conversation_id": cID,
-				"conversation_pk": convDBID,
-				"sender_id":       senderID,
-				"sender_nick":     senderNick,
-				"direction":       dir,
-				"content":         content,
-				"msg_type":        msgType,
-				"payload":         parsePayloadJSON(payloadJSON),
-				"auto":            source == "auto",
-				"created_at":      createdAt,
+	historyComplete, _ := convDTO["history_complete"].(bool)
+	if beforeID != nil && len(items) == 0 && !historyComplete && s.ConnMgr != nil && strings.TrimSpace(beforeCreatedAt) != "" {
+		if parsedTime, pErr := db.ParseUTCTime(beforeCreatedAt); pErr == nil {
+			cursorMs := parsedTime.UTC().UnixMilli()
+			var acctID, cookie string
+			_ = s.Store.DB.QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accID).Scan(&acctID, &cookie)
+			myUID := strings.TrimSpace(xianyu.ExtractAccountID(cookie))
+			if myUID == "" {
+				myUID = strings.TrimSpace(acctID)
+			}
+			syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_ = s.ConnMgr.WithClient(syncCtx, accID, func(cctx context.Context, cli *xianyu.XianyuLive) error {
+				models, _, lwpHasMore, lErr := cli.ListUserMessages(cctx, convID, cursorMs, 30)
+				if lErr != nil {
+					return lErr
+				}
+				for _, rm := range models {
+					nm := xianyu.NormalizeIMPaasMessage(rm, myUID)
+					if nm == nil {
+						continue
+					}
+					if nm.SessionID == "" {
+						nm.SessionID = convID
+					}
+					_, _ = xianyu.UpsertChatMessage(cctx, s.Store, accID, *nm, "history")
+				}
+				nowStr := db.FormatUTCTime(db.NowUTC())
+				if !lwpHasMore {
+					_, _ = s.Store.DB.ExecContext(cctx, `
+						UPDATE chat_conversations
+						SET history_complete = 1,
+						    message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
+						    updated_at = ?
+						WHERE account_id = ? AND conversation_id = ?
+					`, accID, convID, nowStr, accID, convID)
+				} else {
+					_, _ = s.Store.DB.ExecContext(cctx, `
+						UPDATE chat_conversations
+						SET message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
+						    updated_at = ?
+						WHERE account_id = ? AND conversation_id = ?
+					`, accID, convID, nowStr, accID, convID)
+				}
+				return nil
 			})
+			cancel()
+			if updatedDTO, _, _, _, _, lErr := s.lookupConversation(ctx, strconv.FormatInt(convDBID, 10)); lErr == nil {
+				convDTO = updatedDTO
+				historyComplete, _ = convDTO["history_complete"].(bool)
+			}
+			if reloaded, rErr := queryMessages(); rErr == nil {
+				items = reloaded
+			}
 		}
 	}
+
 	hasMore := len(items) > limit
 	if hasMore {
 		items = items[:limit]
+	} else if !historyComplete && len(items) > 0 && s.ConnMgr != nil {
+		hasMore = true
 	}
 	// Reverse to chronological ASC
 	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
@@ -698,18 +784,26 @@ func (s *Server) handleReplyConversation(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, "IM 连接管理器未启动")
 		return
 	}
-	if err := s.ConnMgr.SendText(ctx, accID, convID, buyerID, body.Content); err != nil {
+	serverMsgID, err := s.ConnMgr.SendTextWithID(ctx, accID, convID, buyerID, body.Content)
+	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	nowUTC := db.NowUTC()
 	nowStr := db.FormatUTCTime(nowUTC)
-	extID := "manual-" + xianyu.GenerateUUID()
-	_, _ = s.Store.DB.ExecContext(ctx, `
-		INSERT INTO messages
-		(account_id, external_id, conversation_id, sender_id, buyer_name, item_id, sender_nick, direction, content, handled, created_at, msg_type, source, payload_json, platform_version)
-		VALUES (?, ?, ?, 'me', '', '', '', 'out', ?, 1, ?, 'text', 'manual', '{}', 0)
-	`, accID, extID, convID, body.Content, nowStr)
+	extID := strings.TrimSpace(serverMsgID)
+	if extID == "" {
+		extID = "manual-" + xianyu.GenerateUUID()
+	}
+	_, _ = xianyu.UpsertChatMessage(ctx, s.Store, accID, xianyu.NormalizedMessage{
+		ExternalID: extID,
+		SessionID:  convID,
+		SenderID:   "me",
+		Direction:  "out",
+		Content:    body.Content,
+		Type:       "text",
+		CreatedAt:  &nowUTC,
+	}, "manual")
 	_, _ = s.Store.DB.ExecContext(ctx, `
 		UPDATE chat_conversations
 		SET last_message = ?, last_message_at = ?, last_message_direction = 'out', unread_count = 0,
@@ -962,7 +1056,10 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 	}
 
 	nowUTC := db.NowUTC()
-	nowStr := db.FormatUTCTime(nowUTC)
+	msgTime := nowUTC
+	if t := xianyu.MSToTime(ev.TimestampMS); t != nil {
+		msgTime = *t
+	}
 	extID := ev.ExternalID
 	if extID == "" {
 		extID = "live-" + xianyu.GenerateUUID()
@@ -973,17 +1070,18 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 	}
 
 	inserted, _ := xianyu.UpsertChatMessage(ctx, s.Store, accountDBID, xianyu.NormalizedMessage{
-		ExternalID: extID,
-		SessionID:  ev.ConversationID,
-		SenderID:   ev.SenderID,
-		SenderNick: senderNick,
-		ItemID:     ev.ItemID,
-		OrderNo:    ev.OrderID,
-		Direction:  direction,
-		Content:    ev.Content,
-		Type:       msgType,
-		Payload:    ev.Payload,
-		CreatedAt:  &nowUTC,
+		ExternalID:   extID,
+		CandidateIDs: ev.CandidateIDs,
+		SessionID:    ev.ConversationID,
+		SenderID:     ev.SenderID,
+		SenderNick:   senderNick,
+		ItemID:       ev.ItemID,
+		OrderNo:      ev.OrderID,
+		Direction:    direction,
+		Content:      ev.Content,
+		Type:         msgType,
+		Payload:      ev.Payload,
+		CreatedAt:    &msgTime,
 	}, "live")
 
 	// Upsert chat_conversations with unread tracking (increment on "in", reset 0 on "out").
@@ -1008,7 +1106,7 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		PeerNick:             peerNick,
 		ItemID:               ev.ItemID,
 		LastMessage:          ev.Content,
-		LastMessageAt:        &nowUTC,
+		LastMessageAt:        &msgTime,
 		LastMessageDirection: direction,
 		OrderNo:              ev.OrderID,
 		Unread:               newUnread,
@@ -1063,15 +1161,23 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 	// 2. Auto-reply matching for incoming non-paid buyer messages.
 	if inserted && direction == "in" && !ev.IsPaidEvent && autoEnabled && autoReply && s.ConnMgr != nil {
 		if replyText := s.matchReplyRule(ctx, accountDBID, ev.ItemID, ev.Content); replyText != "" {
-			if err := s.ConnMgr.SendText(ctx, accountDBID, ev.ConversationID, peerID, replyText); err == nil {
+			if serverMsgID, err := s.ConnMgr.SendTextWithID(ctx, accountDBID, ev.ConversationID, peerID, replyText); err == nil {
 				replyAt := db.NowUTC()
-				replyStr := db.FormatUTCTime(replyAt)
-				replyExtID := "autoreply-" + xianyu.GenerateUUID()
-				_, _ = s.Store.DB.ExecContext(ctx, `
-					INSERT OR IGNORE INTO messages
-					(account_id, external_id, conversation_id, sender_id, buyer_name, sender_nick, item_id, direction, content, handled, created_at, msg_type, source, payload_json, platform_version)
-					VALUES (?, ?, ?, ?, '', ?, ?, 'out', ?, 1, ?, 'text', 'auto', '{}', 0)
-				`, accountDBID, replyExtID, ev.ConversationID, myUID, nickname, ev.ItemID, replyText, replyStr)
+				replyExtID := strings.TrimSpace(serverMsgID)
+				if replyExtID == "" {
+					replyExtID = "autoreply-" + xianyu.GenerateUUID()
+				}
+				_, _ = xianyu.UpsertChatMessage(ctx, s.Store, accountDBID, xianyu.NormalizedMessage{
+					ExternalID: replyExtID,
+					SessionID:  ev.ConversationID,
+					SenderID:   myUID,
+					SenderNick: nickname,
+					ItemID:     ev.ItemID,
+					Direction:  "out",
+					Content:    replyText,
+					Type:       "text",
+					CreatedAt:  &replyAt,
+				}, "auto")
 				_ = xianyu.UpsertChatConversation(ctx, s.Store, accountDBID, xianyu.NormalizedSession{
 					ConversationID:       ev.ConversationID,
 					PeerID:               peerID,
@@ -1081,7 +1187,6 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 					LastMessageDirection: "out",
 					Unread:               0,
 				})
-				_ = nowStr
 			} else {
 				log.Printf("[ws] auto-reply send failed account=%d conv=%s: %v", accountDBID, ev.ConversationID, err)
 			}

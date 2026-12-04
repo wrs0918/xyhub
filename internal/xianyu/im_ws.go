@@ -549,14 +549,15 @@ func (c *XianyuLive) CreateSingleConversation(ctx context.Context, peerUID, item
 	return cid, nil
 }
 
-// SendText sends a plain-text chat message over the LWP WebSocket.
-func (c *XianyuLive) SendText(ctx context.Context, conversationID, receiverID, text string) error {
+// SendTextWithID sends a plain-text chat message over the LWP WebSocket and returns
+// the canonical server messageId if present in the response body.
+func (c *XianyuLive) SendTextWithID(ctx context.Context, conversationID, receiverID, text string) (string, error) {
 	msgText := strings.TrimSpace(text)
 	if msgText == "" {
-		return errors.New("消息内容不能为空")
+		return "", errors.New("消息内容不能为空")
 	}
 	if !c.Connected() {
-		return errors.New("WebSocket 未连接")
+		return "", errors.New("WebSocket 未连接")
 	}
 
 	cidRaw := stripGoofishDomain(conversationID)
@@ -564,12 +565,12 @@ func (c *XianyuLive) SendText(ctx context.Context, conversationID, receiverID, t
 	if cidRaw == "" && ridRaw != "" {
 		created, err := c.CreateSingleConversation(ctx, ridRaw, "", "")
 		if err != nil {
-			return fmt.Errorf("缺少会话 conversation_id 且无法创建单聊会话: %w", err)
+			return "", fmt.Errorf("缺少会话 conversation_id 且无法创建单聊会话: %w", err)
 		}
 		cidRaw = created
 	}
 	if cidRaw == "" {
-		return errors.New("缺少会话 conversation_id 且无法创建单聊会话")
+		return "", errors.New("缺少会话 conversation_id 且无法创建单聊会话")
 	}
 
 	cid := ensureGoofishJID(cidRaw)
@@ -581,7 +582,7 @@ func (c *XianyuLive) SendText(ctx context.Context, conversationID, receiverID, t
 		"text":        map[string]any{"text": msgText},
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	encoded := base64.StdEncoding.EncodeToString(contentBytes)
 	receivers := []string{myJID}
@@ -606,12 +607,57 @@ func (c *XianyuLive) SendText(ctx context.Context, conversationID, receiverID, t
 	}
 	resp, err := c.CallLWP(ctx, "/r/MessageSend/sendByReceiverScope", nil, body)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if rejectErr := inspectSendTextBodyError(resp["body"]); rejectErr != nil {
-		return rejectErr
+		return "", rejectErr
 	}
-	return nil
+	return extractSentMessageID(resp["body"]), nil
+}
+
+// SendText sends a plain-text chat message over the LWP WebSocket.
+func (c *XianyuLive) SendText(ctx context.Context, conversationID, receiverID, text string) error {
+	_, err := c.SendTextWithID(ctx, conversationID, receiverID, text)
+	return err
+}
+
+func extractSentMessageID(rawBody any) string {
+	var extractFromMap func(m map[string]any, depth int) string
+	extractFromMap = func(m map[string]any, depth int) string {
+		if m == nil || depth > 3 {
+			return ""
+		}
+		if id := normalizeIMMessageID(m["messageId"]); id != "" {
+			return id
+		}
+		if sub := asMap(m["1"]); sub != nil {
+			if id := extractFromMap(sub, depth+1); id != "" {
+				return id
+			}
+		} else if id := normalizeIMMessageID(m["1"]); id != "" {
+			return id
+		}
+		for _, k := range []string{"message", "data", "result"} {
+			if sub := asMap(m[k]); sub != nil {
+				if id := extractFromMap(sub, depth+1); id != "" {
+					return id
+				}
+			}
+		}
+		return ""
+	}
+
+	if m := asMap(rawBody); m != nil {
+		return extractFromMap(m, 0)
+	}
+	for _, item := range asSlice(rawBody) {
+		if m := asMap(item); m != nil {
+			if id := extractFromMap(m, 0); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 func inspectSendTextBodyError(rawBody any) error {
@@ -878,11 +924,22 @@ func (m *ConnectionManager) CreateSingleConversation(ctx context.Context, accoun
 	return cid, err
 }
 
+// SendTextWithID sends a plain-text chat message through the active WebSocket (or ephemeral LWP connection) for accountDBID
+// and returns the canonical server messageId if present in the response body.
+func (m *ConnectionManager) SendTextWithID(ctx context.Context, accountDBID int64, conversationID, receiverID, text string) (string, error) {
+	var msgID string
+	err := m.WithClient(ctx, accountDBID, func(cctx context.Context, cli *XianyuLive) error {
+		var sErr error
+		msgID, sErr = cli.SendTextWithID(cctx, conversationID, receiverID, text)
+		return sErr
+	})
+	return msgID, err
+}
+
 // SendText sends a plain-text chat message through the active WebSocket (or ephemeral LWP connection) for accountDBID.
 func (m *ConnectionManager) SendText(ctx context.Context, accountDBID int64, conversationID, receiverID, text string) error {
-	return m.WithClient(ctx, accountDBID, func(cctx context.Context, cli *XianyuLive) error {
-		return cli.SendText(cctx, conversationID, receiverID, text)
-	})
+	_, err := m.SendTextWithID(ctx, accountDBID, conversationID, receiverID, text)
+	return err
 }
 
 func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {

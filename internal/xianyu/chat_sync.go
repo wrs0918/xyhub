@@ -222,20 +222,21 @@ type NormalizedSession struct {
 
 // NormalizedMessage represents a Goofish IM message from pc.message.sync v1.0.
 type NormalizedMessage struct {
-	ExternalID  string         `json:"external_id"`
-	Type        string         `json:"type"`
-	ContentType int            `json:"content_type"`
-	Content     string         `json:"content"`
-	Payload     map[string]any `json:"payload"`
-	SenderID    string         `json:"sender_id"`
-	SenderNick  string         `json:"sender_nick"`
-	Direction   string         `json:"direction"` // in | out | system
-	CreatedAt   *time.Time     `json:"created_at"`
-	TimestampMS int64          `json:"timestamp_ms"`
-	Version     int64          `json:"version"`
-	OrderNo     string         `json:"order_no"`
-	ItemID      string         `json:"item_id"`
-	SessionID   string         `json:"session_id"`
+	ExternalID   string         `json:"external_id"`
+	CandidateIDs []string       `json:"candidate_ids,omitempty"`
+	Type         string         `json:"type"`
+	ContentType  int            `json:"content_type"`
+	Content      string         `json:"content"`
+	Payload      map[string]any `json:"payload"`
+	SenderID     string         `json:"sender_id"`
+	SenderNick   string         `json:"sender_nick"`
+	Direction    string         `json:"direction"` // in | out | system
+	CreatedAt    *time.Time     `json:"created_at"`
+	TimestampMS  int64          `json:"timestamp_ms"`
+	Version      int64          `json:"version"`
+	OrderNo      string         `json:"order_no"`
+	ItemID       string         `json:"item_id"`
+	SessionID    string         `json:"session_id"`
 }
 
 // SessionsPageResult is returned by FetchSessionsPage.
@@ -266,6 +267,7 @@ type MessagesPageResult struct {
 // LiveChatEvent is extracted from a live LWP WebSocket push frame (MsgPack or JSON).
 type LiveChatEvent struct {
 	ExternalID     string         `json:"external_id"`
+	CandidateIDs   []string       `json:"candidate_ids,omitempty"`
 	ConversationID string         `json:"conversation_id"`
 	SenderID       string         `json:"sender_id"`
 	Receivers      []string       `json:"receivers"`
@@ -274,9 +276,44 @@ type LiveChatEvent struct {
 	Content        string         `json:"content"`
 	MsgType        string         `json:"msg_type"`
 	Payload        map[string]any `json:"payload,omitempty"`
+	TimestampMS    int64          `json:"timestamp_ms,omitempty"`
 	OrderID        string         `json:"order_id"`
 	IsPaidEvent    bool           `json:"is_paid_event"`
 	AmountCNY      *float64       `json:"amount_cny"`
+}
+
+// normalizeIMMessageID normalizes a Goofish IM message ID:
+// trims whitespace, strips any "@..." suffix, and rejects sentinel values ("", "0", "-1", "null", "nil").
+func normalizeIMMessageID(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch v.(type) {
+	case map[string]any, []any, []string, bool:
+		return ""
+	}
+	s := strings.TrimSpace(asString(v))
+	if idx := strings.IndexByte(s, '@'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	switch strings.ToLower(s) {
+	case "", "0", "-1", "null", "nil":
+		return ""
+	}
+	return s
+}
+
+func collectCandidateIDs(vals ...any) []string {
+	var out []string
+	seen := make(map[string]bool, len(vals))
+	for _, v := range vals {
+		id := normalizeIMMessageID(v)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // stripGoofishDomain strips any "@goofish" (or "@...") JID suffix and trims whitespace.
@@ -738,12 +775,16 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 		version = asInt64(asMap(msg["conversationVersion"])["convVersion"])
 	}
 
-	externalID := firstNonEmpty(
-		mapStr(msg, "messageId"),
-		mapStr(rawUM, "messageId"),
-		mapStr(extJSON, "messageId"),
-		mapStr(msg, "uuid"),
+	candidateIDs := collectCandidateIDs(
+		msg["messageId"],
+		rawUM["messageId"],
+		extJSON["messageId"],
+		msg["uuid"],
 	)
+	externalID := ""
+	if len(candidateIDs) > 0 {
+		externalID = candidateIDs[0]
+	}
 	if externalID == "" && cid != "" && tsMS > 0 {
 		externalID = fmt.Sprintf("im-%s-%d", cid, tsMS)
 	}
@@ -944,20 +985,21 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 
 	senderNick := firstNonEmpty(mapStr(ext, "reminderTitle"), mapStr(ext, "senderNick"))
 	return &NormalizedMessage{
-		ExternalID:  externalID,
-		Type:        msgType,
-		ContentType: ct,
-		Content:     text,
-		Payload:     payload,
-		SenderID:    senderID,
-		SenderNick:  senderNick,
-		Direction:   direction,
-		CreatedAt:   MSToTime(tsMS),
-		TimestampMS: tsMS,
-		Version:     version,
-		OrderNo:     orderNo,
-		ItemID:      itemID,
-		SessionID:   cid,
+		ExternalID:   externalID,
+		CandidateIDs: candidateIDs,
+		Type:         msgType,
+		ContentType:  ct,
+		Content:      text,
+		Payload:      payload,
+		SenderID:     senderID,
+		SenderNick:   senderNick,
+		Direction:    direction,
+		CreatedAt:    MSToTime(tsMS),
+		TimestampMS:  tsMS,
+		Version:      version,
+		OrderNo:      orderNo,
+		ItemID:       itemID,
+		SessionID:    cid,
 	}
 }
 
@@ -1196,12 +1238,17 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 		addReceiver(message["11"])
 		addReceiver(meta["receivers"])
 
-		externalID := firstNonEmpty(
-			mapStr(bizTag, "messageId"),
-			mapStr(extJSON, "messageId"),
-			mapStr(meta, "messageId"),
-			asString(message["3"]),
+		candidateIDs := collectCandidateIDs(
+			message["3"],
+			bizTag["messageId"],
+			extJSON["messageId"],
+			meta["messageId"],
 		)
+		externalID := ""
+		if len(candidateIDs) > 0 {
+			externalID = candidateIDs[0]
+		}
+		tsMS := asInt64(firstNonNil(message["5"], meta["createAt"], meta["timeStamp"]))
 		if externalID == "" && message["5"] != nil && cid != "" && senderID != "" {
 			externalID = fmt.Sprintf("lwp-%s-%s-%s", cid, senderID, asString(message["5"]))
 		}
@@ -1341,6 +1388,7 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 			}
 			return &LiveChatEvent{
 				ExternalID:     externalID,
+				CandidateIDs:   candidateIDs,
 				ConversationID: cid,
 				SenderID:       senderID,
 				Receivers:      receivers,
@@ -1349,6 +1397,7 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 				Content:        text,
 				MsgType:        msgType,
 				Payload:        outPayload,
+				TimestampMS:    tsMS,
 				OrderID:        orderID,
 				IsPaidEvent:    isPaid,
 				AmountCNY:      amountCNY,
@@ -1494,40 +1543,224 @@ func BackfillOrderConversationID(ctx context.Context, store *db.Store, accountDB
 	}
 }
 
-// UpsertChatMessage persists a NormalizedMessage to messages (deduplicated by external_id).
+func isSyntheticExternalID(extID string) bool {
+	s := strings.TrimSpace(extID)
+	for _, p := range []string{"manual-", "autoreply-", "live-", "lwp-", "fulfill-", "im-", "v-"} {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEchoSyntheticExternalID(extID string) bool {
+	s := strings.TrimSpace(extID)
+	for _, p := range []string{"manual-", "autoreply-", "live-", "lwp-", "fulfill-"} {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLiveOrLocalSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "live", "manual", "auto":
+		return true
+	}
+	return false
+}
+
+func mergeMessagePayloadJSON(existingPayload string, incoming map[string]any) string {
+	inMap := make(map[string]any, len(incoming)+1)
+	for k, v := range incoming {
+		inMap[k] = v
+	}
+	prevMap := parseJSONMap(existingPayload)
+	if prevMap != nil && strings.TrimSpace(asString(inMap["transcript"])) == "" {
+		if prevTranscript := strings.TrimSpace(asString(prevMap["transcript"])); prevTranscript != "" {
+			inMap["transcript"] = prevTranscript
+		}
+	}
+	if len(inMap) == 0 && prevMap != nil && len(prevMap) > 0 {
+		if b, err := json.Marshal(prevMap); err == nil && len(b) > 0 {
+			return string(b)
+		}
+	}
+	b, _ := json.Marshal(inMap)
+	if len(b) == 0 {
+		return "{}"
+	}
+	return string(b)
+}
+
+func updateMatchedChatMessage(ctx context.Context, store *db.Store, accountDBID, existingID int64, existingExtID, existingType, existingDir, existingContent, existingPayload string, m NormalizedMessage) error {
+	mergedPayload := mergeMessagePayloadJSON(existingPayload, m.Payload)
+
+	newExtID := existingExtID
+	if !strings.HasPrefix(existingExtID, "fulfill-") && m.ExternalID != "" && m.ExternalID != existingExtID && !isSyntheticExternalID(m.ExternalID) {
+		var conflictID int64
+		if err := store.DB.QueryRowContext(ctx, `SELECT id FROM messages WHERE account_id = ? AND external_id = ?`, accountDBID, m.ExternalID).Scan(&conflictID); err != nil || conflictID == 0 || conflictID == existingID {
+			newExtID = m.ExternalID
+		}
+	}
+
+	existingWeakType := existingType == "" || existingType == "unknown" || existingType == "tip"
+	newType := existingType
+	newDir := existingDir
+	if existingWeakType && m.Type != "" && m.Type != "unknown" {
+		newType = m.Type
+		if m.Direction != "" {
+			newDir = m.Direction
+		}
+	}
+	newContent := existingContent
+	if m.Content != "" && (strings.TrimSpace(existingContent) == "" || existingWeakType) {
+		newContent = m.Content
+	}
+	newPayload := existingPayload
+	trimmedOld := strings.TrimSpace(existingPayload)
+	if mergedPayload != "{}" && (trimmedOld == "" || trimmedOld == "{}" || existingWeakType || len(mergedPayload) > len(trimmedOld)) {
+		newPayload = mergedPayload
+	}
+	if strings.TrimSpace(newPayload) == "" {
+		newPayload = "{}"
+	}
+
+	_, err := store.DB.ExecContext(ctx, `
+		UPDATE messages
+		SET external_id = ?,
+		    msg_type = ?,
+		    direction = ?,
+		    content = ?,
+		    payload_json = ?,
+		    platform_version = CASE WHEN ? > platform_version THEN ? ELSE platform_version END
+		WHERE id = ?
+	`, newExtID, newType, newDir, newContent, newPayload, m.Version, m.Version, existingID)
+	return err
+}
+
+// UpsertChatMessage persists a NormalizedMessage to messages (deduplicated by external_id,
+// candidate_ids, and cross-source/echo content+timestamp window).
 // Existing rows with msg_type IN ('unknown', 'tip') or empty payload_json are upgraded while
 // preserving any cached transcript in payload_json.
 func UpsertChatMessage(ctx context.Context, store *db.Store, accountDBID int64, m NormalizedMessage, source string) (inserted bool, err error) {
-	if store == nil || store.DB == nil || m.ExternalID == "" {
+	if store == nil || store.DB == nil {
 		return false, nil
 	}
-
-	var existingID int64
-	var existingPayload string
-	existed := store.DB.QueryRowContext(ctx, `
-		SELECT id, COALESCE(payload_json, '') FROM messages WHERE account_id = ? AND external_id = ?
-	`, accountDBID, m.ExternalID).Scan(&existingID, &existingPayload) == nil && existingID > 0
-
-	payloadMap := make(map[string]any, len(m.Payload)+1)
-	for k, v := range m.Payload {
-		payloadMap[k] = v
+	m.ExternalID = strings.TrimSpace(m.ExternalID)
+	if m.ExternalID == "" && len(m.CandidateIDs) > 0 {
+		m.ExternalID = strings.TrimSpace(m.CandidateIDs[0])
 	}
-	if existed && strings.TrimSpace(existingPayload) != "" && strings.TrimSpace(asString(payloadMap["transcript"])) == "" {
-		if prevMap := parseJSONMap(existingPayload); prevMap != nil {
-			if prevTranscript := strings.TrimSpace(asString(prevMap["transcript"])); prevTranscript != "" {
-				payloadMap["transcript"] = prevTranscript
-			}
-		}
+	if m.ExternalID == "" {
+		return false, nil
 	}
-	payloadBytes, _ := json.Marshal(payloadMap)
-	if len(payloadBytes) == 0 {
-		payloadBytes = []byte("{}")
-	}
+	incomingSource := firstNonEmpty(strings.TrimSpace(source), "sync")
 
 	created := db.NowUTC()
 	if m.CreatedAt != nil {
-		created = *m.CreatedAt
+		created = m.CreatedAt.UTC()
 	}
+
+	type msgMatchRow struct {
+		id          int64
+		externalID  string
+		msgType     string
+		direction   string
+		content     string
+		payloadJSON string
+		source      string
+	}
+
+	// 1. Check existing row by m.ExternalID OR any ID in m.CandidateIDs.
+	lookupIDs := make([]string, 0, 1+len(m.CandidateIDs))
+	seenID := make(map[string]bool, 1+len(m.CandidateIDs))
+	addLookupID := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s != "" && !seenID[s] {
+			seenID[s] = true
+			lookupIDs = append(lookupIDs, s)
+		}
+	}
+	addLookupID(m.ExternalID)
+	for _, cid := range m.CandidateIDs {
+		addLookupID(cid)
+	}
+
+	if len(lookupIDs) > 0 {
+		placeholders := make([]string, len(lookupIDs))
+		qArgs := make([]any, 0, 1+len(lookupIDs))
+		qArgs = append(qArgs, accountDBID)
+		for i, id := range lookupIDs {
+			placeholders[i] = "?"
+			qArgs = append(qArgs, id)
+		}
+		rows, qErr := store.DB.QueryContext(ctx, `
+			SELECT id, external_id, COALESCE(msg_type, ''), COALESCE(direction, ''), COALESCE(content, ''), COALESCE(payload_json, ''), COALESCE(source, '')
+			FROM messages
+			WHERE account_id = ? AND external_id IN (`+strings.Join(placeholders, ",")+`)
+			ORDER BY id ASC
+		`, qArgs...)
+		if qErr == nil {
+			var matched *msgMatchRow
+			for rows.Next() {
+				var r msgMatchRow
+				if rows.Scan(&r.id, &r.externalID, &r.msgType, &r.direction, &r.content, &r.payloadJSON, &r.source) == nil {
+					if matched == nil || r.externalID == m.ExternalID {
+						cp := r
+						matched = &cp
+						if r.externalID == m.ExternalID {
+							break
+						}
+					}
+				}
+			}
+			_ = rows.Close()
+			if matched != nil && matched.id > 0 {
+				if uErr := updateMatchedChatMessage(ctx, store, accountDBID, matched.id, matched.externalID, matched.msgType, matched.direction, matched.content, matched.payloadJSON, m); uErr != nil {
+					return false, uErr
+				}
+				return false, nil
+			}
+		}
+	}
+
+	// 2. Cross-source / echo deduplication within ±10 seconds.
+	if strings.TrimSpace(m.SessionID) != "" && strings.TrimSpace(m.Content) != "" {
+		winStart := db.FormatUTCTime(created.Add(-10 * time.Second))
+		winEnd := db.FormatUTCTime(created.Add(10 * time.Second))
+		rows, qErr := store.DB.QueryContext(ctx, `
+			SELECT id, external_id, COALESCE(msg_type, ''), COALESCE(direction, ''), COALESCE(content, ''), COALESCE(payload_json, ''), COALESCE(source, '')
+			FROM messages
+			WHERE account_id = ? AND conversation_id = ? AND direction = ? AND content = ?
+			  AND created_at BETWEEN ? AND ?
+			ORDER BY id ASC
+		`, accountDBID, m.SessionID, m.Direction, m.Content, winStart, winEnd)
+		if qErr == nil {
+			var candidates []msgMatchRow
+			for rows.Next() {
+				var r msgMatchRow
+				if rows.Scan(&r.id, &r.externalID, &r.msgType, &r.direction, &r.content, &r.payloadJSON, &r.source) == nil {
+					candidates = append(candidates, r)
+				}
+			}
+			_ = rows.Close()
+
+			incomingIsLiveOrLocal := isLiveOrLocalSource(incomingSource)
+			for _, cand := range candidates {
+				existingIsLiveOrLocal := isLiveOrLocalSource(cand.source)
+				if existingIsLiveOrLocal != incomingIsLiveOrLocal || isEchoSyntheticExternalID(cand.externalID) {
+					if uErr := updateMatchedChatMessage(ctx, store, accountDBID, cand.id, cand.externalID, cand.msgType, cand.direction, cand.content, cand.payloadJSON, m); uErr != nil {
+						return false, uErr
+					}
+					return false, nil
+				}
+			}
+		}
+	}
+
+	// 3. Insert new message row.
+	payloadStr := mergeMessagePayloadJSON("", m.Payload)
 	res, err := store.DB.ExecContext(ctx, `
 		INSERT INTO messages
 		(account_id, external_id, conversation_id, sender_id, buyer_name, item_id, direction, content,
@@ -1540,12 +1773,189 @@ func UpsertChatMessage(ctx context.Context, store *db.Store, accountDBID int64, 
 			payload_json = CASE WHEN TRIM(COALESCE(excluded.payload_json, '')) NOT IN ('', '{}') THEN excluded.payload_json ELSE messages.payload_json END
 		WHERE messages.msg_type IN ('unknown', 'tip') OR TRIM(COALESCE(messages.payload_json, '')) IN ('', '{}')
 	`, accountDBID, m.ExternalID, m.SessionID, m.SenderID, m.SenderNick, m.ItemID, m.Direction, m.Content,
-		db.FormatUTCTime(created), m.Type, firstNonEmpty(source, "sync"), string(payloadBytes), m.SenderNick, m.Version)
+		db.FormatUTCTime(created), m.Type, incomingSource, payloadStr, m.SenderNick, m.Version)
 	if err != nil {
 		return false, err
 	}
 	affected, _ := res.RowsAffected()
-	return !existed && affected > 0, nil
+	return affected > 0, nil
+}
+
+// DeduplicateChatMessages removes redundant cross-source / echo duplicate rows from messages
+// for a single account and refreshes affected chat_conversations.message_count values.
+func DeduplicateChatMessages(ctx context.Context, store *db.Store, accountDBID int64) int {
+	if store == nil || store.DB == nil || accountDBID <= 0 {
+		return 0
+	}
+	rows, err := store.DB.QueryContext(ctx, `
+		SELECT id, conversation_id, external_id, COALESCE(direction, ''), COALESCE(content, ''),
+		       COALESCE(msg_type, ''), COALESCE(payload_json, ''), COALESCE(source, ''), COALESCE(created_at, '')
+		FROM messages
+		WHERE account_id = ?
+		ORDER BY conversation_id ASC, created_at ASC, id ASC
+	`, accountDBID)
+	if err != nil {
+		return 0
+	}
+	type msgScan struct {
+		id             int64
+		conversationID string
+		externalID     string
+		direction      string
+		content        string
+		msgType        string
+		payloadJSON    string
+		source         string
+		createdAt      time.Time
+		hasTime        bool
+		deleted        bool
+	}
+	var all []msgScan
+	for rows.Next() {
+		var r msgScan
+		var createdStr string
+		if rows.Scan(&r.id, &r.conversationID, &r.externalID, &r.direction, &r.content, &r.msgType, &r.payloadJSON, &r.source, &createdStr) == nil {
+			if t, pErr := db.ParseUTCTime(createdStr); pErr == nil {
+				r.createdAt = t
+				r.hasTime = true
+			}
+			all = append(all, r)
+		}
+	}
+	_ = rows.Close()
+
+	scoreRow := func(r msgScan) int {
+		score := 0
+		if strings.HasPrefix(r.externalID, "fulfill-") {
+			score += 1000
+		}
+		if !isSyntheticExternalID(r.externalID) {
+			score += 100
+		}
+		trimmed := strings.TrimSpace(r.payloadJSON)
+		if trimmed != "" && trimmed != "{}" {
+			score += 20
+			if strings.Contains(trimmed, `"transcript"`) {
+				score += 10
+			}
+		}
+		if r.msgType != "" && r.msgType != "unknown" && r.msgType != "tip" {
+			score += 5
+		}
+		return score
+	}
+
+	var toDelete []int64
+	affectedConvs := make(map[string]bool)
+	transcriptPatch := make(map[int64]string)
+
+	for i := 0; i < len(all); i++ {
+		if all[i].deleted || !all[i].hasTime || strings.TrimSpace(all[i].conversationID) == "" || strings.TrimSpace(all[i].content) == "" {
+			continue
+		}
+		for j := i - 1; j >= 0; j-- {
+			if all[j].conversationID != all[i].conversationID {
+				break
+			}
+			if all[j].deleted || !all[j].hasTime {
+				continue
+			}
+			diff := all[i].createdAt.Sub(all[j].createdAt)
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 10*time.Second {
+				break
+			}
+			if all[j].direction != all[i].direction || all[j].content != all[i].content {
+				continue
+			}
+
+			aLive := isLiveOrLocalSource(all[j].source)
+			bLive := isLiveOrLocalSource(all[i].source)
+			isSysDup := all[i].direction == "system" && all[i].content == "[系统消息]" && diff <= 2*time.Second
+			aSyn := isEchoSyntheticExternalID(all[j].externalID) && !strings.HasPrefix(all[j].externalID, "fulfill-")
+			bSyn := isEchoSyntheticExternalID(all[i].externalID) && !strings.HasPrefix(all[i].externalID, "fulfill-")
+			isDup := (aLive != bLive) || aSyn || bSyn || isSysDup
+			if !isDup {
+				continue
+			}
+
+			keepIdx, dropIdx := j, i
+			sKeep, sDrop := scoreRow(all[j]), scoreRow(all[i])
+			if sDrop > sKeep || (sDrop == sKeep && len(strings.TrimSpace(all[i].payloadJSON)) > len(strings.TrimSpace(all[j].payloadJSON))) {
+				keepIdx, dropIdx = i, j
+			}
+
+			// Preserve cached transcript from dropped row if kept row lacks one.
+			if dropMap := parseJSONMap(all[dropIdx].payloadJSON); dropMap != nil {
+				if tr := strings.TrimSpace(asString(dropMap["transcript"])); tr != "" {
+					keepMap := parseJSONMap(all[keepIdx].payloadJSON)
+					if keepMap == nil {
+						keepMap = make(map[string]any)
+					}
+					if strings.TrimSpace(asString(keepMap["transcript"])) == "" {
+						keepMap["transcript"] = tr
+						if b, mErr := json.Marshal(keepMap); mErr == nil && len(b) > 0 {
+							all[keepIdx].payloadJSON = string(b)
+							transcriptPatch[all[keepIdx].id] = string(b)
+						}
+					}
+				}
+			}
+
+			all[dropIdx].deleted = true
+			toDelete = append(toDelete, all[dropIdx].id)
+			affectedConvs[all[dropIdx].conversationID] = true
+			if dropIdx == i {
+				break
+			}
+		}
+	}
+
+	if len(toDelete) == 0 {
+		return 0
+	}
+
+	for keepID, payloadStr := range transcriptPatch {
+		_, _ = store.DB.ExecContext(ctx, `UPDATE messages SET payload_json = ? WHERE id = ?`, payloadStr, keepID)
+	}
+	for _, delID := range toDelete {
+		_, _ = store.DB.ExecContext(ctx, `DELETE FROM messages WHERE id = ?`, delID)
+	}
+	for cid := range affectedConvs {
+		_, _ = store.DB.ExecContext(ctx, `
+			UPDATE chat_conversations
+			SET message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?)
+			WHERE account_id = ? AND conversation_id = ?
+		`, accountDBID, cid, accountDBID, cid)
+	}
+	return len(toDelete)
+}
+
+// DeduplicateAllChatMessages runs DeduplicateChatMessages across all accounts present in messages.
+func DeduplicateAllChatMessages(ctx context.Context, store *db.Store) int {
+	if store == nil || store.DB == nil {
+		return 0
+	}
+	rows, err := store.DB.QueryContext(ctx, `SELECT DISTINCT account_id FROM messages`)
+	if err != nil {
+		return 0
+	}
+	var accIDs []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil && id > 0 {
+			accIDs = append(accIDs, id)
+		}
+	}
+	_ = rows.Close()
+
+	total := 0
+	for _, accID := range accIDs {
+		total += DeduplicateChatMessages(ctx, store, accID)
+	}
+	return total
 }
 
 // RepairPollutedChatData cleans invalid/ghost conversations, polluted nicknames,
@@ -1592,6 +2002,8 @@ func RepairPollutedChatData(ctx context.Context, store *db.Store, accountDBID in
 		_, _ = store.DB.ExecContext(ctx, `UPDATE chat_conversations SET buyer_avatar = '' WHERE account_id = ?`, accountDBID)
 		_ = store.SetSetting(ctx, fixKey, "1")
 	}
+
+	DeduplicateChatMessages(ctx, store, accountDBID)
 }
 
 // BackfillConversationLastMessage fills empty chat_conversations.last_message / last_message_at / last_message_direction
