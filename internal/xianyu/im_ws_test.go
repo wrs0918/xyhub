@@ -29,7 +29,7 @@ func startMockLWPServer(t *testing.T, onRPC func(lwp string, frame map[string]an
 	var activeConn *websocket.Conn
 
 	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
 			return
 		}
@@ -299,4 +299,165 @@ func TestConnectionManager_WithClientEphemeral(t *testing.T) {
 	if err != nil || cid != "777666" {
 		t.Fatalf("CreateSingleConversation via ephemeral WithClient = (%q, %v), want 777666", cid, err)
 	}
+}
+
+func TestXianyuLive_DialHeaders_RateLimitRetry_And_SendTextRejection(t *testing.T) {
+	origBackoff := lwpRateLimitBackoff
+	lwpRateLimitBackoff = 10 * time.Millisecond
+	t.Cleanup(func() { lwpRateLimitBackoff = origBackoff })
+
+	var (
+		seenOrigin string
+		seenUA     string
+		hdrMu      sync.Mutex
+		listCalls  atomic.Int32
+		sendMode   atomic.Int32 // 1=map reject, 2=slice reject, 3=ok
+	)
+
+	mtopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ret":  []string{"SUCCESS::ok"},
+			"data": map[string]any{"accessToken": "mock_lwp_token"},
+		})
+	}))
+	t.Cleanup(mtopSrv.Close)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdrMu.Lock()
+		seenOrigin = r.Header.Get("Origin")
+		seenUA = r.Header.Get("User-Agent")
+		hdrMu.Unlock()
+
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+		for {
+			_, data, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			lwp := asString(msg["lwp"])
+			mid := mapStr(asMap(msg["headers"]), "mid")
+			if lwp == "" || lwp == "/!" {
+				continue
+			}
+			var resp map[string]any
+			switch lwp {
+			case "/reg":
+				resp = map[string]any{"code": 200}
+			case "/r/Conversation/listNewestPagination":
+				n := listCalls.Add(1)
+				if n <= 2 {
+					resp = map[string]any{
+						"code": 200,
+						"body": map[string]any{"code": "400600001", "reason": "rate limit"},
+					}
+				} else {
+					resp = map[string]any{
+						"code": 200,
+						"body": map[string]any{
+							"userConvs":  []any{map[string]any{"singleChatUserConversation": map[string]any{"cid": "ok@goofish"}}},
+							"hasMore":    false,
+							"nextCursor": int64(0),
+						},
+					}
+				}
+			case "/r/MessageSend/sendByReceiverScope":
+				switch sendMode.Load() {
+				case 1:
+					resp = map[string]any{
+						"code": 200,
+						"body": map[string]any{"code": "CSI_FORBID", "reason": "CSI_FORBID||安全拦截"},
+					}
+				case 2:
+					resp = map[string]any{
+						"code": 200,
+						"body": []any{map[string]any{"reason": "安全拦截"}},
+					}
+				default:
+					resp = map[string]any{
+						"code": 200,
+						"body": map[string]any{"messageId": "m-ok"},
+					}
+				}
+			default:
+				resp = map[string]any{"code": 200, "body": map[string]any{}}
+			}
+			resp["headers"] = map[string]any{"mid": mid}
+			raw, _ := json.Marshal(resp)
+			_ = conn.Write(r.Context(), websocket.MessageText, raw)
+		}
+	}))
+	t.Cleanup(wsSrv.Close)
+
+	live, err := NewXianyuLive("10001", "unb=10001; _m_h5_tk=tok_1")
+	if err != nil {
+		t.Fatalf("NewXianyuLive: %v", err)
+	}
+	live.WSURL = "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	live.MTOPOpts = &MTOPOptions{BaseURL: mtopSrv.URL, HTTPClient: mtopSrv.Client()}
+
+	readyCh := make(chan struct{})
+	live.OnStatusChange = func(_ context.Context, connected bool, _ string) {
+		if connected {
+			select {
+			case <-readyCh:
+			default:
+				close(readyCh)
+			}
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- live.Run(ctx) }()
+
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for XianyuLive")
+	}
+
+	// 1. Verify Origin & User-Agent dial headers
+	hdrMu.Lock()
+	gotOrigin, gotUA := seenOrigin, seenUA
+	hdrMu.Unlock()
+	if gotOrigin != "https://www.goofish.com" || gotUA != LWPUserAgent {
+		t.Fatalf("unexpected WS dial headers: Origin=%q UA=%q", gotOrigin, gotUA)
+	}
+
+	// 2. Verify ListConversationsPagination retries 400600001 and succeeds on 3rd attempt
+	convs, _, _, err := live.ListConversationsPagination(ctx, 0, 30)
+	if err != nil || len(convs) != 1 || listCalls.Load() != 3 {
+		t.Fatalf("ListConversationsPagination retry = (len=%d, calls=%d, err=%v), want (1, 3, nil)", len(convs), listCalls.Load(), err)
+	}
+
+	// 3. Verify SendText rejects body error (map form)
+	sendMode.Store(1)
+	if err := live.SendText(ctx, "50001", "20002", "blocked"); err == nil || !strings.Contains(err.Error(), "CSI_FORBID") {
+		t.Fatalf("expected CSI_FORBID rejection error, got %v", err)
+	}
+
+	// 4. Verify SendText rejects body error (slice form)
+	sendMode.Store(2)
+	if err := live.SendText(ctx, "50001", "20002", "blocked2"); err == nil || !strings.Contains(err.Error(), "安全拦截") {
+		t.Fatalf("expected slice rejection error, got %v", err)
+	}
+
+	// 5. Verify normal SendText succeeds
+	sendMode.Store(3)
+	if err := live.SendText(ctx, "50001", "20002", "hello"); err != nil {
+		t.Fatalf("expected normal SendText to succeed, got %v", err)
+	}
+
+	live.Stop()
+	<-runDone
 }

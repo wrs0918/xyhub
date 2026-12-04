@@ -109,8 +109,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	nowStr := db.FormatUTCTime(nowUTC)
 	extID := "manual-" + xianyu.GenerateUUID()
 	_, _ = s.Store.DB.ExecContext(r.Context(), `
-		INSERT INTO messages (account_id, external_id, conversation_id, sender_id, direction, content, handled, created_at, msg_type, source)
-		VALUES (?, ?, ?, 'me', 'out', ?, 1, ?, 'text', 'manual')
+		INSERT INTO messages
+		(account_id, external_id, conversation_id, sender_id, buyer_name, item_id, sender_nick, direction, content, handled, created_at, msg_type, source, payload_json, platform_version)
+		VALUES (?, ?, ?, 'me', '', '', '', 'out', ?, 1, ?, 'text', 'manual', '{}', 0)
 	`, body.AccountID, extID, body.ConversationID, body.Content, nowStr)
 	if strings.TrimSpace(body.ConversationID) != "" {
 		_ = xianyu.UpsertChatConversation(r.Context(), s.Store, body.AccountID, xianyu.NormalizedSession{
@@ -338,9 +339,207 @@ func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dto)
 }
 
+func (s *Server) lazySyncConversationMessages(ctx context.Context, accID int64, convID, peerID, orderNo string) {
+	convID = strings.TrimSpace(convID)
+	if s == nil || s.Store == nil || s.Store.DB == nil || accID <= 0 || convID == "" {
+		return
+	}
+	if s.ConnMgr != nil {
+		var acctID, cookie string
+		_ = s.Store.DB.QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accID).Scan(&acctID, &cookie)
+		myUID := strings.TrimSpace(xianyu.ExtractAccountID(cookie))
+		if myUID == "" {
+			myUID = strings.TrimSpace(acctID)
+		}
+		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_ = s.ConnMgr.WithClient(syncCtx, accID, func(cctx context.Context, cli *xianyu.XianyuLive) error {
+			models, _, _, err := cli.ListUserMessages(cctx, convID, xianyu.MaxSafeJSTimestamp, 30)
+			if err != nil {
+				return err
+			}
+			discoveredOrderNo := strings.TrimSpace(orderNo)
+			for _, rm := range models {
+				nm := xianyu.NormalizeIMPaasMessage(rm, myUID)
+				if nm == nil {
+					continue
+				}
+				if nm.SessionID == "" {
+					nm.SessionID = convID
+				}
+				if nm.OrderNo != "" && discoveredOrderNo == "" {
+					discoveredOrderNo = nm.OrderNo
+				}
+				_, _ = xianyu.UpsertChatMessage(cctx, s.Store, accID, *nm, "sync")
+			}
+			nowStr := db.FormatUTCTime(db.NowUTC())
+			_, _ = s.Store.DB.ExecContext(cctx, `
+				UPDATE chat_conversations
+				SET message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
+				    order_no = CASE WHEN ? != '' THEN ? ELSE order_no END,
+				    updated_at = ?
+				WHERE account_id = ? AND conversation_id = ?
+			`, accID, convID, discoveredOrderNo, discoveredOrderNo, nowStr, accID, convID)
+			if discoveredOrderNo != "" || peerID != "" {
+				xianyu.BackfillOrderConversationID(cctx, s.Store, accID, convID, discoveredOrderNo, peerID)
+			}
+			return nil
+		})
+	}
+	xianyu.BackfillConversationLastMessage(ctx, s.Store, accID, convID)
+}
+
+func (s *Server) handleOpenConversation(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var body struct {
+		AccountID      int64  `json:"account_id"`
+		ConversationID string `json:"conversation_id"`
+		BuyerID        string `json:"buyer_id"`
+		ItemID         string `json:"item_id"`
+		OrderNo        string `json:"order_no"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	accID := body.AccountID
+	convID := strings.TrimSpace(body.ConversationID)
+	if idx := strings.IndexByte(convID, '@'); idx >= 0 {
+		convID = strings.TrimSpace(convID[:idx])
+	}
+	buyerID := strings.TrimSpace(body.BuyerID)
+	if idx := strings.IndexByte(buyerID, '@'); idx >= 0 {
+		buyerID = strings.TrimSpace(buyerID[:idx])
+	}
+	itemID := strings.TrimSpace(body.ItemID)
+	orderNo := strings.TrimSpace(body.OrderNo)
+
+	if accID <= 0 {
+		writeError(w, http.StatusBadRequest, "缺少有效的 account_id")
+		return
+	}
+	if convID == "" && orderNo == "" && buyerID == "" {
+		writeError(w, http.StatusBadRequest, "conversation_id、order_no、buyer_id 不能全部为空")
+		return
+	}
+
+	// Lookup existing conversation by (account_id, conversation_id), else (account_id, order_no), else (account_id, buyer_id).
+	var (
+		foundID    int64
+		foundCID   string
+		foundBuyer string
+		foundNick  string
+		foundMsgCt int
+		found      bool
+	)
+	lookupBy := func(where string, arg any) bool {
+		err := s.Store.DB.QueryRowContext(ctx, `
+			SELECT id, conversation_id, buyer_id, buyer_nick, message_count
+			FROM chat_conversations
+			WHERE account_id = ? AND `+where+`
+			ORDER BY last_message_at IS NULL, last_message_at DESC, id DESC
+			LIMIT 1
+		`, accID, arg).Scan(&foundID, &foundCID, &foundBuyer, &foundNick, &foundMsgCt)
+		return err == nil && foundID > 0
+	}
+	if convID != "" && lookupBy("conversation_id = ?", convID) {
+		found = true
+	} else if orderNo != "" && lookupBy("order_no = ?", orderNo) {
+		found = true
+	} else if buyerID != "" && lookupBy("buyer_id = ?", buyerID) {
+		found = true
+	}
+
+	if found {
+		if convID == "" {
+			convID = foundCID
+		}
+		if buyerID == "" {
+			buyerID = foundBuyer
+		}
+	}
+
+	if !found || foundMsgCt == 0 {
+		if convID == "" && buyerID != "" && s.ConnMgr != nil {
+			createCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			createdCID, err := s.ConnMgr.CreateSingleConversation(createCtx, accID, buyerID, itemID, orderNo)
+			cancel()
+			if err == nil && strings.TrimSpace(createdCID) != "" {
+				convID = strings.TrimSpace(createdCID)
+			}
+		}
+
+		if convID != "" {
+			if err := xianyu.UpsertChatConversation(ctx, s.Store, accID, xianyu.NormalizedSession{
+				ConversationID: convID,
+				PeerID:         buyerID,
+				ItemID:         itemID,
+				OrderNo:        orderNo,
+				Role:           "seller",
+			}); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+
+			// Refresh found metadata after upsert (may have been enriched from orders/platform_items).
+			_ = s.Store.DB.QueryRowContext(ctx, `
+				SELECT id, buyer_id, buyer_nick FROM chat_conversations WHERE account_id = ? AND conversation_id = ?
+			`, accID, convID).Scan(&foundID, &foundBuyer, &foundNick)
+			if buyerID == "" {
+				buyerID = foundBuyer
+			}
+
+			// Enrich buyer_nick / buyer_avatar via FetchIMUserInfo if still missing.
+			if strings.TrimSpace(foundNick) == "" && buyerID != "" {
+				if cookie, cErr := s.getAccountCookie(ctx, accID); cErr == nil && strings.TrimSpace(cookie) != "" {
+					var mtopOpts *xianyu.MTOPOptions
+					if s.ConnMgr != nil && s.ConnMgr.MTOPOpts != nil {
+						cp := *s.ConnMgr.MTOPOpts
+						cp.OnCookieUpdate = xianyu.MakeCookieUpdater(s.Store, accID)
+						mtopOpts = &cp
+					} else {
+						mtopOpts = &xianyu.MTOPOptions{OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID)}
+					}
+					infoCtx, infoCancel := context.WithTimeout(ctx, 4*time.Second)
+					nick, avatar := xianyu.FetchIMUserInfo(infoCtx, cookie, convID, buyerID, true, mtopOpts)
+					infoCancel()
+					if nick != "" || avatar != "" {
+						nowStr := db.FormatUTCTime(db.NowUTC())
+						_, _ = s.Store.DB.ExecContext(ctx, `
+							UPDATE chat_conversations
+							SET buyer_nick = CASE WHEN TRIM(COALESCE(buyer_nick, '')) = '' AND ? != '' THEN ? ELSE buyer_nick END,
+							    buyer_avatar = CASE WHEN TRIM(COALESCE(buyer_avatar, '')) = '' AND ? != '' THEN ? ELSE buyer_avatar END,
+							    updated_at = ?
+							WHERE account_id = ? AND conversation_id = ?
+						`, nick, nick, avatar, avatar, nowStr, accID, convID)
+					}
+				}
+			}
+
+			s.lazySyncConversationMessages(ctx, accID, convID, buyerID, orderNo)
+		}
+	}
+
+	if foundID == 0 && convID != "" {
+		_ = s.Store.DB.QueryRowContext(ctx, `
+			SELECT id FROM chat_conversations WHERE account_id = ? AND conversation_id = ?
+		`, accID, convID).Scan(&foundID)
+	}
+	if foundID == 0 {
+		writeError(w, http.StatusNotFound, "会话不存在且无法创建")
+		return
+	}
+	dto, _, _, _, _, err := s.lookupConversation(ctx, strconv.FormatInt(foundID, 10))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "会话不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
 func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	convDTO, convDBID, accID, convID, _, err := s.lookupConversation(ctx, chi.URLParam(r, "id"))
+	convDTO, convDBID, accID, convID, buyerID, err := s.lookupConversation(ctx, chi.URLParam(r, "id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "会话不存在")
 		return
@@ -352,6 +551,18 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 	}
 	if limit > 200 {
 		limit = 200
+	}
+
+	if beforeID == nil {
+		forceSync := strings.TrimSpace(r.URL.Query().Get("sync")) == "1"
+		var localCount int
+		_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?`, accID, convID).Scan(&localCount)
+		if forceSync || localCount == 0 {
+			s.lazySyncConversationMessages(ctx, accID, convID, buyerID, "")
+			if updatedDTO, _, _, _, _, lErr := s.lookupConversation(ctx, strconv.FormatInt(convDBID, 10)); lErr == nil {
+				convDTO = updatedDTO
+			}
+		}
 	}
 
 	conds := []string{"account_id = ?", "conversation_id = ?"}
@@ -467,8 +678,9 @@ func (s *Server) handleReplyConversation(w http.ResponseWriter, r *http.Request)
 	nowStr := db.FormatUTCTime(nowUTC)
 	extID := "manual-" + xianyu.GenerateUUID()
 	_, _ = s.Store.DB.ExecContext(ctx, `
-		INSERT INTO messages (account_id, external_id, conversation_id, sender_id, direction, content, handled, created_at, msg_type, source)
-		VALUES (?, ?, ?, 'me', 'out', ?, 1, ?, 'text', 'manual')
+		INSERT INTO messages
+		(account_id, external_id, conversation_id, sender_id, buyer_name, item_id, sender_nick, direction, content, handled, created_at, msg_type, source, payload_json, platform_version)
+		VALUES (?, ?, ?, 'me', '', '', '', 'out', ?, 1, ?, 'text', 'manual', '{}', 0)
 	`, accID, extID, convID, body.Content, nowStr)
 	_, _ = s.Store.DB.ExecContext(ctx, `
 		UPDATE chat_conversations
@@ -526,8 +738,9 @@ func (s *Server) handleStartChatSync(w http.ResponseWriter, r *http.Request) {
 
 		nowStr := db.FormatUTCTime(db.NowUTC())
 		_, _ = s.Store.DB.ExecContext(ctx, `
-			INSERT INTO chat_sync_states (account_id, status, mode, phase, started_at, updated_at, created_at)
-			VALUES (?, 'running', ?, 'sessions', ?, ?, ?)
+			INSERT INTO chat_sync_states
+			(account_id, status, mode, phase, conversations_total, conversations_done, messages_imported, messages_skipped, error, started_at, updated_at, created_at)
+			VALUES (?, 'running', ?, 'sessions', 0, 0, 0, 0, '', ?, ?, ?)
 			ON CONFLICT(account_id) DO UPDATE SET status = 'running', mode = excluded.mode, phase = 'sessions', error = '', started_at = excluded.started_at, updated_at = excluded.updated_at
 		`, dbID, body.Mode, nowStr, nowStr, nowStr)
 
@@ -827,8 +1040,8 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 				replyExtID := "autoreply-" + xianyu.GenerateUUID()
 				_, _ = s.Store.DB.ExecContext(ctx, `
 					INSERT OR IGNORE INTO messages
-					(account_id, external_id, conversation_id, sender_id, sender_nick, item_id, direction, content, handled, created_at, msg_type, source)
-					VALUES (?, ?, ?, ?, ?, ?, 'out', ?, 1, ?, 'text', 'auto')
+					(account_id, external_id, conversation_id, sender_id, buyer_name, sender_nick, item_id, direction, content, handled, created_at, msg_type, source, payload_json, platform_version)
+					VALUES (?, ?, ?, ?, '', ?, ?, 'out', ?, 1, ?, 'text', 'auto', '{}', 0)
 				`, accountDBID, replyExtID, ev.ConversationID, myUID, nickname, ev.ItemID, replyText, replyStr)
 				_ = xianyu.UpsertChatConversation(ctx, s.Store, accountDBID, xianyu.NormalizedSession{
 					ConversationID:       ev.ConversationID,

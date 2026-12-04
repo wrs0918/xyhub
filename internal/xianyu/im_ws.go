@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,8 @@ const (
 	LWPUserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 	MaxSafeJSTimestamp = int64(9007199254740991)
 )
+
+var lwpRateLimitBackoff = 2 * time.Second
 
 // XianyuLive is a per-account Goofish DingTalk LWP WebSocket client.
 type XianyuLive struct {
@@ -274,7 +277,12 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 		wsURL = WSURL
 	}
 	dialCtx, dialCancel := context.WithTimeout(runCtx, 30*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Origin":     []string{"https://www.goofish.com"},
+			"User-Agent": []string{LWPUserAgent},
+		},
+	})
 	dialCancel()
 	if err != nil {
 		errMsg = err.Error()
@@ -424,6 +432,7 @@ func (c *XianyuLive) Stop() {
 }
 
 // ListConversationsPagination calls /r/Conversation/listNewestPagination over LWP.
+// Retries up to 3 times with backoff if body.code == "400600001" (rate-limit).
 func (c *XianyuLive) ListConversationsPagination(ctx context.Context, cursorMs int64, limit int) (userConvs []map[string]any, nextCursor int64, hasMore bool, err error) {
 	if cursorMs <= 0 {
 		cursorMs = MaxSafeJSTimestamp
@@ -431,19 +440,34 @@ func (c *XianyuLive) ListConversationsPagination(ctx context.Context, cursorMs i
 	if limit <= 0 {
 		limit = 30
 	}
-	resp, err := c.CallLWP(ctx, "/r/Conversation/listNewestPagination", nil, []any{cursorMs, limit})
-	if err != nil {
-		return nil, 0, false, err
-	}
-	body := asMap(resp["body"])
-	for _, raw := range asSlice(body["userConvs"]) {
-		if m := asMap(raw); m != nil {
-			userConvs = append(userConvs, m)
+	var resp map[string]any
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err = c.CallLWP(ctx, "/r/Conversation/listNewestPagination", nil, []any{cursorMs, limit})
+		if err != nil {
+			return nil, 0, false, err
 		}
+		body := asMap(resp["body"])
+		if strings.TrimSpace(asString(body["code"])) == "400600001" {
+			if attempt < 2 {
+				select {
+				case <-ctx.Done():
+					return nil, 0, false, ctx.Err()
+				case <-time.After(lwpRateLimitBackoff):
+				}
+				continue
+			}
+			return nil, 0, false, fmt.Errorf("LWP listNewestPagination 触发频率限制 (400600001)")
+		}
+		for _, raw := range asSlice(body["userConvs"]) {
+			if m := asMap(raw); m != nil {
+				userConvs = append(userConvs, m)
+			}
+		}
+		hasMore = asBool(body["hasMore"])
+		nextCursor = asInt64(body["nextCursor"])
+		return userConvs, nextCursor, hasMore, nil
 	}
-	hasMore = asBool(body["hasMore"])
-	nextCursor = asInt64(body["nextCursor"])
-	return userConvs, nextCursor, hasMore, nil
+	return nil, 0, false, fmt.Errorf("LWP listNewestPagination 触发频率限制 (400600001)")
 }
 
 // ListUserMessages calls /r/MessageManager/listUserMessages over LWP.
@@ -580,8 +604,43 @@ func (c *XianyuLive) SendText(ctx context.Context, conversationID, receiverID, t
 			"actualReceivers": receivers,
 		},
 	}
-	if _, err := c.CallLWP(ctx, "/r/MessageSend/sendByReceiverScope", nil, body); err != nil {
+	resp, err := c.CallLWP(ctx, "/r/MessageSend/sendByReceiverScope", nil, body)
+	if err != nil {
 		return err
+	}
+	if rejectErr := inspectSendTextBodyError(resp["body"]); rejectErr != nil {
+		return rejectErr
+	}
+	return nil
+}
+
+func inspectSendTextBodyError(rawBody any) error {
+	checkMap := func(m map[string]any) error {
+		if m == nil {
+			return nil
+		}
+		reason := strings.TrimSpace(mapStr(m, "reason"))
+		code := strings.TrimSpace(asString(m["code"]))
+		codeUpper := strings.ToUpper(code)
+		isFailCode := code != "" && code != "0" && code != "200" && codeUpper != "OK" && codeUpper != "SUCCESS"
+		if reason != "" || isFailCode {
+			if reason != "" && code != "" {
+				return fmt.Errorf("闲鱼拒绝发送消息: %s (%s)", reason, code)
+			}
+			if reason != "" {
+				return fmt.Errorf("闲鱼拒绝发送消息: %s", reason)
+			}
+			return fmt.Errorf("闲鱼拒绝发送消息: code=%s", code)
+		}
+		return nil
+	}
+	if m := asMap(rawBody); m != nil {
+		return checkMap(m)
+	}
+	for _, item := range asSlice(rawBody) {
+		if err := checkMap(asMap(item)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

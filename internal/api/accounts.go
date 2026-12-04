@@ -450,8 +450,9 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 			res, insErr := s.Store.DB.ExecContext(ctx, `
 				INSERT INTO accounts (
 					account_id, nickname, cookie, seller_type, enabled, ws_connected, status,
-					cookie_status, last_error, created_at, updated_at
-				) VALUES (?, ?, ?, 'personal', 1, 0, 'offline', 'valid', '', ?, ?)
+					cookie_status, last_error, auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
+					created_at, updated_at
+				) VALUES (?, ?, ?, 'personal', 1, 0, 'offline', 'valid', '', 0, 0, 0, 0, 0, ?, ?)
 			`, accKey, nick, poll.Cookie, nowStr, nowStr)
 			if insErr == nil {
 				dbID, _ = res.LastInsertId()
@@ -491,8 +492,8 @@ func (s *Server) handleStartAccountHistorySync(w http.ResponseWriter, r *http.Re
 	ctx := r.Context()
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	_, _ = s.Store.DB.ExecContext(ctx, `
-		INSERT INTO sync_states (account_id, running, status, scope, mode, phase, percent, counts_json, started_at, updated_at, created_at)
-		VALUES (?, 1, 'running', ?, ?, 'items', 5, '{}', ?, ?, ?)
+		INSERT INTO sync_states (account_id, running, status, scope, mode, phase, percent, cursor_json, counts_json, error, message, started_at, updated_at, created_at)
+		VALUES (?, 1, 'running', ?, ?, 'items', 5, '{}', '{}', '', '', ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET
 			running = 1, status = 'running', scope = excluded.scope, mode = excluded.mode,
 			phase = 'items', percent = 5, error = '', message = '同步中...', started_at = excluded.started_at, updated_at = excluded.updated_at

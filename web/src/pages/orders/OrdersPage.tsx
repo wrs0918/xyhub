@@ -50,10 +50,16 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Skeleton } from '@/components/ui/skeleton'
-import { OrderDrawer } from './OrderDrawer'
+import {
+  classifyOrderTab,
+  formatOrderStatusLabel,
+  getFulfillmentStatusMeta,
+  getOrderStatusBadgeVariant,
+  OrderDrawer,
+  type OpenChatTarget,
+  type OrderTab,
+} from './OrderDrawer'
 import { EvidencePackDialog } from './EvidencePackDialog'
-
-type OrderTab = 'all' | 'pending_ship' | 'refund' | 'completed' | 'closed'
 
 const CHANNEL_META: Record<
   string,
@@ -68,25 +74,13 @@ const CHANNEL_META: Record<
   webhook: { label: 'Webhook', variant: 'secondary' },
 }
 
-function classifyOrderTab(status: string): OrderTab {
-  const s = (status || '').toLowerCase()
-  if (/refund|dispute|after_sale|aftersale/.test(s)) return 'refund'
-  if (['paid', 'pending_ship', 'wait_ship', 'to_ship', 'wait_seller_send'].includes(s))
-    return 'pending_ship'
-  if (['completed', 'success', 'finished', 'trade_success', 'done'].includes(s))
-    return 'completed'
-  if (['closed', 'cancelled', 'canceled', 'trade_closed', 'timeout'].includes(s))
-    return 'closed'
-  return 'pending_ship'
-}
-
 export interface OrdersPageProps {
   accounts?: unknown[]
   notify?: (type: 'success' | 'error' | 'info', text: string) => void
   onNavigate?: unknown
   initialStatus?: string
   initialKeyword?: string
-  onOpenChat?: (accountId: number, conversationId: string) => void
+  onOpenChat?: (target: OpenChatTarget) => void
 }
 
 export function OrdersPage(props: OrdersPageProps = {}) {
@@ -98,7 +92,7 @@ export function OrdersPage(props: OrdersPageProps = {}) {
     props.initialStatus ||
     'all') as OrderTab
   const [statusTab, setStatusTab] = useState<OrderTab>(
-    ['all', 'pending_ship', 'refund', 'completed', 'closed'].includes(initialTab)
+    ['all', 'pending_ship', 'shipped', 'refund', 'completed', 'closed'].includes(initialTab)
       ? initialTab
       : 'all'
   )
@@ -133,10 +127,19 @@ export function OrdersPage(props: OrdersPageProps = {}) {
   const allOrders = ordersQuery.data ?? []
 
   const counts = useMemo(() => {
-    const c = { all: allOrders.length, pending_ship: 0, refund: 0, completed: 0, closed: 0 }
+    const c = {
+      all: allOrders.length,
+      pending_ship: 0,
+      shipped: 0,
+      refund: 0,
+      completed: 0,
+      closed: 0,
+    }
     for (const o of allOrders) {
       const tab = classifyOrderTab(o.status)
-      if (tab in c) c[tab]++
+      if (tab !== 'pending_pay' && tab !== 'other' && tab in c) {
+        c[tab]++
+      }
     }
     return c
   }, [allOrders])
@@ -146,7 +149,7 @@ export function OrdersPage(props: OrdersPageProps = {}) {
     return allOrders.filter((o) => {
       if (statusTab !== 'all' && classifyOrderTab(o.status) !== statusTab) return false
       if (kw) {
-        const hay = `${o.order_no} ${o.item_title} ${o.buyer_id}`.toLowerCase()
+        const hay = `${o.order_no} ${o.item_title} ${o.buyer_id} ${o.buyer_nick ?? ''}`.toLowerCase()
         if (!hay.includes(kw)) return false
       }
       return true
@@ -195,14 +198,18 @@ export function OrdersPage(props: OrdersPageProps = {}) {
     }
   }
 
-  const handleOpenChat = (accountId: number, conversationId: string) => {
+  const handleOpenChat = (target: OpenChatTarget) => {
     if (props.onOpenChat) {
-      props.onOpenChat(accountId, conversationId)
+      props.onOpenChat(target)
       return
     }
-    navigate(
-      `/chat?accountId=${accountId}&conversationId=${encodeURIComponent(conversationId)}`
-    )
+    const params = new URLSearchParams()
+    params.set('accountId', String(target.accountId))
+    if (target.conversationId) params.set('conversationId', target.conversationId)
+    if (target.buyerId) params.set('buyerId', target.buyerId)
+    if (target.orderNo) params.set('orderNo', target.orderNo)
+    if (target.itemId) params.set('itemId', target.itemId)
+    navigate(`/chat?${params.toString()}`)
   }
 
   const columns = useMemo<LegacyColumnDef<OrderRecord>[]>(
@@ -230,7 +237,7 @@ export function OrdersPage(props: OrdersPageProps = {}) {
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <span className="font-mono">{o.order_no}</span>
                 <span>·</span>
-                <span>买家 {o.buyer_id}</span>
+                <span>买家 {o.buyer_nick || o.buyer_id}</span>
               </div>
             </div>
           )
@@ -251,43 +258,18 @@ export function OrdersPage(props: OrdersPageProps = {}) {
       {
         accessorKey: 'status',
         header: '订单状态',
-        cell: ({ row }) => {
-          const tab = classifyOrderTab(row.original.status)
-          return (
-            <Badge
-              variant={
-                tab === 'refund'
-                  ? 'destructive'
-                  : tab === 'completed'
-                    ? 'success'
-                    : tab === 'pending_ship'
-                      ? 'warning'
-                      : 'secondary'
-              }
-            >
-              {row.original.status}
-            </Badge>
-          )
-        },
+        cell: ({ row }) => (
+          <Badge variant={getOrderStatusBadgeVariant(row.original.status)}>
+            {formatOrderStatusLabel(row.original.status)}
+          </Badge>
+        ),
       },
       {
         accessorKey: 'fulfillment_status',
         header: '履约状态',
         cell: ({ row }) => {
-          const fs = row.original.fulfillment_status || 'pending'
-          return (
-            <Badge
-              variant={
-                fs === 'delivered' || fs === 'success'
-                  ? 'success'
-                  : fs === 'failed'
-                    ? 'destructive'
-                    : 'outline'
-              }
-            >
-              {fs}
-            </Badge>
-          )
+          const meta = getFulfillmentStatusMeta(row.original)
+          return <Badge variant={meta.variant}>{meta.label}</Badge>
         },
       },
       {
@@ -387,6 +369,7 @@ export function OrdersPage(props: OrdersPageProps = {}) {
           <TabsList className="flex-wrap h-auto">
             <TabsTrigger value="all">全部 ({counts.all})</TabsTrigger>
             <TabsTrigger value="pending_ship">待发货 ({counts.pending_ship})</TabsTrigger>
+            <TabsTrigger value="shipped">已发货 ({counts.shipped})</TabsTrigger>
             <TabsTrigger value="refund" className="gap-1.5">
               退款中
               {counts.refund > 0 ? (

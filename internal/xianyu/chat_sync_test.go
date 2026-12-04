@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -296,5 +298,133 @@ func TestSyncAccountChats_LWPAndFailureState(t *testing.T) {
 	_ = store.DB.QueryRowContext(ctx, `SELECT status, error FROM chat_sync_states WHERE account_id = ?`, accBad).Scan(&badStatus, &badErr)
 	if badStatus != "error" || badErr == "" {
 		t.Fatalf("expected error state, got status=%q err=%q", badStatus, badErr)
+	}
+}
+
+func TestIMPaasProtocolAlignments(t *testing.T) {
+	// 1. isValidPeerNick checks
+	for _, bad := range []string{"", "   ", "12345678", "[123456]", "交易消息", "[买家已付款]", "[系统消息]", "超时未付款，系统关闭了订单"} {
+		if isValidPeerNick(bad) {
+			t.Fatalf("expected isValidPeerNick(%q) == false", bad)
+		}
+	}
+	for _, good := range []string{"买家小王", "user_123", "[潮玩卖家]"} {
+		if !isValidPeerNick(good) {
+			t.Fatalf("expected isValidPeerNick(%q) == true", good)
+		}
+	}
+
+	// 2. peerID == "0" filtered out
+	if c := NormalizeIMPaasConversation(map[string]any{
+		"singleChatUserConversation": map[string]any{
+			"singleChatConversation": map[string]any{
+				"cid":        "zero@goofish",
+				"pairFirst":  "10001@goofish",
+				"pairSecond": "0@goofish",
+				"bizType":    "1",
+			},
+		},
+	}, "10001"); c != nil {
+		t.Fatalf("expected peerID=0 conversation to be filtered, got %+v", c)
+	}
+
+	// 3. JSON-encoded string extension + lastMessage.message.extension reminderTitle -> PeerNick
+	conv := NormalizeIMPaasConversation(map[string]any{
+		"singleChatUserConversation": map[string]any{
+			"singleChatConversation": map[string]any{
+				"cid":        "c-ext-str@goofish",
+				"pairFirst":  "10001@goofish",
+				"pairSecond": "20009@goofish",
+				"bizType":    "1",
+				"extension":  `{"itemId":"item-99","itemSellerId":"10001"}`,
+			},
+			"lastMessage": map[string]any{
+				"message": map[string]any{
+					"messageId": "m-summary-1",
+					"cid":       "c-ext-str@goofish",
+					"createAt":  int64(1700000010000),
+					"content": map[string]any{
+						"contentType": 101,
+						"custom": map[string]any{
+							"summary": "<b>[买家已付款]</b>",
+						},
+					},
+					"extension": `{"senderUserId":"20009@goofish","reminderTitle":"靠谱买家A"}`,
+				},
+			},
+		},
+	}, "10001")
+	if conv == nil {
+		t.Fatalf("expected normalized conversation")
+	}
+	if conv.ItemID != "item-99" || conv.Role != "seller" || conv.PeerNick != "靠谱买家A" || conv.LastMessage != "[买家已付款]" {
+		t.Fatalf("unexpected conv: %+v", conv)
+	}
+
+	// 4. NormalizeIMPaasMessage senderID fallback to extension.senderUserId and custom.summary fallback
+	nm := NormalizeIMPaasMessage(map[string]any{
+		"message": map[string]any{
+			"messageId": "m-fallback-1",
+			"cid":       "c-ext-str@goofish",
+			"createAt":  int64(1700000011000),
+			"content": map[string]any{
+				"contentType": 101,
+				"custom":      map[string]any{"summary": "卡片摘要内容"},
+			},
+			"extension": `{"senderUserId":"20009@goofish","reminderTitle":"靠谱买家A"}`,
+		},
+	}, "10001")
+	if nm == nil || nm.SenderID != "20009" || nm.Content != "卡片摘要内容" {
+		t.Fatalf("unexpected normalized message: %+v", nm)
+	}
+
+	// 5. FetchIMUserInfo v4.0 payload + spm_cnt + v1.0 fallback
+	var gotV4SPM, gotV4Data, gotV1Data string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q := r.URL.Query()
+		apiName := q.Get("api")
+		if apiName == IMUserQueryPCAPI {
+			gotV4SPM = q.Get("spm_cnt")
+			gotV4Data = r.FormValue("data")
+			// Fail v4.0 to exercise v1.0 fallback
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret":  []string{"FAIL_SYS::fallback"},
+				"data": map[string]any{},
+			})
+			return
+		}
+		if apiName == IMUserQueryBaseAPI {
+			gotV1Data = r.FormValue("data")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret": []string{"SUCCESS::ok"},
+				"data": map[string]any{
+					"userInfo": map[string]any{
+						"fishNick": "闲鱼昵称V1",
+						"logo":     "https://img.example.com/a.jpg",
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ret": []string{"SUCCESS::ok"}, "data": map[string]any{}})
+	}))
+	t.Cleanup(srv.Close)
+
+	nick, avatar := FetchIMUserInfo(context.Background(), "unb=10001; _m_h5_tk=tok_1", "sess-123", "20009", true, &MTOPOptions{
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if nick != "闲鱼昵称V1" || avatar != "https://img.example.com/a.jpg" {
+		t.Fatalf("FetchIMUserInfo = (%q, %q), want (闲鱼昵称V1, https://img.example.com/a.jpg)", nick, avatar)
+	}
+	if gotV4SPM != "a21ybx.im.0.0" {
+		t.Fatalf("expected spm_cnt=a21ybx.im.0.0, got %q", gotV4SPM)
+	}
+	if !strings.Contains(gotV4Data, `"sessionType":1`) || !strings.Contains(gotV4Data, `"type":0`) || !strings.Contains(gotV4Data, `"sessionId":"sess-123"`) {
+		t.Fatalf("unexpected v4.0 data: %s", gotV4Data)
+	}
+	if !strings.Contains(gotV1Data, `"type":1`) || !strings.Contains(gotV1Data, `"userId":"20009"`) || !strings.Contains(gotV1Data, `"sessionId":"sess-123"`) {
+		t.Fatalf("unexpected v1.0 fallback data: %s", gotV1Data)
 	}
 }

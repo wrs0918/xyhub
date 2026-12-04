@@ -25,11 +25,154 @@ import {
 } from '@/components/ui/sheet'
 import { EvidencePackDialog } from './EvidencePackDialog'
 
+export type OrderTab =
+  | 'all'
+  | 'pending_ship'
+  | 'shipped'
+  | 'refund'
+  | 'completed'
+  | 'closed'
+
+export type OrderStatusCategory = Exclude<OrderTab, 'all'> | 'pending_pay' | 'other'
+
+export type StatusBadgeVariant =
+  | 'default'
+  | 'secondary'
+  | 'destructive'
+  | 'success'
+  | 'warning'
+  | 'info'
+  | 'outline'
+
+export interface OpenChatTarget {
+  accountId: number
+  conversationId?: string
+  buyerId?: string
+  orderNo?: string
+  itemId?: string
+}
+
+export function classifyOrderTab(status: string): OrderStatusCategory {
+  const s = (status || '').trim().toLowerCase()
+  if (/refund|dispute|after_sale|aftersale|退款|退货|售后/.test(s)) {
+    return 'refund'
+  }
+  if (
+    ['shipped', 'delivered', '已发货', '待收货', '卖家已发货', '等待买家确认收货'].includes(
+      s
+    )
+  ) {
+    return 'shipped'
+  }
+  if (
+    [
+      'paid',
+      'pending_ship',
+      'wait_ship',
+      'to_ship',
+      'wait_seller_send',
+      '待发货',
+      '已付款',
+      '买家已付款',
+      '等待卖家发货',
+    ].includes(s)
+  ) {
+    return 'pending_ship'
+  }
+  if (
+    ['completed', 'success', 'finished', 'trade_success', 'done', '已完成', '交易成功'].includes(
+      s
+    )
+  ) {
+    return 'completed'
+  }
+  if (
+    ['closed', 'cancelled', 'canceled', 'trade_closed', 'timeout', '已关闭', '交易关闭'].includes(
+      s
+    )
+  ) {
+    return 'closed'
+  }
+  if (['pending_pay', 'unpaid', 'pending_payment', '待付款'].includes(s)) {
+    return 'pending_pay'
+  }
+  return 'other'
+}
+
+export function formatOrderStatusLabel(status: string): string {
+  const s = (status || '').trim().toLowerCase()
+  if (s === 'refunded' || s === '已退款') return '已退款'
+  if (
+    s === 'refunding' ||
+    /refund|dispute|after_sale|aftersale|退款|退货|售后/.test(s)
+  ) {
+    return '退款中'
+  }
+  const tab = classifyOrderTab(status)
+  switch (tab) {
+    case 'pending_ship':
+      return '待发货'
+    case 'shipped':
+      return '已发货'
+    case 'completed':
+      return '已完成'
+    case 'closed':
+      return '已关闭'
+    case 'pending_pay':
+      return '待付款'
+    default:
+      return status || '未知状态'
+  }
+}
+
+export function getOrderStatusBadgeVariant(status: string): StatusBadgeVariant {
+  const tab = classifyOrderTab(status)
+  switch (tab) {
+    case 'pending_ship':
+      return 'warning'
+    case 'shipped':
+      return 'info'
+    case 'completed':
+      return 'success'
+    case 'refund':
+      return 'destructive'
+    case 'closed':
+      return 'secondary'
+    case 'pending_pay':
+      return 'outline'
+    default:
+      return 'secondary'
+  }
+}
+
+export function getFulfillmentStatusMeta(
+  order: Pick<OrderRecord, 'status' | 'fulfillment_status'>
+): { label: string; variant: StatusBadgeVariant } {
+  const fs = (order.fulfillment_status || 'pending').trim().toLowerCase()
+  const tab = classifyOrderTab(order.status)
+  if (fs === 'pending' && (tab === 'shipped' || tab === 'completed')) {
+    return { label: '手动已发货', variant: 'secondary' }
+  }
+  if (fs === 'delivered' || fs === 'success') {
+    return { label: '自动已交付', variant: 'success' }
+  }
+  if (fs === 'failed') {
+    return { label: '履约失败', variant: 'destructive' }
+  }
+  if (fs === 'processing') {
+    return { label: '处理中', variant: 'info' }
+  }
+  if (fs === 'pending') {
+    return { label: '待履约', variant: 'warning' }
+  }
+  return { label: order.fulfillment_status || '待履约', variant: 'outline' }
+}
+
 export interface OrderDrawerProps {
   order: OrderRecord | null
   open: boolean
   onOpenChange: (open: boolean) => void
-  onOpenChat?: (accountId: number, conversationId: string) => void
+  onOpenChat?: (target: OpenChatTarget) => void
 }
 
 const CHANNEL_LABEL: Record<string, string> = {
@@ -98,8 +241,20 @@ export function OrderDrawer({
   const amount = order ? (order.amount_cny ?? order.amount ?? 0) : 0
   const channelKey = (order?.channel || 'xianyu').toLowerCase()
   const channelName = CHANNEL_LABEL[channelKey] ?? order?.channel ?? '闲鱼'
-  const isRefunding = Boolean(
-    order && /refund|dispute|after_sale/i.test(order.status || '')
+  const statusCategory = order ? classifyOrderTab(order.status) : 'other'
+  const statusLower = (order?.status || '').trim().toLowerCase()
+  const isShipped = statusCategory === 'shipped'
+  const isCompleted = statusCategory === 'completed'
+  const isClosed = statusCategory === 'closed'
+  const isRefunded = statusLower === 'refunded' || statusLower === '已退款'
+  const isRefunding = statusCategory === 'refund'
+  const isShipDisabled =
+    shipMutation.isPending || isShipped || isCompleted || isClosed || isRefunded
+  const isFulfillDisabled =
+    fulfillMutation.isPending || isClosed || isRefunded
+  const fulfillmentMeta = order ? getFulfillmentStatusMeta(order) : null
+  const canOpenChat = Boolean(
+    order && (order.conversation_id || order.buyer_id) && onOpenChat
   )
 
   return (
@@ -132,7 +287,7 @@ export function OrderDrawer({
                 </div>
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span>
-                    数量 × {order.quantity} · 买家 {order.buyer_id}
+                    数量 × {order.quantity} · 买家 {order.buyer_nick || order.buyer_id}
                   </span>
                   <span className="text-base font-bold text-primary tabular-nums">
                     {formatPrice(amount)}
@@ -165,8 +320,8 @@ export function OrderDrawer({
                       <CheckCircle2 className="size-3.5" />
                       订单状态
                     </span>
-                    <Badge variant={isRefunding ? 'destructive' : 'secondary'}>
-                      {order.status}
+                    <Badge variant={getOrderStatusBadgeVariant(order.status)}>
+                      {formatOrderStatusLabel(order.status)}
                     </Badge>
                   </div>
                 </div>
@@ -180,17 +335,8 @@ export function OrderDrawer({
                 <div className="space-y-2 rounded-lg border p-3 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="text-muted-foreground">履约状态</span>
-                    <Badge
-                      variant={
-                        order.fulfillment_status === 'delivered' ||
-                        order.fulfillment_status === 'success'
-                          ? 'success'
-                          : order.fulfillment_status === 'failed'
-                            ? 'destructive'
-                            : 'warning'
-                      }
-                    >
-                      {order.fulfillment_status || 'pending'}
+                    <Badge variant={fulfillmentMeta?.variant ?? 'warning'}>
+                      {fulfillmentMeta?.label ?? '待履约'}
                     </Badge>
                   </div>
                   {order.fulfillment_mode && (
@@ -235,39 +381,51 @@ export function OrderDrawer({
                   </Button>
                   <Button
                     type="button"
+                    variant={isShipped ? 'outline' : 'default'}
                     size="sm"
-                    disabled={fulfillMutation.isPending}
+                    disabled={isFulfillDisabled}
                     onClick={() =>
                       fulfillMutation.mutate({
                         id: order.id,
                         dry_run: false,
-                        force_retry: order.fulfillment_status === 'failed',
+                        force_retry: order.fulfillment_status === 'failed' || isShipped,
                       })
                     }
                   >
                     <Send className="size-3.5" />
-                    {order.fulfillment_status === 'failed' ? '重试发货' : '立即履约发货'}
+                    {isShipped
+                      ? '补发/重发卡密'
+                      : order.fulfillment_status === 'failed'
+                        ? '重试发货'
+                        : '立即履约发货'}
                   </Button>
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
-                    disabled={shipMutation.isPending}
+                    disabled={isShipDisabled}
                     onClick={() =>
                       shipMutation.mutate({ id: order.id, dry_run: false })
                     }
                   >
                     <Truck className="size-3.5" />
-                    仅标记平台发货
+                    {isShipped || isCompleted ? '平台已发货' : '仅标记平台发货'}
                   </Button>
-                  {order.conversation_id && onOpenChat && (
+                  {canOpenChat && onOpenChat && (
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
-                      onClick={() =>
-                        onOpenChat(order.account_id, order.conversation_id)
-                      }
+                      onClick={() => {
+                        onOpenChat({
+                          accountId: order.account_id,
+                          conversationId: order.conversation_id || undefined,
+                          buyerId: order.buyer_id || undefined,
+                          orderNo: order.order_no || undefined,
+                          itemId: order.platform_item_id || undefined,
+                        })
+                        onOpenChange(false)
+                      }}
                     >
                       <MessageCircle className="size-3.5" />
                       打开买家会话

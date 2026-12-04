@@ -44,6 +44,10 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AutoReplyPage } from './AutoReplyPage'
+import {
+  formatOrderStatusLabel,
+  getOrderStatusBadgeVariant,
+} from '../orders/OrderDrawer'
 
 interface NormalizedConversation {
   key: string
@@ -52,6 +56,7 @@ interface NormalizedConversation {
   conversationId: string
   buyerId: string
   buyerNick: string
+  buyerAvatar: string
   itemTitle: string
   itemImage: string
   itemPrice: number | null
@@ -82,7 +87,7 @@ export interface ChatPageProps {
 async function fetchConversations(accountId?: number): Promise<NormalizedConversation[]> {
   try {
     const raw = await api<Record<string, unknown>>(
-      `/chat/conversations${buildQuery({ account_id: accountId, limit: 100 })}`
+      `/chat/conversations${buildQuery({ account_id: accountId, limit: 200 })}`
     )
     const list = Array.isArray(raw)
       ? raw
@@ -100,6 +105,7 @@ async function fetchConversations(accountId?: number): Promise<NormalizedConvers
         conversationId: convId,
         buyerId: String(c.buyer_id ?? c.peer_user_id ?? ''),
         buyerNick: String(c.buyer_nick ?? c.peer_nick ?? c.buyer_id ?? '闲鱼买家'),
+        buyerAvatar: String(c.buyer_avatar ?? ''),
         itemTitle: String(c.item_title ?? ''),
         itemImage: String(c.item_image ?? ''),
         itemPrice:
@@ -125,6 +131,7 @@ async function fetchConversations(accountId?: number): Promise<NormalizedConvers
           conversationId: m.conversation_id,
           buyerId: m.direction === 'in' ? m.sender_id : '',
           buyerNick: m.direction === 'in' ? m.sender_id : `会话 ${m.conversation_id.slice(0, 8)}`,
+          buyerAvatar: '',
           itemTitle: '',
           itemImage: '',
           itemPrice: null,
@@ -210,6 +217,22 @@ function ChatWorkspace(props: ChatPageProps) {
       searchParams.get('conversationId') || props.initialConversation?.conversationId
     return acc && cid ? `${acc}:${cid}` : ''
   })
+  const [resolvingTarget, setResolvingTarget] = useState(false)
+  const resetTargetRef = useRef<string>('')
+  const appliedTargetRef = useRef<string>('')
+  const attemptedOpenRef = useRef<string>('')
+
+  const targetAccountId = searchParams.get('accountId') || ''
+  const targetConversationId = searchParams.get('conversationId') || ''
+  const targetBuyerId = searchParams.get('buyerId') || ''
+  const targetOrderNo = searchParams.get('orderNo') || ''
+  const targetItemId = searchParams.get('itemId') || ''
+  const hasTargetParam = Boolean(
+    targetConversationId || targetBuyerId || targetOrderNo
+  )
+  const targetSignature = hasTargetParam
+    ? `${targetAccountId}|${targetConversationId}|${targetBuyerId}|${targetOrderNo}|${targetItemId}`
+    : ''
 
   // Composer state
   const [draftText, setDraftText] = useState('')
@@ -269,13 +292,105 @@ function ChatWorkspace(props: ChatPageProps) {
     })
   }, [conversations, searchText, unreadOnly])
 
-  const activeConv = useMemo(
-    () =>
-      conversations.find((c) => c.key === selectedKey) ??
-      filteredConversations[0] ??
-      null,
-    [conversations, filteredConversations, selectedKey]
-  )
+  useEffect(() => {
+    if (!hasTargetParam) return
+    if (resetTargetRef.current !== targetSignature) {
+      resetTargetRef.current = targetSignature
+      setUnreadOnly(false)
+      setSearchText('')
+      if (
+        targetAccountId &&
+        accountFilter !== 'all' &&
+        accountFilter !== targetAccountId
+      ) {
+        setAccountFilter(targetAccountId)
+      }
+    }
+    if (appliedTargetRef.current === targetSignature) return
+
+    const accNum = targetAccountId ? Number(targetAccountId) : null
+    const matchAccount = (c: NormalizedConversation) =>
+      accNum === null || Number.isNaN(accNum) ? true : c.accountId === accNum
+
+    const match =
+      (targetConversationId
+        ? conversations.find(
+            (c) => matchAccount(c) && c.conversationId === targetConversationId
+          )
+        : undefined) ??
+      (targetOrderNo
+        ? conversations.find((c) => matchAccount(c) && c.orderNo === targetOrderNo)
+        : undefined) ??
+      (targetBuyerId
+        ? conversations.find((c) => matchAccount(c) && c.buyerId === targetBuyerId)
+        : undefined)
+
+    if (match) {
+      appliedTargetRef.current = targetSignature
+      setSelectedKey(match.key)
+      return
+    }
+
+    if (!conversationsQuery.isFetched) return
+    if (attemptedOpenRef.current === targetSignature) return
+    if (accNum === null || Number.isNaN(accNum) || accNum <= 0) {
+      appliedTargetRef.current = targetSignature
+      return
+    }
+
+    attemptedOpenRef.current = targetSignature
+    setResolvingTarget(true)
+    void apiClient
+      .openConversation({
+        account_id: accNum,
+        conversation_id: targetConversationId || undefined,
+        buyer_id: targetBuyerId || undefined,
+        order_no: targetOrderNo || undefined,
+        item_id: targetItemId || undefined,
+      })
+      .then((res) => {
+        appliedTargetRef.current = targetSignature
+        if (res?.conversation_id) {
+          setSelectedKey(`${res.account_id}:${res.conversation_id}`)
+        }
+        void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
+        void queryClient.invalidateQueries({ queryKey: ['chat-messages'] })
+      })
+      .catch((err) => {
+        appliedTargetRef.current = targetSignature
+        toast.error(errorMessage(err, '打开买家会话失败'))
+      })
+      .finally(() => {
+        setResolvingTarget(false)
+      })
+  }, [
+    hasTargetParam,
+    targetSignature,
+    targetAccountId,
+    targetConversationId,
+    targetBuyerId,
+    targetOrderNo,
+    targetItemId,
+    accountFilter,
+    conversations,
+    conversationsQuery.isFetched,
+    queryClient,
+  ])
+
+  const isResolvingUrlTarget =
+    hasTargetParam &&
+    (resolvingTarget ||
+      appliedTargetRef.current !== targetSignature ||
+      (Boolean(selectedKey) &&
+        !conversations.some((c) => c.key === selectedKey) &&
+        conversationsQuery.isFetching))
+
+  const activeConv = useMemo(() => {
+    const exact = conversations.find((c) => c.key === selectedKey)
+    if (exact) return exact
+    if (isResolvingUrlTarget) return null
+    return filteredConversations[0] ?? null
+  }, [conversations, filteredConversations, selectedKey, isResolvingUrlTarget])
 
   const messagesQuery = useQuery({
     queryKey: ['chat-messages', activeConv?.key],
@@ -521,9 +636,17 @@ function ChatWorkspace(props: ChatPageProps) {
                         isActive ? 'bg-primary/10' : 'hover:bg-muted/60'
                       )}
                     >
-                      <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                        <User className="size-4" />
-                      </div>
+                      {conv.buyerAvatar ? (
+                        <img
+                          src={resolveMediaUrl(conv.buyerAvatar)}
+                          alt={conv.buyerNick}
+                          className="size-9 shrink-0 rounded-full object-cover bg-muted"
+                        />
+                      ) : (
+                        <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
+                          <User className="size-4" />
+                        </div>
+                      )}
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex items-center justify-between gap-1">
                           <span className="truncate text-xs font-semibold">
@@ -563,13 +686,22 @@ function ChatWorkspace(props: ChatPageProps) {
         {/* CENTER PANE: Message Thread & Composer */}
         <div className="flex flex-col lg:col-span-6 lg:border-r min-h-0">
           {!activeConv ? (
-            <div className="flex flex-1 items-center justify-center p-6">
-              <EmptyState
-                icon={MessageCircle}
-                title="请选择一个买家会话"
-                description="从左侧列表选择会话即可查看聊天记录并快捷回复。"
-              />
-            </div>
+            isResolvingUrlTarget ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
+                <RefreshCw className="size-5 animate-spin text-muted-foreground" />
+                <div className="text-xs text-muted-foreground">
+                  正在定位买家会话…
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center p-6">
+                <EmptyState
+                  icon={MessageCircle}
+                  title="请选择一个买家会话"
+                  description="从左侧列表选择会话即可查看聊天记录并快捷回复。"
+                />
+              </div>
+            )
           ) : (
             <>
               {/* Thread Header */}
@@ -772,14 +904,10 @@ function ChatWorkspace(props: ChatPageProps) {
                             {order.order_no}
                           </span>
                           <Badge
-                            variant={
-                              /refund|dispute/i.test(order.status)
-                                ? 'destructive'
-                                : 'secondary'
-                            }
+                            variant={getOrderStatusBadgeVariant(order.status)}
                             className="text-[10px]"
                           >
-                            {order.status}
+                            {formatOrderStatusLabel(order.status)}
                           </Badge>
                         </div>
                         <div className="line-clamp-1 font-medium">

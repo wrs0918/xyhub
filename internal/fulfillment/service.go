@@ -225,8 +225,8 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	if rec == nil {
 		res, err := s.Store.DB.ExecContext(ctx, `
-			INSERT INTO fulfillments (order_id, status, mode, error, created_at, updated_at)
-			VALUES (?, 'processing', ?, '', ?, ?)
+			INSERT INTO fulfillments (order_id, status, mode, external_order_id, delivered_content, ship_confirmed, error, upstream_status, created_at, updated_at)
+			VALUES (?, 'processing', ?, '', '', 0, '', '', ?, ?)
 		`, order.ID, mode, nowStr, nowStr)
 		if err != nil {
 			return nil, fmt.Errorf("create fulfillment: %w", err)
@@ -353,15 +353,15 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 			extID := fmt.Sprintf("fulfill-%d", order.ID)
 			_, _ = s.Store.DB.ExecContext(ctx, `
 				INSERT OR IGNORE INTO messages
-				(account_id, external_id, conversation_id, sender_id, sender_nick, buyer_name, item_id, direction, content, handled, created_at, msg_type, source)
-				VALUES (?, ?, ?, ?, ?, ?, ?, 'out', ?, 1, ?, 'text', 'auto')
+				(account_id, external_id, conversation_id, sender_id, sender_nick, buyer_name, item_id, direction, content, handled, created_at, msg_type, source, payload_json, platform_version)
+				VALUES (?, ?, ?, ?, ?, ?, ?, 'out', ?, 1, ?, 'text', 'auto', '{}', 0)
 			`, account.ID, extID, order.ConversationID, account.AccountID, account.Nickname, order.BuyerNick, order.ItemID, outboundText, sentAt)
 			if strings.TrimSpace(order.ConversationID) != "" {
 				_, _ = s.Store.DB.ExecContext(ctx, `
 					INSERT INTO chat_conversations
-					(account_id, conversation_id, role, buyer_id, buyer_nick, item_id, item_title,
-					 last_message, last_message_at, last_message_direction, order_no, unread_count, message_count, created_at, updated_at)
-					VALUES (?, ?, 'seller', ?, ?, ?, ?, ?, ?, 'out', ?, 0, 1, ?, ?)
+					(account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar, item_id, item_title, item_image,
+					 last_message, last_message_at, last_message_direction, order_no, unread_count, message_count, platform_version, sort_index, history_complete, created_at, updated_at)
+					VALUES (?, ?, 'seller', ?, ?, '', ?, ?, '', ?, ?, 'out', ?, 0, 1, 0, 0, 0, ?, ?)
 					ON CONFLICT(account_id, conversation_id) DO UPDATE SET
 						buyer_id = CASE WHEN excluded.buyer_id != '' THEN excluded.buyer_id ELSE chat_conversations.buyer_id END,
 						buyer_nick = CASE WHEN excluded.buyer_nick != '' THEN excluded.buyer_nick ELSE chat_conversations.buyer_nick END,

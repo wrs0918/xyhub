@@ -187,8 +187,11 @@ func ensureChannelAccount(ctx context.Context, store *db.Store, channel string) 
 	}
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	res, err := store.DB.ExecContext(ctx, `
-		INSERT INTO accounts (account_id, nickname, seller_type, enabled, auto_delivery, status, created_at, updated_at)
-		VALUES (?, ?, 'channel', 1, 1, 'online', ?, ?)
+		INSERT INTO accounts (
+			account_id, nickname, cookie, seller_type, enabled, ws_connected, status,
+			cookie_status, last_error, auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
+			created_at, updated_at
+		) VALUES (?, ?, '', 'channel', 1, 0, 'online', 'valid', '', 0, 1, 0, 0, 0, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET updated_at = excluded.updated_at
 	`, accKey, "Channel "+channel, nowStr, nowStr)
 	if err != nil {
@@ -214,9 +217,9 @@ func ensureIdempotentOrder(ctx context.Context, store *db.Store, accountID int64
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	res, err := store.DB.ExecContext(ctx, `
 		INSERT INTO orders (
-			account_id, order_no, product_id, item_id, item_title, buyer_id, buyer_nick,
-			amount, quantity, status, source, channel, paid_at, order_created_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'paid', 'live', ?, ?, ?, ?, ?)
+			account_id, order_no, product_id, item_id, item_title, item_image, buyer_id, buyer_nick, conversation_id,
+			amount, quantity, status, source, channel, is_history, paid_at, order_created_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, '', ?, ?, '', ?, 1, 'paid', 'live', ?, 0, ?, ?, ?, ?)
 	`, accountID, p.OrderNo, p.Product.ID, p.Product.SKUCode, p.Product.Name, p.BuyerID, p.BuyerNick,
 		p.AmountCNY, p.Channel, nowStr, nowStr, nowStr, nowStr)
 	if err != nil {

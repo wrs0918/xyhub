@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"log"
 	"math"
 	"net/url"
 	"regexp"
@@ -61,7 +62,43 @@ var (
 		"已退款",
 		"退款成功",
 	}
+
+	peerNickBlacklist = map[string]bool{
+		"交易消息":          true,
+		"系统消息":          true,
+		"卡片消息":          true,
+		"我完成了评价":        true,
+		"对方完成了评价":       true,
+		"快给ta一个评价吧～":    true,
+		"卖家已发货":         true,
+		"买家已付款":         true,
+		"买家已确认收货":       true,
+		"等待您发货":         true,
+		"超时未付款，系统关闭了订单": true,
+	}
+	imUserInfoPaceDelay = 200 * time.Millisecond
 )
+
+func isValidPeerNick(name string) bool {
+	s := strings.TrimSpace(name)
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return false
+	}
+	if peerNickBlacklist[s] {
+		return false
+	}
+	allDigits := true
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
+}
 
 // NormalizedSession represents a Goofish IM conversation from IMPaas LWP or pc.session.sync v3.0.
 type NormalizedSession struct {
@@ -474,13 +511,13 @@ func NormalizeIMPaasConversation(entry map[string]any, myUID string) *Normalized
 			peerID = pairSecond
 		}
 	}
-	if peerID == "" {
+	if peerID == "" || peerID == "0" {
 		return nil
 	}
 
-	ext := asMap(sc["extension"])
+	ext := parseJSONMap(sc["extension"])
 	if ext == nil {
-		ext = asMap(uc["extension"])
+		ext = parseJSONMap(uc["extension"])
 	}
 	itemID := firstNonEmpty(mapStr(ext, "itemId"), mapStr(ext, "item_id"))
 	itemTitle := firstNonEmpty(mapStr(ext, "itemTitle"), mapStr(ext, "title"))
@@ -525,9 +562,22 @@ func NormalizeIMPaasConversation(entry map[string]any, myUID string) *Normalized
 		lastMsgRaw = asMap(entry["lastMessage"])
 	}
 	if lastMsgRaw != nil {
+		lastMsgNode := asMap(lastMsgRaw["message"])
+		if lastMsgNode == nil {
+			lastMsgNode = lastMsgRaw
+		}
+		lastExt := parseJSONMap(lastMsgNode["extension"])
+		if lastSender := stripGoofishDomain(mapStr(lastExt, "senderUserId")); lastSender == peerID {
+			if remTitle := mapStr(lastExt, "reminderTitle"); isValidPeerNick(remTitle) {
+				out.PeerNick = remTitle
+			}
+		}
 		if lm := NormalizeIMPaasMessage(lastMsgRaw, myClean); lm != nil {
 			out.LastMessage = lm.Content
 			out.LastMessageDirection = lm.Direction
+			if out.PeerNick == "" && lm.SenderID == peerID && isValidPeerNick(lm.SenderNick) {
+				out.PeerNick = lm.SenderNick
+			}
 			if lm.OrderNo != "" {
 				out.OrderNo = lm.OrderNo
 			}
@@ -554,7 +604,7 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 	if msg == nil {
 		msg = rawUM
 	}
-	ext := asMap(msg["extension"])
+	ext := parseJSONMap(msg["extension"])
 	extJSON := parseJSONMap(ext["extJson"])
 	if mapStr(extJSON, "msgArg1") == "MsgTips" {
 		return nil
@@ -563,6 +613,7 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 	cid := stripGoofishDomain(firstNonEmpty(mapStr(msg, "cid"), mapStr(rawUM, "cid")))
 	senderID := stripGoofishDomain(firstNonEmpty(
 		mapStr(asMap(msg["sender"]), "uid"),
+		mapStr(ext, "senderUserId"),
 		mapStr(msg, "senderId"),
 		mapStr(msg, "senderUserId"),
 	))
@@ -732,6 +783,14 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 			}
 		}
 
+		if text == "" && content != nil {
+			if customSummary := StripHTML(mapStr(asMap(content["custom"]), "summary")); customSummary != "" {
+				text = customSummary
+				if msgType == "unknown" {
+					msgType = "card"
+				}
+			}
+		}
 		if text == "" {
 			if rem := StripHTML(mapStr(ext, "reminderContent")); rem != "" {
 				text = rem
@@ -916,22 +975,33 @@ func FetchLoginUser(ctx context.Context, cookie string, opts *MTOPOptions) (user
 // with fallback to mtop.taobao.idlemessage.user.query v1.0.
 func FetchIMUserInfo(ctx context.Context, cookie, sessionID, peerUID string, isOwner bool, opts *MTOPOptions) (nick, avatar string) {
 	peerUID = stripGoofishDomain(peerUID)
-	if strings.TrimSpace(cookie) == "" || peerUID == "" {
+	sessID := strings.TrimSpace(sessionID)
+	if strings.TrimSpace(cookie) == "" || (peerUID == "" && sessID == "") {
 		return "", ""
 	}
 	o := cloneMTOPOptions(opts, nil)
 	o.Version = "4.0"
+	extraParams := make(map[string]string, len(o.ExtraParams)+1)
+	for k, v := range o.ExtraParams {
+		extraParams[k] = v
+	}
+	extraParams["spm_cnt"] = "a21ybx.im.0.0"
+	o.ExtraParams = extraParams
+
 	req := map[string]any{
-		"sessionId": strings.TrimSpace(sessionID),
-		"userId":    peerUID,
-		"isOwner":   isOwner,
+		"type":        0,
+		"sessionType": 1,
+		"sessionId":   sessID,
+		"isOwner":     isOwner,
 	}
 	res := MTOPCall(ctx, cookie, IMUserQueryPCAPI, req, o)
-	if !res.Success && !res.SessionExpired && !res.RGV587 {
+	if !res.Success && !res.SessionExpired && !res.RGV587 && peerUID != "" {
 		o2 := cloneMTOPOptions(opts, nil)
 		o2.Version = "1.0"
 		res2 := MTOPCall(ctx, cookie, IMUserQueryBaseAPI, map[string]any{
-			"userId": peerUID,
+			"type":      1,
+			"userId":    peerUID,
+			"sessionId": sessID,
 		}, o2)
 		if res2.Success {
 			res = res2
@@ -1236,8 +1306,8 @@ func UpsertChatConversation(ctx context.Context, store *db.Store, accountDBID in
 	_, err := store.DB.ExecContext(ctx, `
 		INSERT INTO chat_conversations
 		(account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar, item_id, item_title, item_image,
-		 last_message, last_message_at, last_message_direction, order_no, unread_count, platform_version, sort_index, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 last_message, last_message_at, last_message_direction, order_no, unread_count, message_count, platform_version, sort_index, history_complete, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?)
 		ON CONFLICT(account_id, conversation_id) DO UPDATE SET
 			role = CASE WHEN excluded.role != '' THEN excluded.role ELSE chat_conversations.role END,
 			buyer_id = CASE WHEN excluded.buyer_id != '' THEN excluded.buyer_id ELSE chat_conversations.buyer_id END,
@@ -1320,6 +1390,39 @@ func UpsertChatMessage(ctx context.Context, store *db.Store, accountDBID int64, 
 	return affected > 0, nil
 }
 
+// BackfillConversationLastMessage fills empty chat_conversations.last_message / last_message_at / last_message_direction
+// from the latest persisted row in messages for (accountDBID, conversationID).
+func BackfillConversationLastMessage(ctx context.Context, store *db.Store, accountDBID int64, conversationID string) {
+	if store == nil || store.DB == nil {
+		return
+	}
+	cid := stripGoofishDomain(conversationID)
+	if cid == "" {
+		return
+	}
+	var content, dir, createdAt string
+	err := store.DB.QueryRowContext(ctx, `
+		SELECT content, direction, created_at
+		FROM messages
+		WHERE account_id = ? AND conversation_id = ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1
+	`, accountDBID, cid).Scan(&content, &dir, &createdAt)
+	if err != nil || strings.TrimSpace(content) == "" {
+		return
+	}
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	_, _ = store.DB.ExecContext(ctx, `
+		UPDATE chat_conversations
+		SET last_message = CASE WHEN TRIM(COALESCE(last_message, '')) = '' THEN ? ELSE last_message END,
+		    last_message_at = COALESCE(last_message_at, ?),
+		    last_message_direction = CASE WHEN TRIM(COALESCE(last_message_direction, '')) = '' THEN ? ELSE last_message_direction END,
+		    message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
+		    updated_at = ?
+		WHERE account_id = ? AND conversation_id = ?
+	`, content, createdAt, dir, accountDBID, cid, nowStr, accountDBID, cid)
+}
+
 // SyncAccountChats synchronizes conversations and messages for an account via IMPaas LWP RPCs
 // (falling back to MTOP pc.session.sync/pc.message.sync only if LWP fails), and updates chat_sync_states.
 func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionManager, guard *RiskGuard, accountDBID int64, mode string) (convsTotal int, msgsImported int, err error) {
@@ -1332,8 +1435,9 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	_, _ = store.DB.ExecContext(ctx, `
-		INSERT INTO chat_sync_states (account_id, status, mode, phase, error, started_at, updated_at, created_at)
-		VALUES (?, 'running', ?, 'sessions', '', ?, ?, ?)
+		INSERT INTO chat_sync_states
+		(account_id, status, mode, phase, conversations_total, conversations_done, messages_imported, messages_skipped, error, started_at, updated_at, created_at)
+		VALUES (?, 'running', ?, 'sessions', 0, 0, 0, 0, '', ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET
 			status = 'running', mode = excluded.mode, phase = 'sessions', error = '',
 			started_at = excluded.started_at, updated_at = excluded.updated_at
@@ -1398,7 +1502,7 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 
 	maxConvPages := 1
 	convPageSize := 30
-	if mode == "history" {
+	if mode == "history" || (mode == "incremental" && len(prevMap) < 20) {
 		maxConvPages = 10
 		convPageSize = 50
 	}
@@ -1442,6 +1546,13 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 				if sessions[i].PeerID == "" {
 					continue
 				}
+				if enriched > 0 && imUserInfoPaceDelay > 0 {
+					select {
+					case <-cctx.Done():
+						break
+					case <-time.After(imUserInfoPaceDelay):
+					}
+				}
 				enriched++
 				infoCtx, infoCancel := context.WithTimeout(cctx, 4*time.Second)
 				nick, avatar := FetchIMUserInfo(infoCtx, cookie, sessions[i].ConversationID, sessions[i].PeerID, sessions[i].Role != "buyer", mtopOpts)
@@ -1461,8 +1572,15 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 
 			// Determine which sessions need message sync.
 			msgFetchedConvs := 0
+			upsertFailed := 0
+			var lastUpsertErr error
 			for idx, sess := range sessions {
-				_ = UpsertChatConversation(cctx, store, accountDBID, sess)
+				if uErr := UpsertChatConversation(cctx, store, accountDBID, sess); uErr != nil {
+					log.Printf("[chat_sync] UpsertChatConversation account=%d conv=%s error: %v", accountDBID, sess.ConversationID, uErr)
+					upsertFailed++
+					lastUpsertErr = uErr
+					continue
+				}
 
 				needMsgs := mode == "history"
 				if mode == "incremental" {
@@ -1485,6 +1603,7 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 					}
 					mCursor := MaxSafeJSTimestamp
 					discoveredOrderNo := sess.OrderNo
+					discoveredPeerNick := sess.PeerNick
 					for mp := 0; mp < maxMsgPages; mp++ {
 						models, nextMC, mHasMore, mErr := cli.ListUserMessages(cctx, sess.ConversationID, mCursor, msgPageSize)
 						if mErr != nil {
@@ -1501,6 +1620,9 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 							if nm.OrderNo != "" && discoveredOrderNo == "" {
 								discoveredOrderNo = nm.OrderNo
 							}
+							if discoveredPeerNick == "" && nm.SenderID == sess.PeerID && isValidPeerNick(nm.SenderNick) {
+								discoveredPeerNick = nm.SenderNick
+							}
 							if ins, _ := UpsertChatMessage(cctx, store, accountDBID, *nm, mode); ins {
 								msgsImported++
 							}
@@ -1514,22 +1636,33 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 						UPDATE chat_conversations
 						SET message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
 						    order_no = CASE WHEN ? != '' THEN ? ELSE order_no END,
+						    buyer_nick = CASE WHEN TRIM(COALESCE(buyer_nick, '')) = '' AND ? != '' THEN ? ELSE buyer_nick END,
 						    updated_at = ?
 						WHERE account_id = ? AND conversation_id = ?
-					`, accountDBID, sess.ConversationID, discoveredOrderNo, discoveredOrderNo, db.FormatUTCTime(db.NowUTC()), accountDBID, sess.ConversationID)
+					`, accountDBID, sess.ConversationID, discoveredOrderNo, discoveredOrderNo, discoveredPeerNick, discoveredPeerNick, db.FormatUTCTime(db.NowUTC()), accountDBID, sess.ConversationID)
 					if discoveredOrderNo != "" {
 						BackfillOrderConversationID(cctx, store, accountDBID, sess.ConversationID, discoveredOrderNo, sess.PeerID)
 					}
+				}
+				if strings.TrimSpace(sess.LastMessage) == "" {
+					BackfillConversationLastMessage(cctx, store, accountDBID, sess.ConversationID)
 				}
 
 				_, _ = store.DB.ExecContext(cctx, `
 					UPDATE chat_sync_states SET conversations_done = ?, messages_imported = ?, updated_at = ? WHERE account_id = ?
 				`, idx+1, msgsImported, db.FormatUTCTime(db.NowUTC()), accountDBID)
 			}
+			if len(sessions) > 0 && upsertFailed == len(sessions) {
+				return fmt.Errorf("所有会话写入失败 (%d/%d): %w", upsertFailed, len(sessions), lastUpsertErr)
+			}
 			return nil
 		})
 	} else {
 		lwpErr = fmt.Errorf("IM 连接管理器未初始化")
+	}
+
+	if usedLWP && lwpErr != nil {
+		return markFailed(lwpErr)
 	}
 
 	// Fallback path: MTOP pc.session.sync / pc.message.sync ONLY if LWP failed.
@@ -1573,8 +1706,15 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 		}
 
 		convsTotal = len(sessions)
+		upsertFailed := 0
+		var lastUpsertErr error
 		for idx, sess := range sessions {
-			_ = UpsertChatConversation(ctx, store, accountDBID, sess)
+			if uErr := UpsertChatConversation(ctx, store, accountDBID, sess); uErr != nil {
+				log.Printf("[chat_sync] UpsertChatConversation (mtop) account=%d conv=%s error: %v", accountDBID, sess.ConversationID, uErr)
+				upsertFailed++
+				lastUpsertErr = uErr
+				continue
+			}
 			mPage := FetchMessagesPage(ctx, cookie, sess.ConversationID, myIDs, sess.Role, sess.PeerID, 30, 0, mtopOpts)
 			discoveredOrderNo := sess.OrderNo
 			for _, m := range mPage.Items {
@@ -1595,9 +1735,15 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 			if discoveredOrderNo != "" {
 				BackfillOrderConversationID(ctx, store, accountDBID, sess.ConversationID, discoveredOrderNo, sess.PeerID)
 			}
+			if strings.TrimSpace(sess.LastMessage) == "" {
+				BackfillConversationLastMessage(ctx, store, accountDBID, sess.ConversationID)
+			}
 			_, _ = store.DB.ExecContext(ctx, `
 				UPDATE chat_sync_states SET conversations_done = ?, messages_imported = ?, updated_at = ? WHERE account_id = ?
 			`, idx+1, msgsImported, db.FormatUTCTime(db.NowUTC()), accountDBID)
+		}
+		if len(sessions) > 0 && upsertFailed == len(sessions) {
+			return markFailed(fmt.Errorf("所有会话写入失败 (%d/%d): %w", upsertFailed, len(sessions), lastUpsertErr))
 		}
 	}
 

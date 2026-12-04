@@ -431,6 +431,7 @@ export interface OrderRecord {
   channel?: string
   platform_item_id?: string
   buyer_id: string
+  buyer_nick?: string
   conversation_id: string
   item_title: string
   quantity: number
@@ -469,6 +470,29 @@ export interface ChatMessageRecord {
   direction: 'in' | 'out' | string
   handled: boolean
   created_at: string
+}
+
+export interface OpenConversationPayload {
+  account_id: number
+  conversation_id?: string
+  buyer_id?: string
+  item_id?: string
+  order_no?: string
+}
+
+export interface OpenConversationResponse {
+  id?: number
+  account_id: number
+  conversation_id: string
+  buyer_id?: string
+  buyer_nick?: string
+  buyer_avatar?: string
+  item_id?: string
+  item_title?: string
+  item_image?: string
+  order_no?: string
+  created?: boolean
+  message?: string
 }
 
 export interface AutoReplyRule {

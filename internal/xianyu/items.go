@@ -1253,8 +1253,8 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 			matchedPID := MatchProductIDForItem(ctx, store, accountDBID, iid, entry.Title)
 			_, err = store.DB.ExecContext(ctx, `
 				INSERT INTO platform_items
-				(account_id, product_id, item_id, title, description, price_cny, quantity, status, category_id, image_urls_json, video_url, want_count, view_count, synced_at, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				(account_id, product_id, item_id, title, description, price_cny, quantity, status, category_id, image_urls_json, video_url, want_count, view_count, relisted_item_id, synced_at, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
 			`, accountDBID, matchedPID, iid, truncateRunes(entry.Title, 200), entry.Description, entry.PriceCNY, entry.Quantity, entry.Status, entry.CategoryID, string(imgsJSON), entry.VideoURL, entry.WantCount, entry.ViewCount, nowStr, nowStr, nowStr)
 			if err != nil {
 				return nil, err

@@ -31,6 +31,8 @@ import type {
   ListingPublishResponse,
   MarketSearchResponse,
   MediaUploadResponse,
+  OpenConversationPayload,
+  OpenConversationResponse,
   OrderActionResponse,
   OrderRecord,
   OrderSyncResponse,
@@ -475,6 +477,11 @@ export const apiClient = {
     api<{ ok: boolean }>(`/rules/${id}`, { method: 'DELETE' }),
 
   // Chat & History Sync
+  openConversation: (payload: OpenConversationPayload) =>
+    api<OpenConversationResponse>('/chat/conversations/open', {
+      method: 'POST',
+      body: payload,
+    }),
   startChatSync: (account_id: number | null, mode: 'history' | 'incremental' = 'history') =>
     api<{ ok: boolean; started: number[]; already_running: number[]; states: ChatSyncState[] }>(
       '/chat/sync',

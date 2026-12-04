@@ -330,6 +330,7 @@ func (s *Server) Router() http.Handler {
 
 			// Chat Conversations (both /api/chat/* and /api/conversations/* aliases)
 			priv.Get("/chat/conversations", s.handleListConversations)
+			priv.Post("/chat/conversations/open", s.handleOpenConversation)
 			priv.Get("/chat/summary", s.handleChatSummary)
 			priv.Get("/chat/conversations/{id}", s.handleGetConversation)
 			priv.Get("/chat/conversations/{id}/messages", s.handleListConversationMessages)
@@ -341,6 +342,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/chat/sync/cancel", s.handleCancelChatSync)
 
 			priv.Get("/conversations", s.handleListConversations)
+			priv.Post("/conversations/open", s.handleOpenConversation)
 			priv.Get("/conversations/{id}", s.handleGetConversation)
 			priv.Get("/conversations/{id}/messages", s.handleListConversationMessages)
 			priv.Post("/conversations/{id}/read", s.handleMarkConversationRead)
