@@ -6,19 +6,47 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-// Store wraps a *sql.DB connection to SQLite and provides common helpers.
+type cachedSetting struct {
+	val   string
+	found bool
+	expAt time.Time
+}
+
+const settingsCacheTTL = 5 * time.Second
+
+// Store wraps SQLite write (DB) and concurrent read (ReadDB) pools with common helpers.
+// DB is kept serialized (1 writer conn) to eliminate SQLITE_BUSY write contention,
+// while ReadDB serves concurrent readers in WAL mode without blocking writers.
 type Store struct {
-	DB *sql.DB
+	DB     *sql.DB
+	ReadDB *sql.DB
+
+	settingsMu    sync.RWMutex
+	settingsCache map[string]cachedSetting
+}
+
+// Reader returns the concurrent read pool (falling back to DB for :memory: or manually constructed Stores).
+func (s *Store) Reader() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	if s.ReadDB != nil {
+		return s.ReadDB
+	}
+	return s.DB
 }
 
 // Open opens a SQLite database via modernc.org/sqlite with WAL mode,
-// busy_timeout=5000, and foreign_keys=ON, then runs idempotent migrations.
+// tuned pragmas (busy_timeout=15000, synchronous=NORMAL, 64MB cache, MEMORY temp_store,
+// 256MB mmap), separate serialized writer + concurrent reader pools, and idempotent migrations.
 func Open(ctx context.Context, dbPath string) (*Store, error) {
 	trimmed := strings.TrimSpace(dbPath)
 	if trimmed == "" {
@@ -35,30 +63,34 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		}
 	}
 
-	dsn := buildSQLiteDSN(trimmed)
-	sqlDB, err := sql.Open("sqlite", dsn)
+	writeDSN := buildSQLiteDSN(trimmed, false)
+	sqlDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 
-	if isMemory {
-		// In-memory SQLite databases are per-connection unless kept to 1 conn.
-		sqlDB.SetMaxOpenConns(1)
-	} else {
-		sqlDB.SetMaxOpenConns(4)
-		sqlDB.SetMaxIdleConns(2)
-	}
+	// Single writer connection prevents SQLITE_BUSY storms between concurrent writers in Go.
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	sqlDB.SetConnMaxLifetime(0)
 
 	if err := sqlDB.PingContext(ctx); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
-	for _, pragma := range []string{
+	// Ensure pragmas are active on the writer connection.
+	writerPragmas := []string{
 		"PRAGMA journal_mode=WAL",
-		"PRAGMA busy_timeout=5000",
+		"PRAGMA busy_timeout=15000",
+		"PRAGMA synchronous=NORMAL",
 		"PRAGMA foreign_keys=ON",
-	} {
+		"PRAGMA cache_size=-65536",
+		"PRAGMA temp_store=MEMORY",
+		"PRAGMA mmap_size=268435456",
+		"PRAGMA wal_autocheckpoint=1000",
+	}
+	for _, pragma := range writerPragmas {
 		if _, err := sqlDB.ExecContext(ctx, pragma); err != nil {
 			_ = sqlDB.Close()
 			return nil, fmt.Errorf("exec %s: %w", pragma, err)
@@ -69,24 +101,79 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
 	}
+	if err := EnsureAICSMigrations(ctx, sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate ai cs: %w", err)
+	}
+	if err := EnsureStockOpsMigrations(ctx, sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate stock ops: %w", err)
+	}
+	_, _ = DedupFloat64CorruptedOrders(ctx, sqlDB)
 
-	return &Store{DB: sqlDB}, nil
+	readDB := sqlDB
+	if !isMemory {
+		readDSN := buildSQLiteDSN(trimmed, true)
+		rdb, err := sql.Open("sqlite", readDSN)
+		if err != nil {
+			_ = sqlDB.Close()
+			return nil, fmt.Errorf("open sqlite read pool: %w", err)
+		}
+		maxReaders := runtime.NumCPU() * 2
+		if maxReaders < 8 {
+			maxReaders = 8
+		}
+		if maxReaders > 32 {
+			maxReaders = 32
+		}
+		rdb.SetMaxOpenConns(maxReaders)
+		rdb.SetMaxIdleConns(maxReaders)
+		rdb.SetConnMaxLifetime(0)
+		if err := rdb.PingContext(ctx); err != nil {
+			_ = rdb.Close()
+			_ = sqlDB.Close()
+			return nil, fmt.Errorf("ping sqlite read pool: %w", err)
+		}
+		readDB = rdb
+	}
+
+	return &Store{
+		DB:            sqlDB,
+		ReadDB:        readDB,
+		settingsCache: make(map[string]cachedSetting, 16),
+	}, nil
 }
 
-// Close closes the underlying SQLite connection pool.
+// Close closes both the read and write SQLite connection pools.
 func (s *Store) Close() error {
-	if s == nil || s.DB == nil {
+	if s == nil {
 		return nil
 	}
-	return s.DB.Close()
+	var err1, err2 error
+	if s.ReadDB != nil && s.ReadDB != s.DB {
+		err1 = s.ReadDB.Close()
+	}
+	if s.DB != nil {
+		err2 = s.DB.Close()
+	}
+	if err2 != nil {
+		return err2
+	}
+	return err1
 }
 
-func buildSQLiteDSN(path string) string {
+func buildSQLiteDSN(path string, readOnly bool) string {
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
-	return path + sep + "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	params := "_pragma=busy_timeout(15000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)"
+	if readOnly {
+		params += "&_pragma=query_only(1)"
+	} else {
+		params += "&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=wal_autocheckpoint(1000)"
+	}
+	return path + sep + params
 }
 
 // --------------------------------------------------------------------------- UTC timestamp helpers
@@ -153,25 +240,69 @@ func ParseNullUTCTime(ns sql.NullString) (*time.Time, error) {
 // --------------------------------------------------------------------------- Settings & Audit helpers
 
 // GetSetting returns the value for key in `settings`, or (defaultVal, false, nil) if absent.
+// Results are cached in memory for a short TTL and invalidated immediately by SetSetting.
 func (s *Store) GetSetting(ctx context.Context, key, defaultVal string) (string, bool, error) {
+	now := time.Now()
+	s.settingsMu.RLock()
+	if entry, ok := s.settingsCache[key]; ok && now.Before(entry.expAt) {
+		s.settingsMu.RUnlock()
+		if !entry.found {
+			return defaultVal, false, nil
+		}
+		return entry.val, true, nil
+	}
+	s.settingsMu.RUnlock()
+
 	var val string
-	err := s.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
+	err := s.Reader().QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
 	if err == sql.ErrNoRows {
+		s.settingsMu.Lock()
+		if s.settingsCache == nil {
+			s.settingsCache = make(map[string]cachedSetting, 16)
+		}
+		s.settingsCache[key] = cachedSetting{found: false, expAt: now.Add(settingsCacheTTL)}
+		s.settingsMu.Unlock()
 		return defaultVal, false, nil
 	}
 	if err != nil {
 		return defaultVal, false, err
 	}
+
+	s.settingsMu.Lock()
+	if s.settingsCache == nil {
+		s.settingsCache = make(map[string]cachedSetting, 16)
+	}
+	s.settingsCache[key] = cachedSetting{val: val, found: true, expAt: now.Add(settingsCacheTTL)}
+	s.settingsMu.Unlock()
 	return val, true, nil
 }
 
-// SetSetting upserts a key/value pair into the `settings` table.
+// SetSetting upserts a key/value pair into the `settings` table and updates the in-memory cache.
 func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 	_, err := s.DB.ExecContext(ctx, `
 		INSERT INTO settings (key, value) VALUES (?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value
 	`, key, value)
-	return err
+	if err != nil {
+		return err
+	}
+	s.settingsMu.Lock()
+	if s.settingsCache == nil {
+		s.settingsCache = make(map[string]cachedSetting, 16)
+	}
+	s.settingsCache[key] = cachedSetting{val: value, found: true, expAt: time.Now().Add(settingsCacheTTL)}
+	s.settingsMu.Unlock()
+	return nil
+}
+
+// InvalidateSettingsCache clears all cached settings entries (useful if settings were updated via raw SQL).
+func (s *Store) InvalidateSettingsCache() {
+	if s == nil {
+		return
+	}
+	s.settingsMu.Lock()
+	clear(s.settingsCache)
+	s.settingsMu.Unlock()
 }
 
 // IsAutomationEnabled reads the DB-persisted `automation_enabled` switch,

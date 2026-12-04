@@ -1,6 +1,7 @@
 package channels
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"database/sql"
@@ -20,7 +21,12 @@ type inboundPayload struct {
 	TradeNo   string  `json:"trade_no"`
 	SKU       string  `json:"sku"`
 	SKUCode   string  `json:"sku_code"`
+	SKUSpec   string  `json:"sku_spec"`
+	Spec      string  `json:"spec"`
+	Variant   string  `json:"variant"`
 	ProductID any     `json:"product_id"`
+	Quantity  any     `json:"quantity"`
+	Qty       any     `json:"qty"`
 	AmountCNY float64 `json:"amount_cny"`
 	Amount    float64 `json:"amount"`
 	BuyerID   string  `json:"buyer_id"`
@@ -57,7 +63,7 @@ func HandleInboundWebhook(
 	}
 
 	var payload inboundPayload
-	if err := json.Unmarshal(rawBody, &payload); err != nil {
+	if err := unmarshalWithNumber(rawBody, &payload); err != nil {
 		return nil, fmt.Errorf("入站 Webhook 请求体解析失败: %w", err)
 	}
 	extOrder := strings.TrimSpace(payload.OrderNo)
@@ -72,6 +78,10 @@ func HandleInboundWebhook(
 	}
 
 	cfgMap := parseConfigJSON(cfg.ConfigJSON)
+	skuSpec := firstChannelStr(payload.SKUSpec, payload.Spec, payload.Variant)
+	qty := parseChannelQty(payload.Quantity, payload.Qty)
+	extItemID := anyToIDString(payload.ProductID)
+
 	var keys []string
 	if s := strings.TrimSpace(payload.SKUCode); s != "" {
 		keys = append(keys, s)
@@ -79,10 +89,10 @@ func HandleInboundWebhook(
 	if s := strings.TrimSpace(payload.SKU); s != "" {
 		keys = append(keys, s)
 	}
-	if p := anyToIDString(payload.ProductID); p != "" {
-		keys = append(keys, p)
+	if extItemID != "" {
+		keys = append(keys, extItemID)
 	}
-	product, err := resolveMappedProduct(ctx, store, cfgMap, keys...)
+	product, err := resolveChannelProduct(ctx, store, cfgMap, extItemID, skuSpec, keys...)
 	if err != nil {
 		return nil, fmt.Errorf("入站 Webhook 商品映射失败: %w", err)
 	}
@@ -92,7 +102,7 @@ func HandleInboundWebhook(
 		amount = payload.Amount
 	}
 	if amount <= 0 {
-		amount = product.DefaultPriceCNY
+		amount = product.DefaultPriceCNY * float64(qty)
 	}
 	buyer := strings.TrimSpace(payload.BuyerID)
 	if buyer == "" {
@@ -103,6 +113,9 @@ func HandleInboundWebhook(
 		Channel:   cfg.Code,
 		OrderNo:   cfg.Code + "-" + extOrder,
 		Product:   product,
+		ItemID:    firstChannelStr(extItemID, product.SKUCode),
+		SKUSpec:   skuSpec,
+		Quantity:  qty,
 		BuyerID:   buyer,
 		BuyerNick: buyer,
 		AmountCNY: amount,
@@ -136,6 +149,9 @@ type channelOrderParams struct {
 	Channel   string
 	OrderNo   string
 	Product   *db.Product
+	ItemID    string
+	SKUSpec   string
+	Quantity  int
 	BuyerID   string
 	BuyerNick string
 	AmountCNY float64
@@ -178,7 +194,7 @@ func fulfillChannelOrder(
 func ensureChannelAccount(ctx context.Context, store *db.Store, channel string) (int64, error) {
 	accKey := "channel:" + strings.ToLower(strings.TrimSpace(channel))
 	var id int64
-	err := store.DB.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&id)
+	err := store.Reader().QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&id)
 	if err == nil {
 		return id, nil
 	}
@@ -206,7 +222,7 @@ func ensureChannelAccount(ctx context.Context, store *db.Store, channel string) 
 
 func ensureIdempotentOrder(ctx context.Context, store *db.Store, accountID int64, p channelOrderParams) (int64, bool, error) {
 	var existingID int64
-	err := store.DB.QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ?`, p.OrderNo).Scan(&existingID)
+	err := store.Reader().QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ?`, p.OrderNo).Scan(&existingID)
 	if err == nil {
 		return existingID, true, nil
 	}
@@ -214,14 +230,24 @@ func ensureIdempotentOrder(ctx context.Context, store *db.Store, accountID int64
 		return 0, false, fmt.Errorf("lookup order: %w", err)
 	}
 
+	qty := p.Quantity
+	if qty < 1 {
+		qty = 1
+	}
+	itemID := strings.TrimSpace(p.ItemID)
+	if itemID == "" {
+		itemID = p.Product.SKUCode
+	}
+	skuSpec := strings.TrimSpace(p.SKUSpec)
+
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	res, err := store.DB.ExecContext(ctx, `
 		INSERT INTO orders (
-			account_id, order_no, product_id, item_id, item_title, item_image, buyer_id, buyer_nick, conversation_id,
+			account_id, order_no, product_id, item_id, item_title, item_image, sku_spec, buyer_id, buyer_nick, conversation_id,
 			amount, quantity, status, source, channel, is_history, paid_at, order_created_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, '', ?, ?, '', ?, 1, 'paid', 'live', ?, 0, ?, ?, ?, ?)
-	`, accountID, p.OrderNo, p.Product.ID, p.Product.SKUCode, p.Product.Name, p.BuyerID, p.BuyerNick,
-		p.AmountCNY, p.Channel, nowStr, nowStr, nowStr, nowStr)
+		) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, '', ?, ?, 'paid', 'live', ?, 0, ?, ?, ?, ?)
+	`, accountID, p.OrderNo, p.Product.ID, itemID, p.Product.Name, skuSpec, p.BuyerID, p.BuyerNick,
+		p.AmountCNY, qty, p.Channel, nowStr, nowStr, nowStr, nowStr)
 	if err != nil {
 		// Handle concurrent insert race gracefully.
 		if qErr := store.DB.QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ?`, p.OrderNo).Scan(&existingID); qErr == nil {
@@ -236,13 +262,13 @@ func ensureIdempotentOrder(ctx context.Context, store *db.Store, accountID int64
 func loadChannelConfig(ctx context.Context, store *db.Store, code, fallbackKind string) (*db.ChannelConfig, error) {
 	var cfg db.ChannelConfig
 	var feeCap sql.NullFloat64
-	err := store.DB.QueryRowContext(ctx, `
+	err := store.Reader().QueryRowContext(ctx, `
 		SELECT id, code, name, kind, enabled, secret, api_key, config_json, fee_rate, fee_cap_cny
 		FROM channel_configs
 		WHERE code = ?
 	`, code).Scan(&cfg.ID, &cfg.Code, &cfg.Name, &cfg.Kind, &cfg.Enabled, &cfg.Secret, &cfg.APIKey, &cfg.ConfigJSON, &cfg.FeeRate, &feeCap)
 	if err == sql.ErrNoRows && fallbackKind != "" {
-		err = store.DB.QueryRowContext(ctx, `
+		err = store.Reader().QueryRowContext(ctx, `
 			SELECT id, code, name, kind, enabled, secret, api_key, config_json, fee_rate, fee_cap_cny
 			FROM channel_configs
 			WHERE kind = ?
@@ -262,13 +288,98 @@ func loadChannelConfig(ctx context.Context, store *db.Store, code, fallbackKind 
 	return &cfg, nil
 }
 
+func unmarshalWithNumber(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
+func anyToFloat64(v any) float64 {
+	switch x := v.(type) {
+	case float64:
+		return x
+	case json.Number:
+		f, _ := x.Float64()
+		return f
+	case int64:
+		return float64(x)
+	case int:
+		return float64(x)
+	default:
+		return 0
+	}
+}
+
 func parseConfigJSON(raw string) map[string]any {
 	out := map[string]any{}
 	if strings.TrimSpace(raw) == "" {
 		return out
 	}
-	_ = json.Unmarshal([]byte(raw), &out)
+	_ = unmarshalWithNumber([]byte(raw), &out)
 	return out
+}
+
+func firstChannelStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func parseChannelQty(vals ...any) int {
+	for _, v := range vals {
+		if v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case int:
+			if x > 0 {
+				return x
+			}
+		case int64:
+			if x > 0 {
+				return int(x)
+			}
+		case float64:
+			if int(x) > 0 {
+				return int(x)
+			}
+		case json.Number:
+			if n, err := strconv.ParseInt(strings.TrimSpace(x.String()), 10, 64); err == nil && n > 0 {
+				return int(n)
+			}
+			if f, err := x.Float64(); err == nil && int(f) > 0 {
+				return int(f)
+			}
+		case string:
+			cleaned := strings.TrimSpace(x)
+			cleaned = strings.TrimLeft(cleaned, "xX×* ")
+			if n, err := strconv.Atoi(strings.TrimSpace(cleaned)); err == nil && n > 0 {
+				return n
+			}
+			if f, err := strconv.ParseFloat(strings.TrimSpace(cleaned), 64); err == nil && int(f) > 0 {
+				return int(f)
+			}
+		}
+	}
+	return 1
+}
+
+func resolveChannelProduct(ctx context.Context, store *db.Store, cfgMap map[string]any, platformItemID, skuSpec string, externalKeys ...string) (*db.Product, error) {
+	if strings.TrimSpace(skuSpec) != "" {
+		if specPID := fulfillment.MatchSpecMapping(ctx, store, 0, platformItemID, skuSpec, ""); specPID != nil && *specPID > 0 {
+			var p db.Product
+			if err := store.Reader().QueryRowContext(ctx, `
+				SELECT id, sku_code, name, default_price_cny, delivery_mode, active
+				FROM products WHERE id = ?
+			`, *specPID).Scan(&p.ID, &p.SKUCode, &p.Name, &p.DefaultPriceCNY, &p.DeliveryMode, &p.Active); err == nil {
+				return &p, nil
+			}
+		}
+	}
+	return resolveMappedProduct(ctx, store, cfgMap, externalKeys...)
 }
 
 func resolveMappedProduct(ctx context.Context, store *db.Store, cfgMap map[string]any, externalKeys ...string) (*db.Product, error) {
@@ -290,7 +401,7 @@ func resolveMappedProduct(ctx context.Context, store *db.Store, cfgMap map[strin
 			continue
 		}
 		var p db.Product
-		err := store.DB.QueryRowContext(ctx, `
+		err := store.Reader().QueryRowContext(ctx, `
 			SELECT id, sku_code, name, default_price_cny, delivery_mode, active
 			FROM products WHERE sku_code = ?
 		`, c).Scan(&p.ID, &p.SKUCode, &p.Name, &p.DefaultPriceCNY, &p.DeliveryMode, &p.Active)
@@ -298,7 +409,7 @@ func resolveMappedProduct(ctx context.Context, store *db.Store, cfgMap map[strin
 			return &p, nil
 		}
 		if idNum, convErr := strconv.ParseInt(c, 10, 64); convErr == nil && idNum > 0 {
-			err = store.DB.QueryRowContext(ctx, `
+			err = store.Reader().QueryRowContext(ctx, `
 				SELECT id, sku_code, name, default_price_cny, delivery_mode, active
 				FROM products WHERE id = ?
 			`, idNum).Scan(&p.ID, &p.SKUCode, &p.Name, &p.DefaultPriceCNY, &p.DeliveryMode, &p.Active)

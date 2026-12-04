@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircle2,
   Clock,
+  DollarSign,
   MessageCircle,
   PackageCheck,
   Scale,
@@ -12,11 +13,19 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { apiClient } from '@/lib/api'
-import { errorMessage, formatDateTime, formatPrice } from '@/lib/utils'
+import { errorMessage, formatDateTime, formatPrice, getChannelMeta } from '@/lib/utils'
 import type { OrderActionResponse, OrderRecord } from '@/types/index'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import {
   Sheet,
   SheetContent,
@@ -195,16 +204,6 @@ export interface OrderDrawerProps {
   onOpenChat?: (target: OpenChatTarget) => void
 }
 
-const CHANNEL_LABEL: Record<string, string> = {
-  xianyu: '闲鱼',
-  ggsel: 'GGSel',
-  digiseller: 'GGSel',
-  sellauth: 'SellAuth',
-  redeem: '提卡页',
-  inbound: 'Webhook',
-  webhook: 'Webhook',
-}
-
 export function OrderDrawer({
   order,
   open,
@@ -214,11 +213,50 @@ export function OrderDrawer({
   const queryClient = useQueryClient()
   const [dryRunResult, setDryRunResult] = useState<OrderActionResponse | null>(null)
   const [evidenceOpen, setEvidenceOpen] = useState(false)
+  const [costInput, setCostInput] = useState('')
+  const [costCurrency, setCostCurrency] = useState<'USD' | 'CNY'>('USD')
+  const [upstreamOrderIdInput, setUpstreamOrderIdInput] = useState('')
+  const [savedCostCny, setSavedCostCny] = useState<number | null>(null)
+
+  useEffect(() => {
+    setSavedCostCny(order?.cost_cny ?? null)
+    setCostInput(order?.cost_cny != null && order.cost_cny > 0 ? String(order.cost_cny) : '')
+    setCostCurrency(order?.cost_cny != null && order.cost_cny > 0 ? 'CNY' : 'USD')
+    setUpstreamOrderIdInput(order?.upstream_order_id ?? '')
+  }, [order?.id, order?.cost_cny, order?.upstream_order_id])
 
   const invalidateOrders = () => {
     void queryClient.invalidateQueries({ queryKey: ['orders'] })
+    void queryClient.invalidateQueries({ queryKey: ['analytics-profit'] })
     void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
   }
+
+  const costMutation = useMutation({
+    mutationFn: ({
+      id,
+      cost,
+      currency,
+      upstream_order_id,
+    }: {
+      id: number
+      cost: number
+      currency: 'USD' | 'CNY'
+      upstream_order_id?: string
+    }) =>
+      apiClient.updateOrderCost(id, {
+        cost,
+        currency,
+        ...(upstream_order_id ? { upstream_order_id } : {}),
+      }),
+    onSuccess: (res) => {
+      setSavedCostCny(res.cost_cny)
+      invalidateOrders()
+      toast.success(
+        `已保存上游成本：${formatPrice(res.cost_cny)}${res.currency === 'USD' ? ` ($${res.cost} × ${res.fx_rate})` : ''}`
+      )
+    },
+    onError: (err) => toast.error(errorMessage(err, '保存上游成本失败')),
+  })
 
   const fulfillMutation = useMutation({
     mutationFn: ({
@@ -269,7 +307,7 @@ export function OrderDrawer({
 
   const amount = order ? (order.amount_cny ?? order.amount ?? 0) : 0
   const channelKey = (order?.channel || 'xianyu').toLowerCase()
-  const channelName = CHANNEL_LABEL[channelKey] ?? order?.channel ?? '闲鱼'
+  const channelName = getChannelMeta(order?.channel).label
   const statusCategory = order ? classifyOrderTab(order.status) : 'other'
   const statusLower = (order?.status || '').trim().toLowerCase()
   const isShipped = statusCategory === 'shipped'
@@ -321,6 +359,20 @@ export function OrderDrawer({
                 <div className="text-sm font-semibold leading-snug">
                   {order.item_title}
                 </div>
+                {(order.sku_spec || order.quantity > 1) && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {order.sku_spec && (
+                      <Badge variant="info" className="text-[11px]">
+                        规格：{order.sku_spec}
+                      </Badge>
+                    )}
+                    {order.quantity > 1 && (
+                      <Badge variant="warning" className="font-mono text-[11px] font-semibold">
+                        多件连发 × {order.quantity}
+                      </Badge>
+                    )}
+                  </div>
+                )}
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span>
                     数量 × {order.quantity} · 买家 {order.buyer_nick || order.buyer_id}
@@ -421,6 +473,74 @@ export function OrderDrawer({
                       错误：{order.fulfillment_error}
                     </div>
                   )}
+                </div>
+              </div>
+
+              {/* Upstream Cost Reconciliation */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    上游采购成本
+                  </h4>
+                  <span className="text-xs font-semibold tabular-nums">
+                    {savedCostCny != null && savedCostCny > 0
+                      ? formatPrice(savedCostCny)
+                      : '未记录 (¥0)'}
+                  </span>
+                </div>
+                <div className="space-y-2 rounded-lg border p-3 text-xs">
+                  <div className="flex items-center gap-2">
+                    <Select
+                      value={costCurrency}
+                      onValueChange={(v) => setCostCurrency(v as 'USD' | 'CNY')}
+                    >
+                      <SelectTrigger className="w-[84px] h-8 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="USD">USD $</SelectItem>
+                        <SelectItem value="CNY">CNY ¥</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={costInput}
+                      onChange={(e) => setCostInput(e.target.value)}
+                      placeholder={costCurrency === 'USD' ? '如 0.95' : '如 6.89'}
+                      className="h-8 text-xs font-mono"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-8 shrink-0 text-xs"
+                      disabled={costMutation.isPending}
+                      onClick={() => {
+                        const val = Number(costInput)
+                        if (!Number.isFinite(val) || val < 0 || costInput.trim() === '') {
+                          toast.error('请输入有效的成本金额')
+                          return
+                        }
+                        costMutation.mutate({
+                          id: order.id,
+                          cost: val,
+                          currency: costCurrency,
+                          upstream_order_id: upstreamOrderIdInput.trim() || undefined,
+                        })
+                      }}
+                    >
+                      <DollarSign className="size-3.5" />
+                      {costMutation.isPending ? '保存中…' : '保存成本'}
+                    </Button>
+                  </div>
+                  <Input
+                    value={upstreamOrderIdInput}
+                    onChange={(e) => setUpstreamOrderIdInput(e.target.value)}
+                    placeholder="上游单号（可选，如 Prodseller 订单号）"
+                    className="h-8 text-xs font-mono"
+                  />
                 </div>
               </div>
 

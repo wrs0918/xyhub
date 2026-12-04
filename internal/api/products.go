@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/fulfillment"
 	"github.com/wrs0918/xyhub/internal/suppliers"
 )
 
@@ -17,6 +18,7 @@ type productDTO struct {
 	SKUCode              string            `json:"sku_code"`
 	Name                 string            `json:"name"`
 	DefaultPriceCNY      float64           `json:"default_price_cny"`
+	MinPriceCNY          float64           `json:"min_price_cny"`
 	DeliveryMode         string            `json:"delivery_mode"`
 	DeliveryTemplate     string            `json:"delivery_template"`
 	TitleKeywords        []string          `json:"title_keywords"`
@@ -27,10 +29,12 @@ type productDTO struct {
 	WebhookResponseField string            `json:"webhook_response_field"`
 	WebhookTimeoutSec    int               `json:"webhook_timeout_sec"`
 	LowStockAlert        int               `json:"low_stock_alert"`
+	LowStockThreshold    int               `json:"low_stock_threshold"`
 	AutoRelist           bool              `json:"auto_relist"`
 	Active               bool              `json:"active"`
 	StockAvailable       int               `json:"stock_available"`
 	StockUsed            int               `json:"stock_used"`
+	StockExpired         int               `json:"stock_expired"`
 	SupplierID           *int64            `json:"supplier_id"`
 	UpstreamSKU          string            `json:"upstream_sku"`
 	SupplierParams       map[string]any    `json:"supplier_params"`
@@ -47,23 +51,31 @@ type productDTO struct {
 }
 
 func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productDTO, error) {
+	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
 	where := ""
-	args := []any{}
+	args := []any{nowStr, nowStr}
 	if singleID != nil {
 		where = "WHERE p.id = ?"
 		args = append(args, *singleID)
 	}
-	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT p.id, p.sku_code, p.name, p.default_price_cny, p.delivery_mode, p.delivery_template,
+	rows, err := s.Store.Reader().QueryContext(ctx, `
+		SELECT p.id, p.sku_code, p.name, p.default_price_cny, COALESCE(p.min_price_cny, 0),
+		       p.delivery_mode, p.delivery_template,
 		       p.title_keywords_json, p.webhook_url, p.webhook_method, p.webhook_headers_json,
 		       p.webhook_body_template, p.webhook_response_field, p.webhook_timeout_sec,
-		       p.low_stock_alert, p.auto_relist, p.active,
+		       p.low_stock_alert, COALESCE(p.low_stock_threshold, p.low_stock_alert, 5),
+		       p.auto_relist, p.active,
 		       p.supplier_id, p.upstream_sku, p.supplier_params_json,
 		       p.margin_guard, p.min_profit_cny, p.max_cost_cny,
 		       s.name, s.adapter, p.warranty_type, p.auto_downshelf_on_oos,
 		       p.upstream_stock, p.upstream_cost_cny, p.upstream_checked_at,
-		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL THEN 1 ELSE 0 END), 0) AS stock_avail,
-		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS stock_used
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL AND (i.expires_at IS NULL OR TRIM(i.expires_at) = '' OR julianday(i.expires_at) > julianday(?)) THEN 1 ELSE 0 END), 0) AS stock_avail,
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS stock_used,
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL AND i.expires_at IS NOT NULL AND TRIM(i.expires_at) != '' AND julianday(i.expires_at) <= julianday(?) THEN 1 ELSE 0 END), 0) AS stock_expired
 		FROM products p
 		LEFT JOIN suppliers s ON s.id = p.supplier_id
 		LEFT JOIN inventory_items i ON i.product_id = p.id
@@ -92,17 +104,25 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			upChecked     sql.NullString
 		)
 		if err := rows.Scan(
-			&d.ID, &d.SKUCode, &d.Name, &d.DefaultPriceCNY, &d.DeliveryMode, &d.DeliveryTemplate,
+			&d.ID, &d.SKUCode, &d.Name, &d.DefaultPriceCNY, &d.MinPriceCNY,
+			&d.DeliveryMode, &d.DeliveryTemplate,
 			&kwJSON, &d.WebhookURL, &d.WebhookMethod, &whHeadersJSON,
 			&d.WebhookBodyTemplate, &d.WebhookResponseField, &d.WebhookTimeoutSec,
-			&d.LowStockAlert, &d.AutoRelist, &d.Active,
+			&d.LowStockAlert, &d.LowStockThreshold,
+			&d.AutoRelist, &d.Active,
 			&supID, &d.UpstreamSKU, &supParamsJSON,
 			&d.MarginGuard, &d.MinProfitCNY, &maxCost,
 			&supName, &supAdapter, &d.WarrantyType, &d.AutoDownshelfOnOOS,
 			&upStock, &upCost, &upChecked,
-			&d.StockAvailable, &d.StockUsed,
+			&d.StockAvailable, &d.StockUsed, &d.StockExpired,
 		); err != nil {
 			continue
+		}
+		if d.LowStockThreshold <= 0 && d.LowStockAlert > 0 {
+			d.LowStockThreshold = d.LowStockAlert
+		}
+		if d.LowStockAlert <= 0 && d.LowStockThreshold > 0 {
+			d.LowStockAlert = d.LowStockThreshold
 		}
 		d.TitleKeywords = []string{}
 		_ = json.Unmarshal([]byte(kwJSON), &d.TitleKeywords)
@@ -150,11 +170,17 @@ func (s *Server) handleListProducts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
+	if err := db.EnsureStockOpsMigrations(r.Context(), s.Store.DB); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
 	var body struct {
 		SKUCode              string            `json:"sku_code"`
 		Name                 string            `json:"name"`
 		Description          string            `json:"description"`
 		DefaultPriceCNY      float64           `json:"default_price_cny"`
+		MinPriceCNY          float64           `json:"min_price_cny"`
 		DeliveryMode         string            `json:"delivery_mode"`
 		DeliveryTemplate     string            `json:"delivery_template"`
 		TitleKeywords        []string          `json:"title_keywords"`
@@ -164,7 +190,8 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 		WebhookBodyTemplate  string            `json:"webhook_body_template"`
 		WebhookResponseField string            `json:"webhook_response_field"`
 		WebhookTimeoutSec    int               `json:"webhook_timeout_sec"`
-		LowStockAlert        int               `json:"low_stock_alert"`
+		LowStockAlert        *int              `json:"low_stock_alert"`
+		LowStockThreshold    *int              `json:"low_stock_threshold"`
 		AutoRelist           bool              `json:"auto_relist"`
 		Active               *bool             `json:"active"`
 		SupplierID           *int64            `json:"supplier_id"`
@@ -199,6 +226,20 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 	if body.WarrantyType == "" {
 		body.WarrantyType = "first_login"
 	}
+	threshold := fulfillment.DefaultLowStockThreshold
+	if body.LowStockThreshold != nil {
+		threshold = *body.LowStockThreshold
+	} else if body.LowStockAlert != nil {
+		threshold = *body.LowStockAlert
+	}
+	if threshold < 0 {
+		threshold = 0
+	}
+	minPrice := body.MinPriceCNY
+	if minPrice < 0 {
+		minPrice = 0
+	}
+
 	active := true
 	if body.Active != nil {
 		active = *body.Active
@@ -227,17 +268,17 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	res, err := s.Store.DB.ExecContext(r.Context(), `
 		INSERT INTO products (
-			sku_code, name, description, default_price_cny, delivery_mode, delivery_template,
+			sku_code, name, description, default_price_cny, min_price_cny, delivery_mode, delivery_template,
 			title_keywords_json, image_paths, webhook_url, webhook_method, webhook_headers_json,
 			webhook_body_template, webhook_response_field, webhook_timeout_sec,
 			supplier_id, upstream_sku, supplier_params_json, margin_guard, min_profit_cny, max_cost_cny,
-			low_stock_alert, auto_relist, active, warranty_type, auto_downshelf_on_oos, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, strings.TrimSpace(body.SKUCode), strings.TrimSpace(body.Name), body.Description, body.DefaultPriceCNY,
+			low_stock_alert, low_stock_threshold, auto_relist, active, warranty_type, auto_downshelf_on_oos, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, strings.TrimSpace(body.SKUCode), strings.TrimSpace(body.Name), body.Description, body.DefaultPriceCNY, minPrice,
 		body.DeliveryMode, body.DeliveryTemplate, string(kwJSON), body.WebhookURL, body.WebhookMethod, string(whHeadersJSON),
 		body.WebhookBodyTemplate, body.WebhookResponseField, body.WebhookTimeoutSec,
 		body.SupplierID, body.UpstreamSKU, string(supParamsJSON), boolToInt(marginGuard), body.MinProfitCNY, body.MaxCostCNY,
-		body.LowStockAlert, boolToInt(body.AutoRelist), boolToInt(active), body.WarrantyType, boolToInt(autoDownshelf), nowStr, nowStr,
+		threshold, threshold, boolToInt(body.AutoRelist), boolToInt(active), body.WarrantyType, boolToInt(autoDownshelf), nowStr, nowStr,
 	)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("创建商品失败: %v", err))
@@ -254,6 +295,11 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
+	if err := db.EnsureStockOpsMigrations(r.Context(), s.Store.DB); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "无效的商品 ID")
@@ -286,9 +332,12 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 			args = append(args, fmt.Sprint(v))
 		}
 	}
-	for _, k := range []string{"default_price_cny", "min_profit_cny"} {
+	for _, k := range []string{"default_price_cny", "min_profit_cny", "min_price_cny"} {
 		if v, ok := raw[k]; ok && v != nil {
 			if f, ok := suppliers.ToFloat(v); ok {
+				if k == "min_price_cny" && f < 0 {
+					f = 0
+				}
 				sets = append(sets, k+" = ?")
 				args = append(args, f)
 			}
@@ -310,14 +359,36 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 			args = append(args, int64(f))
 		}
 	}
-	for _, k := range []string{"webhook_timeout_sec", "low_stock_alert"} {
-		if v, ok := raw[k]; ok && v != nil {
-			if f, ok := suppliers.ToFloat(v); ok {
-				sets = append(sets, k+" = ?")
-				args = append(args, int(f))
-			}
+	if v, ok := raw["webhook_timeout_sec"]; ok && v != nil {
+		if f, ok := suppliers.ToFloat(v); ok {
+			sets = append(sets, "webhook_timeout_sec = ?")
+			args = append(args, int(f))
 		}
 	}
+
+	thresholdChanged := false
+	if v, ok := raw["low_stock_threshold"]; ok && v != nil {
+		if f, ok := suppliers.ToFloat(v); ok {
+			th := int(f)
+			if th < 0 {
+				th = 0
+			}
+			sets = append(sets, "low_stock_threshold = ?", "low_stock_alert = ?")
+			args = append(args, th, th)
+			thresholdChanged = true
+		}
+	} else if v, ok := raw["low_stock_alert"]; ok && v != nil {
+		if f, ok := suppliers.ToFloat(v); ok {
+			th := int(f)
+			if th < 0 {
+				th = 0
+			}
+			sets = append(sets, "low_stock_alert = ?", "low_stock_threshold = ?")
+			args = append(args, th, th)
+			thresholdChanged = true
+		}
+	}
+
 	for _, k := range []string{"auto_relist", "active", "margin_guard", "auto_downshelf_on_oos"} {
 		if v, ok := raw[k]; ok {
 			if b, ok := v.(bool); ok {
@@ -349,7 +420,14 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "商品不存在")
 		return
 	}
+	if thresholdChanged {
+		fulfillment.NotifyStockChange(r.Context(), s.Store, s.NotifySvc, id)
+	}
 	list, _ := s.queryProducts(r.Context(), &id)
+	if len(list) == 0 {
+		writeError(w, http.StatusNotFound, "商品不存在")
+		return
+	}
 	writeJSON(w, http.StatusOK, list[0])
 }
 
@@ -377,7 +455,7 @@ func (s *Server) loadProductRow(ctx context.Context, id int64) (*db.Product, err
 		supplierID sql.NullInt64
 		maxCost    sql.NullFloat64
 	)
-	err := s.Store.DB.QueryRowContext(ctx, `
+	err := s.Store.Reader().QueryRowContext(ctx, `
 		SELECT id, sku_code, name, description, default_price_cny, delivery_mode, delivery_template,
 		       webhook_url, webhook_method, webhook_headers_json, webhook_body_template,
 		       webhook_response_field, webhook_timeout_sec, supplier_id, upstream_sku,
@@ -440,6 +518,7 @@ func (s *Server) handleTestProductWebhook(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Request) {
+	_ = db.EnsureStockOpsMigrations(r.Context(), s.Store.DB)
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "无效的商品 ID")
@@ -470,15 +549,23 @@ func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Reques
 	case "webhook":
 		s.handleTestProductWebhook(w, r)
 	case "stock":
-		var avail int
-		_ = s.Store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM inventory_items WHERE product_id = ? AND consumed_at IS NULL`, prod.ID).Scan(&avail)
+		nowStr := db.FormatUTCTime(db.NowUTC())
+		var avail, expired int
+		_ = s.Store.Reader().QueryRowContext(r.Context(), `
+			SELECT
+				COALESCE(SUM(CASE WHEN consumed_at IS NULL AND `+db.StockUnexpiredCond+` THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN consumed_at IS NULL AND `+db.StockExpiredCond+` THEN 1 ELSE 0 END), 0)
+			FROM inventory_items
+			WHERE product_id = ?
+		`, nowStr, nowStr, prod.ID).Scan(&avail, &expired)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        avail > 0,
 			"mode":      "stock",
 			"dry_run":   true,
 			"spent":     false,
 			"available": avail,
-			"message":   fmt.Sprintf("本地库存试运行：当前可用卡密 %d 条（未消耗）", avail),
+			"expired":   expired,
+			"message":   fmt.Sprintf("本地库存试运行：当前可用卡密 %d 条（已过期 %d 条，未消耗）", avail, expired),
 		})
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"log"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -49,8 +48,6 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if convID != "" {
 		conds = append(conds, "conversation_id = ?")
 		args = append(args, convID)
-	} else {
-		conds = append(conds, "(TRIM(COALESCE(last_message, '')) != '' OR message_count > 0 OR TRIM(COALESCE(order_no, '')) != '')")
 	}
 	args = append(args, limit)
 
@@ -150,6 +147,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			LastMessageDirection: "out",
 			Unread:               0,
 		})
+		_, _ = xianyu.MarkConversationAIPausedByTakeover(r.Context(), s.Store, body.AccountID, body.ConversationID, nowUTC)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -158,12 +156,22 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) ensureAICSSchema(ctx context.Context) {
+	if s != nil && s.Store != nil && s.Store.DB != nil {
+		var dummy sql.NullString
+		if err := s.Store.Reader().QueryRowContext(ctx, `SELECT ai_paused_until FROM chat_conversations LIMIT 1`).Scan(&dummy); err != nil && strings.Contains(err.Error(), "no such column") {
+			_ = db.EnsureAICSMigrations(ctx, s.Store.DB)
+		}
+	}
+}
+
 func (s *Server) lookupConversation(ctx context.Context, ref string) (map[string]any, int64, int64, string, string, error) {
+	s.ensureAICSSchema(ctx)
 	raw := strings.TrimSpace(ref)
 	query := `
 		SELECT id, account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar,
 		       item_id, item_title, item_image, last_message, last_message_at, last_message_direction,
-		       unread_count, message_count, order_no, history_complete, last_read_at
+		       unread_count, message_count, order_no, history_complete, last_read_at, ai_paused_until
 		FROM chat_conversations
 	`
 	var row *sql.Row
@@ -186,14 +194,16 @@ func (s *Server) lookupConversation(ctx context.Context, ref string) (map[string
 		orderNo             string
 		historyComplete     bool
 		lastReadAt          sql.NullString
+		aiPausedUntilRaw    sql.NullString
 	)
 	if err := row.Scan(
 		&id, &accID, &convID, &role, &buyerID, &buyerNick, &buyerAvatar,
 		&itemID, &itemTitle, &itemImage, &lastMsg, &lastMsgAt, &lastMsgDir,
-		&unreadCnt, &msgCnt, &orderNo, &historyComplete, &lastReadAt,
+		&unreadCnt, &msgCnt, &orderNo, &historyComplete, &lastReadAt, &aiPausedUntilRaw,
 	); err != nil {
 		return nil, 0, 0, "", "", err
 	}
+	activePausedUntil := xianyu.ActivePausedUntilString(aiPausedUntilRaw.String, db.NowUTC())
 	dto := map[string]any{
 		"id":                     id,
 		"account_id":             accID,
@@ -213,12 +223,15 @@ func (s *Server) lookupConversation(ctx context.Context, ref string) (map[string
 		"order_no":               orderNo,
 		"history_complete":       historyComplete,
 		"last_read_at":           nullStrPtr(lastReadAt.String),
+		"ai_paused":              activePausedUntil != nil,
+		"ai_paused_until":        activePausedUntil,
 	}
 	return dto, id, accID, convID, buyerID, nil
 }
 
 func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	s.ensureAICSSchema(ctx)
 	accID := parseQueryInt64Ptr(r, "account_id")
 	convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
 	role := strings.TrimSpace(r.URL.Query().Get("role"))
@@ -249,8 +262,6 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	if convID != "" {
 		conds = append(conds, "conversation_id = ?")
 		args = append(args, convID)
-	} else {
-		conds = append(conds, "(TRIM(COALESCE(last_message, '')) != '' OR message_count > 0 OR TRIM(COALESCE(order_no, '')) != '')")
 	}
 	if unreadOnly != nil && *unreadOnly {
 		conds = append(conds, "unread_count > 0")
@@ -269,7 +280,7 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	rows, err := s.Store.DB.QueryContext(ctx, `
 		SELECT id, account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar,
 		       item_id, item_title, item_image, last_message, last_message_at, last_message_direction,
-		       unread_count, message_count, order_no, history_complete, last_read_at
+		       unread_count, message_count, order_no, history_complete, last_read_at, ai_paused_until
 		FROM chat_conversations
 		WHERE `+where+`
 		ORDER BY last_message_at IS NULL, last_message_at DESC, id DESC
@@ -281,6 +292,7 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	}
 	defer rows.Close()
 
+	nowUTC := db.NowUTC()
 	items := []map[string]any{}
 	for rows.Next() {
 		var (
@@ -297,14 +309,16 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 			orderNo            string
 			historyComplete    bool
 			lastReadAt         sql.NullString
+			aiPausedUntilRaw   sql.NullString
 		)
 		if rows.Scan(
 			&id, &aID, &cID, &rRole, &buyerID, &buyerNick, &buyerAvatar,
 			&itemID, &itemTitle, &itemImage, &lastMsg, &lastMsgAt, &lastMsgDir,
-			&unreadCnt, &msgCnt, &orderNo, &historyComplete, &lastReadAt,
+			&unreadCnt, &msgCnt, &orderNo, &historyComplete, &lastReadAt, &aiPausedUntilRaw,
 		) != nil {
 			continue
 		}
+		activePausedUntil := xianyu.ActivePausedUntilString(aiPausedUntilRaw.String, nowUTC)
 		items = append(items, map[string]any{
 			"id":                     id,
 			"account_id":             aID,
@@ -324,6 +338,8 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 			"order_no":               orderNo,
 			"history_complete":       historyComplete,
 			"last_read_at":           nullStrPtr(lastReadAt.String),
+			"ai_paused":              activePausedUntil != nil,
+			"ai_paused_until":        activePausedUntil,
 		})
 	}
 
@@ -585,10 +601,17 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 
 	if beforeID == nil {
 		forceSync := strings.TrimSpace(r.URL.Query().Get("sync")) == "1"
-		var localCount, tipAudioCount int
+		var localCount, staleAudioCount int
 		_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?`, accID, convID).Scan(&localCount)
-		_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ? AND content = '[语音]' AND msg_type = 'tip'`, accID, convID).Scan(&tipAudioCount)
-		if forceSync || localCount == 0 || tipAudioCount > 0 {
+		_ = s.Store.DB.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM messages
+			WHERE account_id = ? AND conversation_id = ?
+			  AND (
+			    (content IN ('[语音]', '[语音消息]') AND (msg_type != 'audio' OR TRIM(COALESCE(payload_json, '')) IN ('', '{}')))
+			    OR (msg_type = 'audio' AND TRIM(COALESCE(payload_json, '')) IN ('', '{}'))
+			  )
+		`, accID, convID).Scan(&staleAudioCount)
+		if forceSync || localCount == 0 || staleAudioCount > 0 {
 			s.lazySyncConversationMessages(ctx, accID, convID, buyerID, "")
 			if updatedDTO, _, _, _, _, lErr := s.lookupConversation(ctx, strconv.FormatInt(convDBID, 10)); lErr == nil {
 				convDTO = updatedDTO
@@ -640,6 +663,15 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 				createdAt                 string
 			)
 			if rows.Scan(&id, &aID, &cID, &senderID, &senderNick, &dir, &content, &msgType, &payloadJSON, &source, &createdAt) == nil {
+				payload := parsePayloadJSON(payloadJSON)
+				if msgType != "audio" && extractAudioURLFromPayload(payload) != "" {
+					if u, ok := payload["audio_url"].(string); ok && strings.TrimSpace(u) != "" {
+						msgType = "audio"
+						if dir == "system" {
+							dir = "in"
+						}
+					}
+				}
 				out = append(out, map[string]any{
 					"id":              id,
 					"account_id":      aID,
@@ -650,7 +682,7 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 					"direction":       dir,
 					"content":         content,
 					"msg_type":        msgType,
-					"payload":         parsePayloadJSON(payloadJSON),
+					"payload":         payload,
 					"auto":            source == "auto",
 					"created_at":      createdAt,
 				})
@@ -811,8 +843,48 @@ func (s *Server) handleReplyConversation(w http.ResponseWriter, r *http.Request)
 		    updated_at = ?
 		WHERE id = ?
 	`, body.Content, nowStr, accID, convID, nowStr, convDBID)
+	until, _ := xianyu.MarkConversationAIPausedByTakeover(ctx, s.Store, accID, convID, nowUTC)
 
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "回复已发送"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"message":         "回复已发送",
+		"ai_paused":       until != nil,
+		"ai_paused_until": db.FormatUTCTimePtr(until),
+	})
+}
+
+func (s *Server) handlePauseConversationAI(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	_, convDBID, accID, convID, _, err := s.lookupConversation(ctx, chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "会话不存在")
+		return
+	}
+	var body struct {
+		Paused  bool `json:"paused"`
+		Minutes *int `json:"minutes"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	mins := 0
+	if body.Minutes != nil {
+		mins = *body.Minutes
+	}
+	until, err := xianyu.SetConversationAIPause(ctx, s.Store, accID, convID, body.Paused, mins, db.NowUTC())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"id":              convDBID,
+		"conversation_id": convID,
+		"paused":          body.Paused,
+		"ai_paused":       until != nil,
+		"ai_paused_until": db.FormatUTCTimePtr(until),
+	})
 }
 
 func (s *Server) handleStartChatSync(w http.ResponseWriter, r *http.Request) {
@@ -1112,6 +1184,18 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		Unread:               newUnread,
 	})
 	xianyu.BackfillOrderConversationID(ctx, s.Store, accountDBID, ev.ConversationID, ev.OrderID, peerID)
+	if inserted && direction == "out" {
+		s.ensureAICSSchema(ctx)
+		xianyu.MaybePauseConversationOnManualOut(ctx, s.Store, accountDBID, xianyu.NormalizedMessage{
+			ExternalID: extID,
+			SessionID:  ev.ConversationID,
+			SenderID:   ev.SenderID,
+			Direction:  direction,
+			Content:    ev.Content,
+			Type:       msgType,
+			CreatedAt:  &msgTime,
+		}, "live", msgTime)
+	}
 
 	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg != nil && s.Cfg.AutomationEnabled)
 
@@ -1158,85 +1242,40 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		}()
 	}
 
-	// 2. Auto-reply matching for incoming non-paid buyer messages.
+	// 2. Auto-reply pipeline (human takeover pause -> loop guard -> keyword rules -> AI Smart CS + guardrails).
 	if inserted && direction == "in" && !ev.IsPaidEvent && autoEnabled && autoReply && s.ConnMgr != nil {
-		if replyText := s.matchReplyRule(ctx, accountDBID, ev.ItemID, ev.Content); replyText != "" {
-			if serverMsgID, err := s.ConnMgr.SendTextWithID(ctx, accountDBID, ev.ConversationID, peerID, replyText); err == nil {
-				replyAt := db.NowUTC()
-				replyExtID := strings.TrimSpace(serverMsgID)
-				if replyExtID == "" {
-					replyExtID = "autoreply-" + xianyu.GenerateUUID()
+		s.ensureAICSSchema(ctx)
+		outcome := xianyu.ProcessIncomingAutoReply(ctx, s.Store, xianyu.IncomingAutoReplyRequest{
+			AccountDBID:    accountDBID,
+			MyUID:          myUID,
+			SellerNickname: nickname,
+			ConversationID: ev.ConversationID,
+			PeerID:         peerID,
+			BuyerNick:      ev.BuyerName,
+			ItemID:         ev.ItemID,
+			Direction:      direction,
+			MsgType:        msgType,
+			Content:        ev.Content,
+			Payload:        ev.Payload,
+			IsPaidEvent:    ev.IsPaidEvent,
+			FallbackAI:     s.fallbackAIConfig(),
+			SendTextFn: func(sendCtx context.Context, accID int64, convID, receiverID, text string) (string, error) {
+				id, sendErr := s.ConnMgr.SendTextWithID(sendCtx, accID, convID, receiverID, text)
+				if sendErr != nil {
+					log.Printf("[ws] auto-reply send failed account=%d conv=%s: %v", accID, convID, sendErr)
 				}
-				_, _ = xianyu.UpsertChatMessage(ctx, s.Store, accountDBID, xianyu.NormalizedMessage{
-					ExternalID: replyExtID,
-					SessionID:  ev.ConversationID,
-					SenderID:   myUID,
-					SenderNick: nickname,
-					ItemID:     ev.ItemID,
-					Direction:  "out",
-					Content:    replyText,
-					Type:       "text",
-					CreatedAt:  &replyAt,
-				}, "auto")
-				_ = xianyu.UpsertChatConversation(ctx, s.Store, accountDBID, xianyu.NormalizedSession{
-					ConversationID:       ev.ConversationID,
-					PeerID:               peerID,
-					ItemID:               ev.ItemID,
-					LastMessage:          replyText,
-					LastMessageAt:        &replyAt,
-					LastMessageDirection: "out",
-					Unread:               0,
-				})
-			} else {
-				log.Printf("[ws] auto-reply send failed account=%d conv=%s: %v", accountDBID, ev.ConversationID, err)
-			}
-		}
+				return id, sendErr
+			},
+			NotifyFn: func(notifyCtx context.Context, event, title, markdown string) {
+				if s.NotifySvc != nil {
+					s.NotifySvc.Send(notifyCtx, event, title, markdown, true)
+				}
+			},
+		})
+		_ = outcome
 	}
 }
 
 func (s *Server) matchReplyRule(ctx context.Context, accountDBID int64, itemID, content string) string {
-	text := strings.TrimSpace(content)
-	if text == "" {
-		return ""
-	}
-	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT item_id, keyword, match_type, reply_text
-		FROM reply_rules
-		WHERE enabled = 1 AND (account_id IS NULL OR account_id = ?)
-		ORDER BY id ASC
-	`, accountDBID)
-	if err != nil {
-		return ""
-	}
-	defer rows.Close()
-
-	lowerText := strings.ToLower(text)
-	for rows.Next() {
-		var ruleItemID, kw, matchType, replyText string
-		if rows.Scan(&ruleItemID, &kw, &matchType, &replyText) != nil {
-			continue
-		}
-		if strings.TrimSpace(ruleItemID) != "" && strings.TrimSpace(ruleItemID) != strings.TrimSpace(itemID) {
-			continue
-		}
-		k := strings.TrimSpace(kw)
-		if k == "" || strings.TrimSpace(replyText) == "" {
-			continue
-		}
-		matched := false
-		switch strings.ToLower(strings.TrimSpace(matchType)) {
-		case "exact":
-			matched = strings.EqualFold(text, k)
-		case "regex":
-			if re, rErr := regexp.Compile(k); rErr == nil {
-				matched = re.MatchString(text)
-			}
-		default: // contains
-			matched = strings.Contains(lowerText, strings.ToLower(k))
-		}
-		if matched {
-			return replyText
-		}
-	}
-	return ""
+	return xianyu.MatchKeywordReplyRule(ctx, s.Store, accountDBID, itemID, content)
 }

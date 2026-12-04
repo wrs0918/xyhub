@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
 type replyRuleDTO struct {
@@ -182,4 +183,98 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "rule.delete", fmt.Sprintf("删除自动回复规则 #%d", id))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) fallbackAIConfig() xianyu.AIConfig {
+	if s == nil || s.Cfg == nil {
+		return xianyu.AIConfig{}
+	}
+	return xianyu.AIConfig{
+		BaseURL: s.Cfg.AIBaseURL,
+		APIKey:  s.Cfg.AIAPIKey,
+		Model:   s.Cfg.AIModel,
+	}
+}
+
+func (s *Server) handleGetAICSConfig(w http.ResponseWriter, r *http.Request) {
+	if s.Store != nil && s.Store.DB != nil {
+		_ = db.EnsureAICSMigrations(r.Context(), s.Store.DB)
+	}
+	cfg := xianyu.LoadAICSConfig(r.Context(), s.Store, s.fallbackAIConfig())
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+func (s *Server) handlePutAICSConfig(w http.ResponseWriter, r *http.Request) {
+	if s.Store != nil && s.Store.DB != nil {
+		_ = db.EnsureAICSMigrations(r.Context(), s.Store.DB)
+	}
+	var patch xianyu.AICSConfigPatch
+	if err := decodeJSON(r, &patch); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := xianyu.SaveAICSConfig(r.Context(), s.Store, patch); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "ai_cs.config.update", "更新 AI 智能客服与议价防线设置")
+	cfg := xianyu.LoadAICSConfig(r.Context(), s.Store, s.fallbackAIConfig())
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+func (s *Server) handleTestAICS(w http.ResponseWriter, r *http.Request) {
+	if s.Store != nil && s.Store.DB != nil {
+		_ = db.EnsureAICSMigrations(r.Context(), s.Store.DB)
+	}
+	var body struct {
+		Message         string   `json:"message"`
+		ItemTitle       string   `json:"item_title"`
+		ItemPrice       float64  `json:"item_price"`
+		MinPriceCNY     float64  `json:"min_price_cny"`
+		MaxDiscountPct  *float64 `json:"max_discount_pct"`
+		UpstreamCostCNY float64  `json:"upstream_cost_cny"`
+		ItemDescription string   `json:"item_description"`
+		InStock         *bool    `json:"in_stock"`
+		History         []struct {
+			Role      string `json:"role"`
+			Direction string `json:"direction"`
+			Content   string `json:"content"`
+		} `json:"history"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(body.Message) == "" {
+		writeError(w, http.StatusBadRequest, "message 不能为空")
+		return
+	}
+	turns := make([]xianyu.AICSHistoryTurn, 0, len(body.History))
+	for _, h := range body.History {
+		role := strings.TrimSpace(h.Role)
+		if role == "" {
+			role = strings.TrimSpace(h.Direction)
+		}
+		turns = append(turns, xianyu.AICSHistoryTurn{
+			Role:    role,
+			Content: h.Content,
+		})
+	}
+	cfg := xianyu.LoadAICSConfig(r.Context(), s.Store, s.fallbackAIConfig())
+	res, err := xianyu.RunAICSTest(r.Context(), s.Store, cfg, xianyu.AICSTestInput{
+		Message:         body.Message,
+		ItemTitle:       body.ItemTitle,
+		ItemPrice:       body.ItemPrice,
+		MinPriceCNY:     body.MinPriceCNY,
+		MaxDiscountPct:  body.MaxDiscountPct,
+		UpstreamCostCNY: body.UpstreamCostCNY,
+		ItemDescription: body.ItemDescription,
+		InStock:         body.InStock,
+		History:         turns,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }

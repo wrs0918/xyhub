@@ -10,6 +10,8 @@ import {
   Loader2,
   MessageCircle,
   Package,
+  Pause,
+  Play,
   RefreshCw,
   Search,
   Send,
@@ -25,6 +27,7 @@ import {
   formatDateTime,
   formatPrice,
   formatRelativeTime,
+  parseApiDate,
 } from '@/lib/utils'
 import type { ChatMessagePayload, ChatMessageRecord, OrderRecord } from '@/types/index'
 import { PageHeader } from '@/components/common/PageHeader'
@@ -67,6 +70,7 @@ interface NormalizedConversation {
   unreadCount: number
   orderNo: string
   role: string
+  aiPausedUntil: string | null
 }
 
 interface NormalizedMessage {
@@ -135,6 +139,17 @@ function pickPreferredMessage(
   return a.id !== null ? a : b
 }
 
+const AUDIO_EXT_RE = /\.(amr|wav|mp3|m4a|aac|ogg|opus|3gp|3gpp|spx|silk|flac)(?:[?#]|$)/i
+
+function isLikelyAudioUrl(raw?: string): boolean {
+  return Boolean(raw && AUDIO_EXT_RE.test(raw.trim()))
+}
+
+function getMediaUrlFingerprint(msg: NormalizedMessage): string {
+  const u = msg.payload?.audio_url || msg.payload?.urls?.[0] || ''
+  return u.trim()
+}
+
 function dedupMessages(list: NormalizedMessage[]): NormalizedMessage[] {
   const seenIds = new Set<number>()
   const uniqueById: NormalizedMessage[] = []
@@ -154,9 +169,13 @@ function dedupMessages(list: NormalizedMessage[]): NormalizedMessage[] {
       prev.direction === msg.direction &&
       prev.content === msg.content
     ) {
+      const prevMedia = getMediaUrlFingerprint(prev)
+      const currMedia = getMediaUrlFingerprint(msg)
+      const distinctMedia = Boolean(prevMedia && currMedia && prevMedia !== currMedia)
       const prevTs = parseTimestampMs(prev.createdAt)
       const currTs = parseTimestampMs(msg.createdAt)
       if (
+        !distinctMedia &&
         !Number.isNaN(prevTs) &&
         !Number.isNaN(currTs) &&
         Math.abs(currTs - prevTs) <= 5000
@@ -204,6 +223,10 @@ async function fetchConversations(
         unreadCount: Number(c.unread_count ?? 0),
         orderNo: String(c.order_no ?? ''),
         role: String(c.role ?? ''),
+        aiPausedUntil:
+          typeof c.ai_paused_until === 'string' && c.ai_paused_until.trim()
+            ? c.ai_paused_until.trim()
+            : null,
       }
     })
     const total =
@@ -235,6 +258,7 @@ async function fetchConversations(
           unreadCount: m.direction === 'in' && !m.handled ? 1 : 0,
           orderNo: '',
           role: '',
+          aiPausedUntil: null,
         })
       }
     }
@@ -392,11 +416,21 @@ function ChatWorkspace(props: ChatPageProps) {
   >({})
   const [loadingOlder, setLoadingOlder] = useState(false)
 
-  // Composer state
+  // Composer & AI Takeover state
   const [draftText, setDraftText] = useState('')
   const [dryRun, setDryRun] = useState(false)
   const [sending, setSending] = useState(false)
+  const [togglingAiPause, setTogglingAiPause] = useState(false)
+  const [aiPauseOverrides, setAiPauseOverrides] = useState<
+    Record<string, string | null>
+  >({})
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const threadEndRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   const accountsQuery = useQuery({
     queryKey: ['accounts'],
@@ -729,6 +763,12 @@ function ChatWorkspace(props: ChatPageProps) {
       }
       if (!dryRun) {
         setDraftText('')
+        setAiPauseOverrides((prev) => {
+          if (!Object.prototype.hasOwnProperty.call(prev, activeConv.key)) return prev
+          const next = { ...prev }
+          delete next[activeConv.key]
+          return next
+        })
         void queryClient.invalidateQueries({ queryKey: ['chat-messages', activeConv.key] })
         void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
       }
@@ -736,6 +776,55 @@ function ChatWorkspace(props: ChatPageProps) {
       toast.error(errorMessage(err, '发送消息失败'))
     } finally {
       setSending(false)
+    }
+  }
+
+  const getConvAiPauseInfo = (conv: NormalizedConversation | null) => {
+    if (!conv) return { isPaused: false, remainingMinutes: 0, untilIso: null as string | null }
+    const rawUntil = Object.prototype.hasOwnProperty.call(aiPauseOverrides, conv.key)
+      ? aiPauseOverrides[conv.key]
+      : conv.aiPausedUntil
+    const parsed = parseApiDate(rawUntil)
+    const remainingMs = parsed ? parsed.getTime() - nowMs : 0
+    if (remainingMs > 0) {
+      return {
+        isPaused: true,
+        remainingMinutes: Math.max(1, Math.ceil(remainingMs / 60_000)),
+        untilIso: rawUntil,
+      }
+    }
+    return { isPaused: false, remainingMinutes: 0, untilIso: null as string | null }
+  }
+
+  const activeAiPause = getConvAiPauseInfo(activeConv)
+
+  const handleToggleAiPause = async () => {
+    if (!activeConv || activeConv.localId === null) {
+      toast.info('当前会话尚未同步入库，请先刷新同步后再切换托管状态')
+      return
+    }
+    const nextPaused = !activeAiPause.isPaused
+    setTogglingAiPause(true)
+    try {
+      const res = await apiClient.setConversationAiPause(activeConv.localId, {
+        paused: nextPaused,
+      })
+      const nextUntil = res.ai_paused_until ?? null
+      setNowMs(Date.now())
+      setAiPauseOverrides((prev) => ({
+        ...prev,
+        [activeConv.key]: nextUntil,
+      }))
+      void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
+      toast.success(
+        nextPaused
+          ? '已暂停该会话 AI 自动回复（人工接管中）'
+          : '已恢复该会话 AI 托管'
+      )
+    } catch (err) {
+      toast.error(errorMessage(err, '切换 AI 托管状态失败'))
+    } finally {
+      setTogglingAiPause(false)
     }
   }
 
@@ -920,6 +1009,7 @@ function ChatWorkspace(props: ChatPageProps) {
               <div className="w-full min-w-0 divide-y">
                 {filteredConversations.map((conv) => {
                   const isActive = activeConv?.key === conv.key
+                  const convPause = getConvAiPauseInfo(conv)
                   return (
                     <button
                       key={conv.key}
@@ -959,6 +1049,14 @@ function ChatWorkspace(props: ChatPageProps) {
                                 className="h-4 shrink-0 px-1 text-[10px] font-normal"
                               >
                                 我买到的
+                              </Badge>
+                            )}
+                            {conv.role !== 'buyer' && convPause.isPaused && (
+                              <Badge
+                                variant="warning"
+                                className="h-4 shrink-0 px-1 text-[10px] font-normal"
+                              >
+                                人工接管
                               </Badge>
                             )}
                           </div>
@@ -1033,15 +1131,28 @@ function ChatWorkspace(props: ChatPageProps) {
           ) : (
             <>
               {/* Thread Header */}
-              <div className="flex items-center justify-between gap-2 border-b px-4 py-2.5 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 min-w-0">
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="truncate text-sm font-semibold">
                       {activeConv.buyerNick}
                     </span>
                     <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
                       {activeConv.buyerId}
                     </span>
+                    {activeConv.role !== 'buyer' && (
+                      activeAiPause.isPaused ? (
+                        <Badge variant="warning" className="gap-1 text-[11px] shrink-0">
+                          <Pause className="size-3" />
+                          人工接管暂停中 · 剩余 {activeAiPause.remainingMinutes} 分钟
+                        </Badge>
+                      ) : (
+                        <Badge variant="success" className="gap-1 text-[11px] shrink-0">
+                          <Bot className="size-3" />
+                          AI 托管中
+                        </Badge>
+                      )
+                    )}
                   </div>
                   {activeConv.itemTitle && (
                     <div className="truncate text-xs text-muted-foreground">
@@ -1049,7 +1160,25 @@ function ChatWorkspace(props: ChatPageProps) {
                     </div>
                   )}
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex flex-wrap items-center gap-1 shrink-0">
+                  {activeConv.role !== 'buyer' && activeConv.localId !== null && (
+                    <Button
+                      variant={activeAiPause.isPaused ? 'default' : 'outline'}
+                      size="sm"
+                      className="h-7 px-2.5 text-xs"
+                      disabled={togglingAiPause}
+                      onClick={() => void handleToggleAiPause()}
+                    >
+                      {togglingAiPause ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : activeAiPause.isPaused ? (
+                        <Play className="size-3.5" />
+                      ) : (
+                        <Pause className="size-3.5" />
+                      )}
+                      {activeAiPause.isPaused ? '恢复 AI 托管' : '暂停 AI'}
+                    </Button>
+                  )}
                   <Button
                     variant="ghost"
                     size="sm"
@@ -1110,8 +1239,17 @@ function ChatWorkspace(props: ChatPageProps) {
                       </div>
                     )}
                     {messages.map((msg) => {
+                      const explicitAudioUrl = msg.payload?.audio_url || ''
+                      const firstPayloadUrl = msg.payload?.urls?.[0] || ''
+                      const isAudioMsg =
+                        msg.msgType === 'audio' ||
+                        Boolean(explicitAudioUrl) ||
+                        (msg.msgType !== 'video' && isLikelyAudioUrl(firstPayloadUrl))
+                      const audioUrl = isAudioMsg
+                        ? explicitAudioUrl || firstPayloadUrl || ''
+                        : ''
                       const isOut = msg.direction === 'out'
-                      const isSys = msg.direction === 'system'
+                      const isSys = msg.direction === 'system' && !isAudioMsg
                       if (isSys) {
                         return (
                           <div
@@ -1125,17 +1263,13 @@ function ChatWorkspace(props: ChatPageProps) {
                         )
                       }
                       const isImageMsg =
-                        msg.msgType === 'image' ||
-                        ((msg.payload?.urls?.length ?? 0) > 0 &&
-                          msg.msgType !== 'audio' &&
-                          msg.msgType !== 'video')
+                        !isAudioMsg &&
+                        (msg.msgType === 'image' ||
+                          ((msg.payload?.urls?.length ?? 0) > 0 &&
+                            msg.msgType !== 'video'))
                       const imageUrls = isImageMsg
                         ? (msg.payload?.urls ?? []).filter(Boolean)
                         : []
-                      const audioUrl =
-                        msg.msgType === 'audio'
-                          ? msg.payload?.audio_url || msg.payload?.urls?.[0] || ''
-                          : ''
                       const videoUrl =
                         msg.msgType === 'video'
                           ? msg.payload?.urls?.[0] || msg.payload?.url || ''
@@ -1190,7 +1324,7 @@ function ChatWorkspace(props: ChatPageProps) {
                                     <div>{msg.content}</div>
                                   )}
                               </div>
-                            ) : msg.msgType === 'audio' ? (
+                            ) : isAudioMsg ? (
                               audioUrl ? (
                                 <div className="space-y-1.5">
                                   <div className="flex flex-wrap items-center gap-2">
@@ -1438,6 +1572,20 @@ function ChatWorkspace(props: ChatPageProps) {
                         <div className="line-clamp-1 font-medium">
                           {order.item_title}
                         </div>
+                        {(order.sku_spec || order.quantity > 1) && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {order.sku_spec && (
+                              <Badge variant="outline" className="text-[10px]">
+                                {order.sku_spec}
+                              </Badge>
+                            )}
+                            {order.quantity > 1 && (
+                              <Badge variant="warning" className="font-mono text-[10px]">
+                                × {order.quantity}
+                              </Badge>
+                            )}
+                          </div>
+                        )}
                         <div className="flex items-center justify-between pt-1">
                           <span className="font-semibold text-primary tabular-nums">
                             {formatPrice(order.amount_cny ?? order.amount)}

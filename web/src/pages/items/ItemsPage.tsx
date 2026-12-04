@@ -1,14 +1,6 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { flexRender } from '@tanstack/react-table'
-import {
-  getCoreRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
-  useLegacyTable,
-  type LegacyColumnDef,
-} from '@tanstack/react-table/legacy'
 import {
   ArrowDownToLine,
   ArrowUpDown,
@@ -115,6 +107,8 @@ export function ItemsPage() {
   )
   const [searchText, setSearchText] = useState('')
   const [syncingAccount, setSyncingAccount] = useState(false)
+  const [priceSort, setPriceSort] = useState<'asc' | 'desc' | null>(null)
+  const [pageIndex, setPageIndex] = useState(0)
 
   // Lightbox state
   const [lightbox, setLightbox] = useState<{
@@ -321,246 +315,28 @@ export function ItemsPage() {
     setSelectedProductId(item.product_id ? String(item.product_id) : 'none')
   }
 
-  const columns = useMemo<LegacyColumnDef<XianyuItem>[]>(
-    () => [
-      {
-        id: 'thumb',
-        header: '封面',
-        enableSorting: false,
-        cell: ({ row }) => {
-          const item = row.original
-          const imgs = item.image_urls ?? []
-          const cover = imgs[0] ? resolveMediaUrl(imgs[0]) : ''
-          return (
-            <button
-              type="button"
-              disabled={imgs.length === 0}
-              onClick={() =>
-                imgs.length > 0 &&
-                setLightbox({ open: true, images: imgs, title: item.title })
-              }
-              className={cn(
-                'relative flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-muted',
-                imgs.length > 0 && 'cursor-pointer hover:ring-2 hover:ring-primary/50'
-              )}
-              title={imgs.length > 0 ? '点击查看大图' : '无封面图'}
-            >
-              {cover ? (
-                <img
-                  src={cover}
-                  alt={item.title}
-                  className="size-full object-cover"
-                  loading="lazy"
-                />
-              ) : (
-                <ImageIcon className="size-4 text-muted-foreground" />
-              )}
-              {imgs.length > 1 && (
-                <span className="absolute right-0.5 bottom-0.5 rounded bg-black/65 px-1 text-[10px] font-medium text-white">
-                  {imgs.length}
-                </span>
-              )}
-            </button>
-          )
-        },
-      },
-      {
-        accessorKey: 'title',
-        header: '商品信息',
-        cell: ({ row }) => {
-          const item = row.original
-          const accName =
-            item.account_nickname || accountNameMap.get(item.account_id) || `#${item.account_id}`
-          return (
-            <div className="min-w-[220px] max-w-[360px] space-y-1">
-              <div className="line-clamp-2 text-sm font-medium leading-snug">
-                {item.title}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <span className="font-mono">{item.item_id}</span>
-                <span>·</span>
-                <span>{accName}</span>
-                {item.polished_at && (
-                  <>
-                    <span>·</span>
-                    <span>擦亮 {formatRelativeTime(item.polished_at)}</span>
-                  </>
-                )}
-              </div>
-            </div>
-          )
-        },
-      },
-      {
-        accessorKey: 'price_cny',
-        header: ({ column }) => (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="-ml-2 h-8 px-2"
-            onClick={() => column.toggleSorting(column.getIsSorted() === 'asc')}
-          >
-            价格
-            <ArrowUpDown className="size-3.5" />
-          </Button>
-        ),
-        cell: ({ row }) => (
-          <div className="space-y-0.5 tabular-nums">
-            <div className="font-semibold text-foreground">
-              {formatPrice(row.original.price_cny)}
-            </div>
-            <div className="text-xs text-muted-foreground">
-              库存 {row.original.quantity ?? 0}
-            </div>
-          </div>
-        ),
-      },
-      {
-        accessorKey: 'status',
-        header: '状态',
-        cell: ({ row }) => {
-          const st = STATUS_BADGE[row.original.status] ?? {
-            label: row.original.status || '未知',
-            variant: 'outline' as const,
-          }
-          return <Badge variant={st.variant}>{st.label}</Badge>
-        },
-      },
-      {
-        id: 'product',
-        header: '绑定发货规则',
-        cell: ({ row }) => {
-          const item = row.original
-          const name =
-            item.product_name ||
-            (item.product_id ? productNameMap.get(item.product_id) : null)
-          return name ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-auto px-2 py-1 text-xs"
-              onClick={() => openBindDialog(item)}
-            >
-              <Link2 className="size-3.5 text-emerald-500" />
-              <span className="max-w-[140px] truncate">{name}</span>
-            </Button>
-          ) : (
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 px-2 text-xs text-amber-600 border-amber-500/40 hover:bg-amber-500/10"
-              onClick={() => openBindDialog(item)}
-            >
-              未绑定
-            </Button>
-          )
-        },
-      },
-      {
-        id: 'metrics',
-        header: '曝光 / 想要',
-        cell: ({ row }) => (
-          <div className="flex items-center gap-3 text-xs text-muted-foreground tabular-nums">
-            <span className="inline-flex items-center gap-1">
-              <Eye className="size-3.5" />
-              {row.original.view_count ?? 0}
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <Heart className="size-3.5" />
-              {row.original.want_count ?? 0}
-            </span>
-          </div>
-        ),
-      },
-      {
-        id: 'actions',
-        header: () => <div className="text-right">操作</div>,
-        enableSorting: false,
-        cell: ({ row }) => {
-          const item = row.original
-          const isOnline = item.status === 'online'
-          const isAuditing = item.status === 'auditing'
-          return (
-            <div className="flex items-center justify-end gap-1">
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                title="编辑商品"
-                onClick={() => openEditSheet(item)}
-              >
-                <Edit3 className="size-4" />
-              </Button>
-              {isOnline && (
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  title="擦亮商品"
-                  disabled={polishMutation.isPending}
-                  onClick={() => polishMutation.mutate(item)}
-                >
-                  <Sparkles className="size-4 text-amber-500" />
-                </Button>
-              )}
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button variant="ghost" size="icon-sm" aria-label="更多操作">
-                    <MoreHorizontal className="size-4" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  <DropdownMenuItem onClick={() => openEditSheet(item)}>
-                    <Edit3 className="size-4" />
-                    编辑价格 / 文案
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => openBindDialog(item)}>
-                    <Link2 className="size-4" />
-                    绑定发货规则
-                  </DropdownMenuItem>
-                  {isOnline ? (
-                    <DropdownMenuItem onClick={() => unshelveMutation.mutate(item)}>
-                      <ArrowDownToLine className="size-4" />
-                      下架商品
-                    </DropdownMenuItem>
-                  ) : !isAuditing ? (
-                    <DropdownMenuItem onClick={() => shelveMutation.mutate(item)}>
-                      <ArrowUpFromLine className="size-4" />
-                      重新上架
-                    </DropdownMenuItem>
-                  ) : null}
-                  {isOnline && (
-                    <DropdownMenuItem onClick={() => polishMutation.mutate(item)}>
-                      <Sparkles className="size-4" />
-                      立即擦亮
-                    </DropdownMenuItem>
-                  )}
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    variant="destructive"
-                    onClick={() => setDeletingItem(item)}
-                  >
-                    <Trash2 className="size-4" />
-                    删除商品
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
-          )
-        },
-      },
-    ],
-    [accountNameMap, productNameMap, polishMutation, shelveMutation, unshelveMutation]
-  )
+  const ITEM_PAGE_SIZE = 20
 
-  const table = useLegacyTable({
-    data: filteredItems,
-    columns,
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    initialState: {
-      pagination: { pageIndex: 0, pageSize: 20 },
-    },
-  })
+  useEffect(() => {
+    setPageIndex(0)
+  }, [accountFilter, statusFilter, unboundOnly, searchText, priceSort])
+
+  const sortedItems = useMemo(() => {
+    if (!priceSort) return filteredItems
+    const dir = priceSort === 'asc' ? 1 : -1
+    return [...filteredItems].sort((a, b) => (a.price_cny - b.price_cny) * dir)
+  }, [filteredItems, priceSort])
+
+  const totalPages = Math.max(1, Math.ceil(sortedItems.length / ITEM_PAGE_SIZE))
+  const safePageIndex = Math.min(pageIndex, totalPages - 1)
+  const pagedItems = useMemo(
+    () =>
+      sortedItems.slice(
+        safePageIndex * ITEM_PAGE_SIZE,
+        (safePageIndex + 1) * ITEM_PAGE_SIZE
+      ),
+    [sortedItems, safePageIndex]
+  )
 
   return (
     <div className="space-y-5">
@@ -658,31 +434,220 @@ export function ItemsPage() {
           <div className="rounded-xl border bg-card">
             <Table>
               <TableHeader>
-                {table.getHeaderGroups().map((hg) => (
-                  <TableRow key={hg.id}>
-                    {hg.headers.map((header) => (
-                      <TableHead key={header.id}>
-                        {header.isPlaceholder
-                          ? null
-                          : flexRender(
-                              header.column.columnDef.header,
-                              header.getContext()
-                            )}
-                      </TableHead>
-                    ))}
-                  </TableRow>
-                ))}
+                <TableRow>
+                  <TableHead>封面</TableHead>
+                  <TableHead>商品信息</TableHead>
+                  <TableHead>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="-ml-2 h-8 px-2"
+                      onClick={() =>
+                        setPriceSort((prev) =>
+                          prev === null ? 'asc' : prev === 'asc' ? 'desc' : null
+                        )
+                      }
+                    >
+                      价格
+                      <ArrowUpDown className="size-3.5" />
+                    </Button>
+                  </TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>绑定发货规则</TableHead>
+                  <TableHead>曝光 / 想要</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
               </TableHeader>
               <TableBody>
-                {table.getRowModel().rows.map((row) => (
-                  <TableRow key={row.id}>
-                    {row.getVisibleCells().map((cell) => (
-                      <TableCell key={cell.id}>
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                {pagedItems.map((item) => {
+                  const imgs = item.image_urls ?? []
+                  const cover = imgs[0] ? resolveMediaUrl(imgs[0]) : ''
+                  const accName =
+                    item.account_nickname ||
+                    accountNameMap.get(item.account_id) ||
+                    `#${item.account_id}`
+                  const st = STATUS_BADGE[item.status] ?? {
+                    label: item.status || '未知',
+                    variant: 'outline' as const,
+                  }
+                  const boundName =
+                    item.product_name ||
+                    (item.product_id ? productNameMap.get(item.product_id) : null)
+                  const isOnline = item.status === 'online'
+                  const isAuditing = item.status === 'auditing'
+                  return (
+                    <TableRow key={item.id}>
+                      <TableCell>
+                        <button
+                          type="button"
+                          disabled={imgs.length === 0}
+                          onClick={() =>
+                            imgs.length > 0 &&
+                            setLightbox({ open: true, images: imgs, title: item.title })
+                          }
+                          className={cn(
+                            'relative flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-muted',
+                            imgs.length > 0 &&
+                              'cursor-pointer hover:ring-2 hover:ring-primary/50'
+                          )}
+                          title={imgs.length > 0 ? '点击查看大图' : '无封面图'}
+                        >
+                          {cover ? (
+                            <img
+                              src={cover}
+                              alt={item.title}
+                              className="size-full object-cover"
+                              loading="lazy"
+                            />
+                          ) : (
+                            <ImageIcon className="size-4 text-muted-foreground" />
+                          )}
+                          {imgs.length > 1 && (
+                            <span className="absolute right-0.5 bottom-0.5 rounded bg-black/65 px-1 text-[10px] font-medium text-white">
+                              {imgs.length}
+                            </span>
+                          )}
+                        </button>
                       </TableCell>
-                    ))}
-                  </TableRow>
-                ))}
+                      <TableCell>
+                        <div className="min-w-[220px] max-w-[360px] space-y-1">
+                          <div className="line-clamp-2 text-sm font-medium leading-snug">
+                            {item.title}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                            <span className="font-mono">{item.item_id}</span>
+                            <span>·</span>
+                            <span>{accName}</span>
+                            {item.polished_at && (
+                              <>
+                                <span>·</span>
+                                <span>擦亮 {formatRelativeTime(item.polished_at)}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="space-y-0.5 tabular-nums">
+                          <div className="font-semibold text-foreground">
+                            {formatPrice(item.price_cny)}
+                          </div>
+                          <div className="text-xs text-muted-foreground">
+                            库存 {item.quantity ?? 0}
+                          </div>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={st.variant}>{st.label}</Badge>
+                      </TableCell>
+                      <TableCell>
+                        {boundName ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-auto px-2 py-1 text-xs"
+                            onClick={() => openBindDialog(item)}
+                          >
+                            <Link2 className="size-3.5 text-emerald-500" />
+                            <span className="max-w-[140px] truncate">{boundName}</span>
+                          </Button>
+                        ) : (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2 text-xs text-amber-600 border-amber-500/40 hover:bg-amber-500/10"
+                            onClick={() => openBindDialog(item)}
+                          >
+                            未绑定
+                          </Button>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-3 text-xs text-muted-foreground tabular-nums">
+                          <span className="inline-flex items-center gap-1">
+                            <Eye className="size-3.5" />
+                            {item.view_count ?? 0}
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <Heart className="size-3.5" />
+                            {item.want_count ?? 0}
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center justify-end gap-1">
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            title="编辑商品"
+                            onClick={() => openEditSheet(item)}
+                          >
+                            <Edit3 className="size-4" />
+                          </Button>
+                          {isOnline && (
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              title="擦亮商品"
+                              disabled={polishMutation.isPending}
+                              onClick={() => polishMutation.mutate(item)}
+                            >
+                              <Sparkles className="size-4 text-amber-500" />
+                            </Button>
+                          )}
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button variant="ghost" size="icon-sm" aria-label="更多操作">
+                                <MoreHorizontal className="size-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuItem onClick={() => openEditSheet(item)}>
+                                <Edit3 className="size-4" />
+                                编辑价格 / 文案
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => openBindDialog(item)}>
+                                <Link2 className="size-4" />
+                                绑定发货规则
+                              </DropdownMenuItem>
+                              {isOnline ? (
+                                <DropdownMenuItem
+                                  onClick={() => unshelveMutation.mutate(item)}
+                                >
+                                  <ArrowDownToLine className="size-4" />
+                                  下架商品
+                                </DropdownMenuItem>
+                              ) : !isAuditing ? (
+                                <DropdownMenuItem
+                                  onClick={() => shelveMutation.mutate(item)}
+                                >
+                                  <ArrowUpFromLine className="size-4" />
+                                  重新上架
+                                </DropdownMenuItem>
+                              ) : null}
+                              {isOnline && (
+                                <DropdownMenuItem
+                                  onClick={() => polishMutation.mutate(item)}
+                                >
+                                  <Sparkles className="size-4" />
+                                  立即擦亮
+                                </DropdownMenuItem>
+                              )}
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => setDeletingItem(item)}
+                              >
+                                <Trash2 className="size-4" />
+                                删除商品
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
               </TableBody>
             </Table>
           </div>
@@ -690,20 +655,16 @@ export function ItemsPage() {
           {/* Pagination */}
           <div className="flex items-center justify-between text-xs text-muted-foreground">
             <div>
-              显示第 {table.getState().pagination.pageIndex * table.getState().pagination.pageSize + 1} -{' '}
-              {Math.min(
-                (table.getState().pagination.pageIndex + 1) *
-                  table.getState().pagination.pageSize,
-                filteredItems.length
-              )}{' '}
-              条，共 {filteredItems.length} 条
+              显示第 {safePageIndex * ITEM_PAGE_SIZE + 1} -{' '}
+              {Math.min((safePageIndex + 1) * ITEM_PAGE_SIZE, sortedItems.length)}{' '}
+              条，共 {sortedItems.length} 条
             </div>
             <div className="flex items-center gap-1.5">
               <Button
                 variant="outline"
                 size="sm"
-                disabled={!table.getCanPreviousPage()}
-                onClick={() => table.previousPage()}
+                disabled={safePageIndex <= 0}
+                onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
               >
                 <ChevronLeft className="size-4" />
                 上一页
@@ -711,8 +672,8 @@ export function ItemsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={!table.getCanNextPage()}
-                onClick={() => table.nextPage()}
+                disabled={safePageIndex >= totalPages - 1}
+                onClick={() => setPageIndex((p) => Math.min(totalPages - 1, p + 1))}
               >
                 下一页
                 <ChevronRight className="size-4" />

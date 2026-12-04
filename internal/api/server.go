@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -46,6 +47,9 @@ type Server struct {
 
 	touchMu     sync.Mutex
 	lastTouchAt map[int64]time.Time
+	touchSem    chan struct{}
+
+	readCache *jsonTTLCache
 
 	watchdogMu     sync.RWMutex
 	watchdogState  WatchdogStatusResp
@@ -92,6 +96,9 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 			return nil
 		}
 	}
+	if fulfillSvc.Notifier == nil {
+		fulfillSvc.Notifier = notifySvc
+	}
 	redeemSvc := opts.RedeemSvc
 	if redeemSvc == nil {
 		redeemSvc = channels.NewRedeemService(store, fulfillSvc)
@@ -110,6 +117,8 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 		MCPHandler:     opts.MCPHandler,
 		SupplierOpts:   opts.SupplierOpts,
 		lastTouchAt:    make(map[int64]time.Time),
+		touchSem:       make(chan struct{}, 8),
+		readCache:      newJSONTTLCache(),
 		chatSyncCancel: make(map[int64]context.CancelFunc),
 		watchdogState: WatchdogStatusResp{
 			Enabled:     true,
@@ -141,7 +150,11 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 			if order == nil {
 				return nil, nil
 			}
-			return xianyu.MatchProductIDForItem(ctx, store, order.AccountID, order.ItemID, order.ItemTitle), nil
+			var skuSpec string
+			if order.ID > 0 && store != nil && store.Reader() != nil {
+				_ = store.Reader().QueryRowContext(ctx, `SELECT COALESCE(sku_spec, '') FROM orders WHERE id = ?`, order.ID).Scan(&skuSpec)
+			}
+			return xianyu.MatchProductIDForOrder(ctx, store, order.AccountID, order.ItemID, skuSpec, order.ItemTitle), nil
 		}
 	}
 	if fulfillSvc.ResolveConversation == nil {
@@ -151,7 +164,7 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 			}
 			var cid string
 			if order.OrderNo != "" {
-				if err := store.DB.QueryRowContext(ctx, `
+				if err := store.Reader().QueryRowContext(ctx, `
 					SELECT conversation_id FROM chat_conversations
 					WHERE account_id = ? AND order_no = ? AND TRIM(conversation_id) != ''
 					ORDER BY id DESC LIMIT 1
@@ -160,7 +173,7 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 				}
 			}
 			if order.BuyerID != "" {
-				if err := store.DB.QueryRowContext(ctx, `
+				if err := store.Reader().QueryRowContext(ctx, `
 					SELECT conversation_id FROM chat_conversations
 					WHERE account_id = ? AND buyer_id = ? AND TRIM(conversation_id) != ''
 					ORDER BY last_message_at DESC, id DESC LIMIT 1
@@ -246,6 +259,7 @@ func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RealIP)
+	r.Use(middleware.Compress(5))
 
 	// Static uploads & listing images
 	uploadsDir := s.Cfg.UploadsDir
@@ -266,6 +280,15 @@ func (s *Server) Router() http.Handler {
 
 	// API routes
 	r.Route("/api", func(api chi.Router) {
+		api.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				next.ServeHTTP(w, req)
+				switch req.Method {
+				case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+					s.invalidateReadCache()
+				}
+			})
+		})
 		// Public endpoints
 		api.Get("/health", s.handleHealth)
 		api.Post("/auth/login", s.handleLogin)
@@ -312,14 +335,27 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/items/{item_id}/polish", s.handlePolishItem)
 			priv.Post("/items/{item_id}/bind", s.handleBindItem)
 
-			// Products
+			// Products & Multi-Spec Mappings
 			priv.Get("/products", s.handleListProducts)
 			priv.Post("/products", s.handleCreateProduct)
 			priv.Patch("/products/{id}", s.handlePatchProduct)
+			priv.Put("/products/{id}", s.handlePatchProduct)
 			priv.Delete("/products/{id}", s.handleDeleteProduct)
 			priv.Post("/products/{id}/test-webhook", s.handleTestProductWebhook)
 			priv.Post("/products/{id}/test-delivery", s.handleTestProductDelivery)
 			priv.Post("/products/{id}/listings", s.handleCreateProductListing)
+			priv.Get("/products/{id}/stock", s.handleListStock)
+			priv.Post("/products/{id}/stock", s.handleBatchImportStock)
+			priv.Delete("/products/{id}/stock", s.handlePurgeStock)
+			priv.Post("/products/{id}/stock/dedup", s.handleDedupStock)
+			priv.Get("/products/{id}/stock/export", s.handleExportStock)
+			priv.Post("/products/{id}/stock/purge", s.handlePurgeStock)
+
+			priv.Get("/spec-mappings", s.handleListSpecMappings)
+			priv.Post("/spec-mappings", s.handleCreateSpecMapping)
+			priv.Put("/spec-mappings/{id}", s.handleUpdateSpecMapping)
+			priv.Patch("/spec-mappings/{id}", s.handleUpdateSpecMapping)
+			priv.Delete("/spec-mappings/{id}", s.handleDeleteSpecMapping)
 
 			// Listings
 			priv.Get("/listings", s.handleListListings)
@@ -339,31 +375,42 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/suppliers/{id}/test", s.handleTestSupplier)
 			priv.Get("/suppliers/{id}/catalog", s.handleSupplierCatalog)
 			priv.Get("/suppliers/{id}/products/*", s.handleSupplierProduct)
+			priv.Get("/suppliers/{id}/orders", s.handleSupplierOrders)
+			priv.Post("/suppliers/{id}/reconcile", s.handleReconcileSupplierOrders)
 
 			// Inventory
-			priv.Get("/inventory", s.handleListInventory)
-			priv.Post("/inventory", s.handleImportInventory)
+			priv.Get("/inventory", s.handleListStock)
+			priv.Post("/inventory", s.handleBatchImportStock)
+			priv.Post("/inventory/dedup", s.handleDedupStock)
+			priv.Get("/inventory/export", s.handleExportStock)
+			priv.Post("/inventory/purge", s.handlePurgeStock)
 			priv.Delete("/inventory/{id}", s.handleDeleteInventoryItem)
 
 			// Orders
 			priv.Get("/orders/summary", s.handleOrdersSummary)
 			priv.Get("/orders", s.handleListOrders)
 			priv.Post("/orders/sync", s.handleSyncOrders)
+			priv.Post("/orders/sync-cost", s.handleSyncOrdersCost)
 			priv.Post("/orders/history-sync", s.handleOrdersHistorySync)
 			priv.Get("/orders/history-sync/status", s.handleOrdersHistorySyncStatus)
 			priv.Get("/orders/{id}", s.handleGetOrder)
+			priv.Patch("/orders/{id}/cost", s.handleUpdateOrderCost)
 			priv.Post("/orders/{id}/fulfill", s.handleFulfillOrder)
 			priv.Post("/orders/{id}/ship", s.handleShipOrder)
 			priv.Post("/orders/{id}/rate", s.handleRateOrder)
 			priv.Get("/orders/{id}/evidence-pack", s.handleOrderEvidencePack)
 
-			// Messages & Auto-reply Rules
+			// Messages, Auto-reply Rules & AI Smart CS
 			priv.Get("/messages", s.handleListMessages)
 			priv.Post("/messages/send", s.handleSendMessage)
 			priv.Get("/rules", s.handleListRules)
 			priv.Post("/rules", s.handleCreateRule)
 			priv.Patch("/rules/{id}", s.handlePatchRule)
 			priv.Delete("/rules/{id}", s.handleDeleteRule)
+			priv.Get("/ai-cs/config", s.handleGetAICSConfig)
+			priv.Put("/ai-cs/config", s.handlePutAICSConfig)
+			priv.Patch("/ai-cs/config", s.handlePutAICSConfig)
+			priv.Post("/ai-cs/test", s.handleTestAICS)
 
 			// Chat Conversations (both /api/chat/* and /api/conversations/* aliases)
 			priv.Get("/chat/conversations", s.handleListConversations)
@@ -374,6 +421,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/chat/conversations/{id}/read", s.handleMarkConversationRead)
 			priv.Post("/chat/read-all", s.handleMarkAllConversationsRead)
 			priv.Post("/chat/conversations/{id}/reply", s.handleReplyConversation)
+			priv.Post("/chat/conversations/{id}/ai-pause", s.handlePauseConversationAI)
 			priv.Post("/chat/sync", s.handleStartChatSync)
 			priv.Get("/chat/sync/status", s.handleChatSyncStatus)
 			priv.Post("/chat/sync/cancel", s.handleCancelChatSync)
@@ -386,6 +434,7 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/conversations/{id}/messages", s.handleListConversationMessages)
 			priv.Post("/conversations/{id}/read", s.handleMarkConversationRead)
 			priv.Post("/conversations/{id}/reply", s.handleReplyConversation)
+			priv.Post("/conversations/{id}/ai-pause", s.handlePauseConversationAI)
 
 			// Media, Xianyu Helpers, AI & Market Search
 			priv.Post("/media/upload", s.handleMediaUpload)
@@ -490,10 +539,12 @@ func decodeJSON(r *http.Request, dst any) error {
 	if err != nil {
 		return err
 	}
-	if len(strings.TrimSpace(string(body))) == 0 {
+	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
 	}
-	return json.Unmarshal(body, dst)
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	return dec.Decode(dst)
 }
 
 func parsePathInt64(r *http.Request, key string) (int64, error) {
@@ -551,7 +602,7 @@ func actorFromRequest(r *http.Request) string {
 
 func (s *Server) getAccountCookie(ctx context.Context, accountID int64) (string, error) {
 	var cookie string
-	err := s.Store.DB.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE id = ?`, accountID).Scan(&cookie)
+	err := s.Store.Reader().QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE id = ?`, accountID).Scan(&cookie)
 	if err != nil {
 		return "", fmt.Errorf("账号不存在")
 	}

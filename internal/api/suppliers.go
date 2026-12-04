@@ -381,3 +381,69 @@ func (s *Server) handleSupplierProduct(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, prod)
 }
+
+func (s *Server) handleSupplierOrders(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的供货商 ID")
+		return
+	}
+	limit := parseQueryInt(r, "limit", 100)
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	sup, err := s.loadSupplierRow(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "供货商不存在")
+		return
+	}
+	adp, err := suppliers.BuildAdapter(sup, s.SupplierOpts...)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	hist, ok := adp.(suppliers.OrderHistoryProvider)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "该供货商适配器不支持订单历史查询")
+		return
+	}
+	orders, err := hist.ListOrders(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"orders": orders,
+	})
+}
+
+func (s *Server) handleReconcileSupplierOrders(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的供货商 ID")
+		return
+	}
+	var body struct {
+		FXRate *float64 `json:"fx_rate"`
+	}
+	_ = decodeJSON(r, &body)
+
+	ctx := r.Context()
+	sup, err := s.loadSupplierRow(ctx, id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "供货商不存在")
+		return
+	}
+	fxOverride := 0.0
+	if body.FXRate != nil && *body.FXRate > 0 {
+		fxOverride = *body.FXRate
+	}
+	res, err := suppliers.ReconcileSupplierOrders(ctx, s.Store, sup, fxOverride, s.SupplierOpts...)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "supplier.reconcile", fmt.Sprintf("供货商 #%d (%s) 对账订单 %d 笔，更新商品成本 %d 个", sup.ID, sup.Name, res.OrdersReconciled, res.ProductsUpdated))
+	writeJSON(w, http.StatusOK, res)
+}

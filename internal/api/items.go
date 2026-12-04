@@ -439,3 +439,287 @@ func (s *Server) handleBindItem(w http.ResponseWriter, r *http.Request) {
 		"product_id": body.ProductID,
 	})
 }
+
+// --------------------------------------------------------------------------- Multi-Spec SKU Mappings (/api/spec-mappings)
+
+type specMappingDTO struct {
+	ID              int64  `json:"id"`
+	AccountID       int64  `json:"account_id"`
+	AccountNickname string `json:"account_nickname,omitempty"`
+	PlatformItemID  string `json:"platform_item_id"`
+	ItemTitle       string `json:"item_title,omitempty"`
+	SpecKeyword     string `json:"spec_keyword"`
+	ProductID       int64  `json:"product_id"`
+	ProductName     string `json:"product_name,omitempty"`
+	SKUCode         string `json:"sku_code,omitempty"`
+	Priority        int    `json:"priority"`
+	Enabled         bool   `json:"enabled"`
+	CreatedAt       string `json:"created_at"`
+}
+
+const specMappingSelectSQL = `
+	SELECT m.id, m.account_id, COALESCE(a.nickname, ''), m.platform_item_id,
+	       COALESCE((
+	           SELECT pi.title FROM platform_items pi
+	           WHERE pi.item_id = m.platform_item_id AND m.platform_item_id != ''
+	           ORDER BY CASE WHEN pi.account_id = m.account_id THEN 0 ELSE 1 END, pi.id DESC
+	           LIMIT 1
+	       ), ''),
+	       m.spec_keyword, m.product_id, COALESCE(p.name, ''), COALESCE(p.sku_code, ''),
+	       m.priority, m.enabled, m.created_at
+	FROM product_spec_mappings m
+	LEFT JOIN accounts a ON a.id = m.account_id
+	LEFT JOIN products p ON p.id = m.product_id
+`
+
+func scanSpecMappingDTO(sc rowScanner) (specMappingDTO, error) {
+	var (
+		d          specMappingDTO
+		enabledInt int
+	)
+	err := sc.Scan(
+		&d.ID, &d.AccountID, &d.AccountNickname, &d.PlatformItemID, &d.ItemTitle,
+		&d.SpecKeyword, &d.ProductID, &d.ProductName, &d.SKUCode,
+		&d.Priority, &enabledInt, &d.CreatedAt,
+	)
+	d.Enabled = enabledInt != 0
+	return d, err
+}
+
+func (s *Server) handleListSpecMappings(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	accID := parseQueryInt64Ptr(r, "account_id")
+	prodID := parseQueryInt64Ptr(r, "product_id")
+	enabled := parseQueryBoolPtr(r, "enabled")
+	itemID := strings.TrimSpace(r.URL.Query().Get("platform_item_id"))
+	if itemID == "" {
+		itemID = strings.TrimSpace(r.URL.Query().Get("item_id"))
+	}
+
+	conds := []string{"1=1"}
+	args := []any{}
+	if accID != nil {
+		conds = append(conds, "m.account_id = ?")
+		args = append(args, *accID)
+	}
+	if prodID != nil {
+		conds = append(conds, "m.product_id = ?")
+		args = append(args, *prodID)
+	}
+	if itemID != "" {
+		conds = append(conds, "m.platform_item_id = ?")
+		args = append(args, itemID)
+	}
+	if enabled != nil {
+		conds = append(conds, "m.enabled = ?")
+		args = append(args, boolToInt(*enabled))
+	}
+
+	rows, err := s.Store.Reader().QueryContext(ctx, specMappingSelectSQL+`
+		WHERE `+strings.Join(conds, " AND ")+`
+		ORDER BY m.priority DESC, LENGTH(TRIM(m.spec_keyword)) DESC, m.id DESC
+	`, args...)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	out := []specMappingDTO{}
+	for rows.Next() {
+		if d, scanErr := scanSpecMappingDTO(rows); scanErr == nil {
+			out = append(out, d)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCreateSpecMapping(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AccountID      *int64 `json:"account_id"`
+		PlatformItemID string `json:"platform_item_id"`
+		ItemID         string `json:"item_id"`
+		SpecKeyword    string `json:"spec_keyword"`
+		ProductID      int64  `json:"product_id"`
+		Priority       int    `json:"priority"`
+		Enabled        *bool  `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	kw := strings.TrimSpace(body.SpecKeyword)
+	if kw == "" {
+		writeError(w, http.StatusBadRequest, "spec_keyword 不能为空")
+		return
+	}
+	if body.ProductID <= 0 {
+		writeError(w, http.StatusBadRequest, "product_id 必填")
+		return
+	}
+
+	ctx := r.Context()
+	var exists int
+	if err := s.Store.Reader().QueryRowContext(ctx, `SELECT 1 FROM products WHERE id = ?`, body.ProductID).Scan(&exists); err != nil {
+		writeError(w, http.StatusNotFound, "目标发货商品不存在")
+		return
+	}
+
+	var accID int64
+	if body.AccountID != nil && *body.AccountID > 0 {
+		accID = *body.AccountID
+	}
+	platformItemID := strings.TrimSpace(body.PlatformItemID)
+	if platformItemID == "" {
+		platformItemID = strings.TrimSpace(body.ItemID)
+	}
+	enabled := true
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	}
+	nowStr := db.FormatUTCTime(db.NowUTC())
+
+	res, err := s.Store.DB.ExecContext(ctx, `
+		INSERT INTO product_spec_mappings (account_id, platform_item_id, spec_keyword, product_id, priority, enabled, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, accID, platformItemID, kw, body.ProductID, body.Priority, boolToInt(enabled), nowStr)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	id, _ := res.LastInsertId()
+	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "spec_mapping.create",
+		fmt.Sprintf("创建规格映射 #%d (%s -> 商品 #%d)", id, kw, body.ProductID))
+
+	d, err := scanSpecMappingDTO(s.Store.DB.QueryRowContext(ctx, specMappingSelectSQL+` WHERE m.id = ?`, id))
+	if err != nil {
+		writeJSON(w, http.StatusOK, specMappingDTO{
+			ID:             id,
+			AccountID:      accID,
+			PlatformItemID: platformItemID,
+			SpecKeyword:    kw,
+			ProductID:      body.ProductID,
+			Priority:       body.Priority,
+			Enabled:        enabled,
+			CreatedAt:      nowStr,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) handleUpdateSpecMapping(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的规格映射 ID")
+		return
+	}
+	var body struct {
+		AccountID      *int64  `json:"account_id"`
+		PlatformItemID *string `json:"platform_item_id"`
+		ItemID         *string `json:"item_id"`
+		SpecKeyword    *string `json:"spec_keyword"`
+		ProductID      *int64  `json:"product_id"`
+		Priority       *int    `json:"priority"`
+		Enabled        *bool   `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	ctx := r.Context()
+	cur, err := scanSpecMappingDTO(s.Store.DB.QueryRowContext(ctx, specMappingSelectSQL+` WHERE m.id = ?`, id))
+	if err == sql.ErrNoRows {
+		writeError(w, http.StatusNotFound, "规格映射规则不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	accID := cur.AccountID
+	if body.AccountID != nil {
+		if *body.AccountID > 0 {
+			accID = *body.AccountID
+		} else {
+			accID = 0
+		}
+	}
+	platformItemID := cur.PlatformItemID
+	if body.PlatformItemID != nil {
+		platformItemID = strings.TrimSpace(*body.PlatformItemID)
+	} else if body.ItemID != nil {
+		platformItemID = strings.TrimSpace(*body.ItemID)
+	}
+	kw := cur.SpecKeyword
+	if body.SpecKeyword != nil {
+		kw = strings.TrimSpace(*body.SpecKeyword)
+	}
+	if kw == "" {
+		writeError(w, http.StatusBadRequest, "spec_keyword 不能为空")
+		return
+	}
+	prodID := cur.ProductID
+	if body.ProductID != nil {
+		prodID = *body.ProductID
+	}
+	if prodID <= 0 {
+		writeError(w, http.StatusBadRequest, "product_id 必填")
+		return
+	}
+	if prodID != cur.ProductID {
+		var exists int
+		if err := s.Store.Reader().QueryRowContext(ctx, `SELECT 1 FROM products WHERE id = ?`, prodID).Scan(&exists); err != nil {
+			writeError(w, http.StatusNotFound, "目标发货商品不存在")
+			return
+		}
+	}
+	priority := cur.Priority
+	if body.Priority != nil {
+		priority = *body.Priority
+	}
+	enabled := cur.Enabled
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	}
+
+	if _, err := s.Store.DB.ExecContext(ctx, `
+		UPDATE product_spec_mappings
+		SET account_id = ?, platform_item_id = ?, spec_keyword = ?, product_id = ?, priority = ?, enabled = ?
+		WHERE id = ?
+	`, accID, platformItemID, kw, prodID, priority, boolToInt(enabled), id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "spec_mapping.update",
+		fmt.Sprintf("更新规格映射 #%d (%s -> 商品 #%d)", id, kw, prodID))
+
+	updated, err := scanSpecMappingDTO(s.Store.DB.QueryRowContext(ctx, specMappingSelectSQL+` WHERE m.id = ?`, id))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteSpecMapping(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的规格映射 ID")
+		return
+	}
+	ctx := r.Context()
+	res, err := s.Store.DB.ExecContext(ctx, `DELETE FROM product_spec_mappings WHERE id = ?`, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeError(w, http.StatusNotFound, "规格映射规则不存在")
+		return
+	}
+	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "spec_mapping.delete", fmt.Sprintf("删除规格映射 #%d", id))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

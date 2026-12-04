@@ -30,10 +30,15 @@ const (
 
 var chatMediaAllowedDomains = []string{
 	"alicdn.com",
+	"alicdn.net",
 	"goofish.com",
+	"dingtalk.com",
 	"tbcdn.cn",
+	"taobaocdn.com",
 	"taobao.com",
+	"alibaba.com",
 	"aliyuncs.com",
+	"mmcdn.cn",
 	"mmstat.com",
 }
 
@@ -41,6 +46,9 @@ func validateChatMediaURL(raw string) (*url.URL, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, errors.New("缺少媒体链接")
+	}
+	if strings.HasPrefix(s, "//") {
+		s = "https:" + s
 	}
 	u, err := url.Parse(s)
 	if err != nil {
@@ -151,11 +159,18 @@ func fetchChatMedia(ctx context.Context, target *url.URL) ([]byte, string, error
 	return data, ct, nil
 }
 
-func isAMRAudio(data []byte, rawPath string) bool {
+func needsAudioTranscode(data []byte, rawPath, contentType string) bool {
 	if bytes.HasPrefix(data, []byte("#!AMR")) {
 		return true
 	}
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(rawPath)), ".amr")
+	lowerPath := strings.ToLower(strings.TrimSpace(rawPath))
+	for _, ext := range []string{".amr", ".3gp", ".3gpp", ".spx"} {
+		if strings.HasSuffix(lowerPath, ext) {
+			return true
+		}
+	}
+	lowerCT := strings.ToLower(strings.TrimSpace(contentType))
+	return strings.HasPrefix(lowerCT, "audio/amr") || strings.HasPrefix(lowerCT, "audio/3gpp")
 }
 
 func transcodeToWAV16k(ctx context.Context, input []byte) ([]byte, error) {
@@ -207,7 +222,7 @@ func (s *Server) handleChatMediaProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Cache-Control", "private, max-age=86400")
-	if isAMRAudio(data, target.Path) {
+	if needsAudioTranscode(data, target.Path, contentType) {
 		wavBytes, tErr := transcodeToWAV16k(r.Context(), data)
 		if tErr != nil {
 			writeError(w, http.StatusBadGateway, tErr.Error())

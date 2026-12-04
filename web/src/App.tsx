@@ -6,20 +6,60 @@ import { toast } from 'sonner'
 import { apiClient, setCsrf } from '@/lib/api'
 import { errorMessage } from '@/lib/utils'
 import { AppShell } from '@/layouts/AppShell'
-import { LoginPage } from '@/pages/auth/LoginPage'
-import { DashboardPage } from '@/pages/dashboard/DashboardPage'
-import { QuickStartPage } from '@/pages/quickstart/QuickStartPage'
-import { ItemsPage } from '@/pages/items/ItemsPage'
-import { ProductCardsPage } from '@/pages/cards/ProductCardsPage'
-import { PublishPage } from '@/pages/publish/PublishPage'
-import { OrdersPage } from '@/pages/orders/OrdersPage'
-import { ChatPage } from '@/pages/chat/ChatPage'
-import { AutoReplyPage } from '@/pages/chat/AutoReplyPage'
-import { ChannelsPage } from '@/pages/channels/ChannelsPage'
-import { DeliveryPage } from '@/pages/delivery/DeliveryPage'
-import { AccountsPage } from '@/pages/accounts/AccountsPage'
-import { SettingsPage } from '@/pages/settings/SettingsPage'
-import { RedeemPage } from '@/pages/redeem/RedeemPage'
+
+const LoginPage = React.lazy(() =>
+  import('@/pages/auth/LoginPage').then((m) => ({ default: m.LoginPage }))
+)
+const DashboardPage = React.lazy(() =>
+  import('@/pages/dashboard/DashboardPage').then((m) => ({ default: m.DashboardPage }))
+)
+const QuickStartPage = React.lazy(() =>
+  import('@/pages/quickstart/QuickStartPage').then((m) => ({ default: m.QuickStartPage }))
+)
+const ItemsPage = React.lazy(() =>
+  import('@/pages/items/ItemsPage').then((m) => ({ default: m.ItemsPage }))
+)
+const ProductCardsPage = React.lazy(() =>
+  import('@/pages/cards/ProductCardsPage').then((m) => ({ default: m.ProductCardsPage }))
+)
+const PublishPage = React.lazy(() =>
+  import('@/pages/publish/PublishPage').then((m) => ({ default: m.PublishPage }))
+)
+const OrdersPage = React.lazy(() =>
+  import('@/pages/orders/OrdersPage').then((m) => ({ default: m.OrdersPage }))
+)
+const ChatPage = React.lazy(() =>
+  import('@/pages/chat/ChatPage').then((m) => ({ default: m.ChatPage }))
+)
+const AutoReplyPage = React.lazy(() =>
+  import('@/pages/chat/AutoReplyPage').then((m) => ({ default: m.AutoReplyPage }))
+)
+const ChannelsPage = React.lazy(() =>
+  import('@/pages/channels/ChannelsPage').then((m) => ({ default: m.ChannelsPage }))
+)
+const DeliveryPage = React.lazy(() =>
+  import('@/pages/delivery/DeliveryPage').then((m) => ({ default: m.DeliveryPage }))
+)
+const AccountsPage = React.lazy(() =>
+  import('@/pages/accounts/AccountsPage').then((m) => ({ default: m.AccountsPage }))
+)
+const SettingsPage = React.lazy(() =>
+  import('@/pages/settings/SettingsPage').then((m) => ({ default: m.SettingsPage }))
+)
+const RedeemPage = React.lazy(() =>
+  import('@/pages/redeem/RedeemPage').then((m) => ({ default: m.RedeemPage }))
+)
+
+function PageFallback() {
+  return (
+    <div className="flex min-h-[40vh] w-full items-center justify-center text-muted-foreground">
+      <div className="flex items-center gap-2 text-sm">
+        <Loader2 className="size-4 animate-spin text-primary" />
+        页面加载中…
+      </div>
+    </div>
+  )
+}
 
 function ProtectedLayout() {
   const qc = useQueryClient()
@@ -152,32 +192,35 @@ function LoginRoute() {
 export default function App() {
   return (
     <BrowserRouter>
-      <Routes>
-        {/* Public unauthenticated routes */}
-        <Route path="/redeem" element={<RedeemPage />} />
-        <Route path="/login" element={<LoginRoute />} />
+      <React.Suspense fallback={<PageFallback />}>
+        <Routes>
+          {/* Public unauthenticated routes */}
+          <Route path="/redeem" element={<RedeemPage />} />
+          <Route path="/login" element={<LoginRoute />} />
 
-        {/* Protected Admin Console */}
-        <Route element={<ProtectedLayout />}>
-          <Route index element={<Navigate to="/dashboard" replace />} />
-          <Route path="/quickstart" element={<QuickStartPage />} />
-          <Route path="/dashboard" element={<DashboardPage />} />
-          <Route path="/items" element={<ItemsPage />} />
-          <Route path="/cards" element={<ProductCardsPage />} />
-          <Route path="/publish" element={<PublishPage />} />
-          <Route path="/orders" element={<OrdersPage />} />
-          <Route path="/chat" element={<ChatPage />} />
-          <Route path="/autoreply" element={<AutoReplyPage />} />
-          <Route path="/rules" element={<AutoReplyPage />} />
-          <Route path="/channels" element={<ChannelsPage />} />
-          <Route path="/hub" element={<ChannelsPage />} />
-          <Route path="/delivery" element={<DeliveryPage />} />
-          <Route path="/delivery/:tab" element={<DeliveryPage />} />
-          <Route path="/accounts" element={<AccountsPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="*" element={<Navigate to="/dashboard" replace />} />
-        </Route>
-      </Routes>
+          {/* Protected Admin Console */}
+          <Route element={<ProtectedLayout />}>
+            <Route index element={<Navigate to="/dashboard" replace />} />
+            <Route path="/overview" element={<Navigate to="/dashboard" replace />} />
+            <Route path="/quickstart" element={<QuickStartPage />} />
+            <Route path="/dashboard" element={<DashboardPage />} />
+            <Route path="/items" element={<ItemsPage />} />
+            <Route path="/cards" element={<ProductCardsPage />} />
+            <Route path="/publish" element={<PublishPage />} />
+            <Route path="/orders" element={<OrdersPage />} />
+            <Route path="/chat" element={<ChatPage />} />
+            <Route path="/autoreply" element={<AutoReplyPage />} />
+            <Route path="/rules" element={<AutoReplyPage />} />
+            <Route path="/channels" element={<ChannelsPage />} />
+            <Route path="/hub" element={<ChannelsPage />} />
+            <Route path="/delivery" element={<DeliveryPage />} />
+            <Route path="/delivery/:tab" element={<DeliveryPage />} />
+            <Route path="/accounts" element={<AccountsPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="*" element={<Navigate to="/dashboard" replace />} />
+          </Route>
+        </Routes>
+      </React.Suspense>
     </BrowserRouter>
   )
 }

@@ -57,7 +57,8 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 		shippedAt      sql.NullString
 		completedAt    sql.NullString
 	)
-	err := store.DB.QueryRowContext(ctx, `
+	rdb := store.Reader()
+	err := rdb.QueryRowContext(ctx, `
 		SELECT order_no, channel, account_id, product_id, buyer_nick, buyer_id,
 		       item_title, conversation_id, amount, status, paid_at, shipped_at, completed_at
 		FROM orders WHERE id = ?
@@ -76,7 +77,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 	productDesc := ""
 	if productID.Valid {
 		var wt, desc sql.NullString
-		_ = store.DB.QueryRowContext(ctx, `SELECT warranty_type, description FROM products WHERE id = ?`, productID.Int64).Scan(&wt, &desc)
+		_ = rdb.QueryRowContext(ctx, `SELECT warranty_type, description FROM products WHERE id = ?`, productID.Int64).Scan(&wt, &desc)
 		if wt.Valid && strings.TrimSpace(wt.String) != "" {
 			warrantyType = wt.String
 		}
@@ -92,7 +93,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 		deliveredContent string
 		fulfillUpdatedAt sql.NullString
 	)
-	err = store.DB.QueryRowContext(ctx, `
+	err = rdb.QueryRowContext(ctx, `
 		SELECT status, mode, external_order_id, delivered_content, updated_at
 		FROM fulfillments WHERE order_id = ?
 	`, orderID).Scan(&fulfillmentState, &fulfillmentMode, &externalOrderID, &deliveredContent, &fulfillUpdatedAt)
@@ -104,7 +105,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 
 	// Fetch stock SHA-256 proof if inventory was consumed for this order.
 	var stockHashes []string
-	hashRows, err := store.DB.QueryContext(ctx, `SELECT content_hash FROM inventory_items WHERE order_id = ? AND content_hash != ''`, orderID)
+	hashRows, err := rdb.QueryContext(ctx, `SELECT content_hash FROM inventory_items WHERE order_id = ? AND content_hash != ''`, orderID)
 	if err == nil {
 		defer hashRows.Close()
 		for hashRows.Next() {
@@ -118,7 +119,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 	// Fetch station-internal IM messages for this conversation.
 	var messages []types.EvidenceMessage
 	if strings.TrimSpace(conversationID) != "" {
-		msgRows, err := store.DB.QueryContext(ctx, `
+		msgRows, err := rdb.QueryContext(ctx, `
 			SELECT direction, COALESCE(NULLIF(sender_nick,''), NULLIF(buyer_name,''), sender_id, ''), content, created_at
 			FROM messages
 			WHERE account_id = ? AND conversation_id = ?

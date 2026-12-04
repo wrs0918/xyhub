@@ -65,7 +65,7 @@ func (w *Watchdog) RunOnce(ctx context.Context) (*RunReport, error) {
 		return nil, fmt.Errorf("watchdog store is nil")
 	}
 
-	rows, err := w.Store.DB.QueryContext(ctx, `
+	rows, err := w.Store.Reader().QueryContext(ctx, `
 		SELECT id, sku_code, name, default_price_cny, supplier_id, upstream_sku,
 		       margin_guard, min_profit_cny, max_cost_cny, auto_downshelf_on_oos
 		FROM products
@@ -108,13 +108,21 @@ func (w *Watchdog) RunOnce(ctx context.Context) (*RunReport, error) {
 	}
 
 	report := &RunReport{Results: make([]ProductProbeResult, 0, len(products))}
+	supCache := make(map[int64]*db.Supplier, 4)
 
 	for _, prod := range products {
 		if prod.SupplierID == nil {
 			continue
 		}
-		sup, err := w.loadSupplier(ctx, *prod.SupplierID)
-		if err != nil || !sup.Enabled {
+		sup, cached := supCache[*prod.SupplierID]
+		if !cached {
+			var sErr error
+			sup, sErr = w.loadSupplier(ctx, *prod.SupplierID)
+			if sErr == nil {
+				supCache[*prod.SupplierID] = sup
+			}
+		}
+		if sup == nil || !sup.Enabled {
 			continue
 		}
 		adapter, err := suppliers.BuildAdapter(sup, w.SupplierOpts...)
@@ -221,7 +229,7 @@ func (w *Watchdog) RunOnce(ctx context.Context) (*RunReport, error) {
 
 func (w *Watchdog) loadSupplier(ctx context.Context, id int64) (*db.Supplier, error) {
 	var s db.Supplier
-	err := w.Store.DB.QueryRowContext(ctx, `
+	err := w.Store.Reader().QueryRowContext(ctx, `
 		SELECT id, name, adapter, base_url, api_key, config_json, enabled
 		FROM suppliers WHERE id = ?
 	`, id).Scan(&s.ID, &s.Name, &s.Adapter, &s.BaseURL, &s.APIKey, &s.ConfigJSON, &s.Enabled)
@@ -232,7 +240,7 @@ func (w *Watchdog) loadSupplier(ctx context.Context, id int64) (*db.Supplier, er
 }
 
 func (w *Watchdog) loadOnlineBoundItems(ctx context.Context, productID int64) ([]db.PlatformItem, error) {
-	rows, err := w.Store.DB.QueryContext(ctx, `
+	rows, err := w.Store.Reader().QueryContext(ctx, `
 		SELECT id, account_id, product_id, item_id, title, price_cny, quantity, status
 		FROM platform_items
 		WHERE product_id = ? AND LOWER(status) = 'online'

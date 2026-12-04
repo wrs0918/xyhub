@@ -2,10 +2,14 @@ package suppliers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 
+	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/security"
 	"github.com/wrs0918/xyhub/internal/types"
 )
@@ -51,6 +55,11 @@ func (a *GenericHTTPAdapter) currency() string {
 	return "CNY"
 }
 
+// Currency returns the configured uppercase currency code (default "CNY").
+func (a *GenericHTTPAdapter) Currency() string {
+	return a.currency()
+}
+
 func (a *GenericHTTPAdapter) fx() float64 {
 	if f, ok := ToFloat(a.ctx.Config["fx"]); ok && f > 0 {
 		return f
@@ -58,14 +67,27 @@ func (a *GenericHTTPAdapter) fx() float64 {
 	return 1.0
 }
 
+// FXRate returns the configured FX rate to CNY (default 1.0).
+func (a *GenericHTTPAdapter) FXRate() float64 {
+	return a.fx()
+}
+
+// ConvertToCNY converts an amount in currency to CNY using fxRate (for non-CNY currencies).
+func ConvertToCNY(amount float64, currency string, fxRate float64) float64 {
+	if strings.EqualFold(strings.TrimSpace(currency), "CNY") {
+		return Round2(amount)
+	}
+	if fxRate <= 0 {
+		fxRate = 7.1
+	}
+	return Round2(amount * fxRate)
+}
+
 func (a *GenericHTTPAdapter) toCNY(amount *float64) *float64 {
 	if amount == nil {
 		return nil
 	}
-	if a.currency() == "CNY" {
-		return floatPtr(Round2(*amount))
-	}
-	return floatPtr(Round2(*amount * a.fx()))
+	return floatPtr(ConvertToCNY(*amount, a.currency(), a.fx()))
 }
 
 func (a *GenericHTTPAdapter) buildURL(path string) (string, error) {
@@ -639,4 +661,217 @@ func (a *GenericHTTPAdapter) LookupOrder(ctx context.Context, upstreamOrderID st
 		result.UpstreamOrderID = strings.TrimSpace(upstreamOrderID)
 	}
 	return result, nil
+}
+
+// UpstreamOrder represents a single historical or manually placed order fetched
+// from an upstream supplier's orders/history endpoint.
+type UpstreamOrder struct {
+	UpstreamOrderID string   `json:"upstream_order_id"`
+	SKU             string   `json:"sku"`
+	ProductName     string   `json:"product_name"`
+	Quantity        int      `json:"quantity"`
+	Cost            *float64 `json:"cost,omitempty"`
+	Currency        string   `json:"currency"`
+	CostCNY         *float64 `json:"cost_cny,omitempty"`
+	Status          string   `json:"status"`
+	CreatedAt       string   `json:"created_at,omitempty"`
+}
+
+// OrderHistoryProvider is an optional interface implemented by supplier adapters
+// that support listing historical/manual upstream orders for cost reconciliation.
+type OrderHistoryProvider interface {
+	ListOrders(ctx context.Context, limit int) ([]UpstreamOrder, error)
+}
+
+func firstDotVal(item any, primary string, fallbacks ...string) any {
+	if strings.TrimSpace(primary) != "" {
+		if v := DotGet(item, primary); v != nil {
+			return v
+		}
+	}
+	for _, fb := range fallbacks {
+		if v := DotGet(item, fb); v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func (a *GenericHTTPAdapter) mapUpstreamOrder(item any, fieldsCfg map[string]any, costPathHint string) UpstreamOrder {
+	fieldStr := func(key string) string {
+		if fieldsCfg == nil {
+			return ""
+		}
+		return strings.TrimSpace(ContentToText(fieldsCfg[key]))
+	}
+
+	oid := ContentToText(firstDotVal(item, fieldStr("order_id"), "orderId", "id", "order_id", "orderNo"))
+	sku := ContentToText(firstDotVal(item, fieldStr("sku"), "productId", "product_id", "sku", "product.id"))
+	prodName := ContentToText(firstDotVal(item, fieldStr("product_name"), "productName", "product_name", "product.name", "name", "title"))
+	status := strings.ToLower(ContentToText(firstDotVal(item, fieldStr("status"), "status", "state")))
+	createdAt := ContentToText(firstDotVal(item, fieldStr("created_at"), "createdAt", "created_at", "date", "timestamp"))
+
+	qty := 1
+	if q, ok := ToFloat(firstDotVal(item, fieldStr("quantity"), "quantity", "qty")); ok && int(q) > 0 {
+		qty = int(q)
+	}
+
+	costField := fieldStr("cost")
+	if costField == "" {
+		costField = strings.TrimSpace(costPathHint)
+	}
+	var costPtr *float64
+	if c, ok := ToFloat(firstDotVal(item, costField, "totalAmount", "amount", "total", "cost", "price", "totalPrice")); ok && c >= 0 {
+		costPtr = floatPtr(c)
+	}
+
+	curr := a.currency()
+	if itemCurr := strings.ToUpper(ContentToText(firstDotVal(item, fieldStr("currency"), "currency"))); itemCurr != "" {
+		curr = itemCurr
+	}
+
+	var costCNY *float64
+	if costPtr != nil {
+		costCNY = floatPtr(ConvertToCNY(*costPtr, curr, a.fx()))
+	}
+
+	return UpstreamOrder{
+		UpstreamOrderID: oid,
+		SKU:             sku,
+		ProductName:     prodName,
+		Quantity:        qty,
+		Cost:            costPtr,
+		Currency:        curr,
+		CostCNY:         costCNY,
+		Status:          status,
+		CreatedAt:       createdAt,
+	}
+}
+
+// ListOrders fetches recent orders from the supplier's order history endpoint.
+// It uses config section "order_history" (or "orders"), falling back to GET on
+// "order.path" (e.g. "/orders" for Prodseller-compatible APIs).
+func (a *GenericHTTPAdapter) ListOrders(ctx context.Context, limit int) ([]UpstreamOrder, error) {
+	sec := a.section("order_history")
+	if len(sec) == 0 {
+		sec = a.section("orders")
+	}
+	reqSec := make(map[string]any, len(sec)+2)
+	for k, v := range sec {
+		reqSec[k] = v
+	}
+	orderSec := a.section("order")
+	if strings.TrimSpace(ContentToText(reqSec["path"])) == "" {
+		orderPath := strings.TrimSpace(ContentToText(orderSec["path"]))
+		if orderPath == "" {
+			return nil, &types.SupplierError{Code: "unsupported", Message: "该供货商未配置订单历史接口 (order_history.path)"}
+		}
+		reqSec["path"] = orderPath
+		reqSec["method"] = "GET"
+		delete(reqSec, "body")
+	}
+	if strings.TrimSpace(ContentToText(reqSec["method"])) == "" {
+		reqSec["method"] = "GET"
+	}
+
+	vars := map[string]any{"api_key": a.ctx.APIKey}
+	if limit > 0 {
+		vars["limit"] = limit
+	}
+	res, err := a.call(ctx, reqSec, vars, "GET", nil, false)
+	if err != nil {
+		return nil, err
+	}
+	if res.Status == 401 || res.Status == 403 {
+		return nil, &types.SupplierError{Code: "auth_failed", StatusCode: res.Status, Message: fmt.Sprintf("鉴权失败（HTTP %d）", res.Status)}
+	}
+	if res.Status == 404 || res.Status == 405 {
+		return nil, &types.SupplierError{Code: "unsupported", StatusCode: res.Status, Message: fmt.Sprintf("供货商不支持订单列表查询（HTTP %d）", res.Status)}
+	}
+	if res.Status >= 400 {
+		return nil, &types.SupplierError{
+			Code:       "lookup_failed",
+			StatusCode: res.Status,
+			Message:    strings.TrimSpace(fmt.Sprintf("拉取上游订单历史失败: HTTP %d %s", res.Status, errorDetail(res, a.ctx.Secrets()))),
+		}
+	}
+
+	var raw any
+	itemsPath := strings.TrimSpace(ContentToText(reqSec["items_path"]))
+	if itemsPath != "" {
+		raw = DotGet(res.Data, itemsPath)
+	}
+	if raw == nil {
+		if arr, ok := res.Data.([]any); ok {
+			raw = arr
+		} else {
+			for _, cand := range []string{"orders", "data.orders", "data.items", "items", "data", "results"} {
+				if v := DotGet(res.Data, cand); v != nil {
+					if _, isArr := v.([]any); isArr {
+						raw = v
+						break
+					}
+				}
+			}
+		}
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, &types.SupplierError{Code: "lookup_failed", Message: "订单历史响应中未找到订单数组，请检查 order_history.items_path"}
+	}
+
+	fields, _ := reqSec["fields"].(map[string]any)
+	costPathHint := ContentToText(orderSec["cost_path"])
+	out := make([]UpstreamOrder, 0, len(arr))
+	for _, item := range arr {
+		if _, isMap := item.(map[string]any); !isMap {
+			continue
+		}
+		uo := a.mapUpstreamOrder(item, fields, costPathHint)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		out = append(out, uo)
+	}
+	return out, nil
+}
+
+// MakeSubIdempotencyKey derives a distinct, deterministic upstream idempotency key
+// (`xy-{order_no}-{subIndex}`) for multi-quantity sub-fulfillment items (<=100 chars).
+func MakeSubIdempotencyKey(orderNo string, subIndex int) string {
+	if subIndex <= 0 {
+		return MakeIdempotencyKey(orderNo)
+	}
+	suffix := "-" + strconv.Itoa(subIndex)
+	key := "xy-" + orderNo + suffix
+	if len(key) <= 100 {
+		return key
+	}
+	sum := sha256.Sum256([]byte(orderNo))
+	return "xy-" + hex.EncodeToString(sum[:])[:40] + suffix
+}
+
+// SupportsNativeBatchQuantity returns true when a product's supplier_params_json or
+// supplier config explicitly enables single-call native batch quantity purchasing.
+// By default (false), multi-quantity orders execute 1..qty sub-fulfillments with
+// per-item idempotency keys (`xy-{order_no}-{i}`) and partial-retry persistence.
+func SupportsNativeBatchQuantity(supplier *db.Supplier, product *db.Product) bool {
+	if product != nil {
+		params := ParseJSONMap(product.SupplierParamsJSON)
+		if boolFromAny(params["batch_quantity"]) || boolFromAny(params["native_batch"]) || boolFromAny(params["supports_batch_quantity"]) {
+			return true
+		}
+	}
+	if supplier != nil {
+		cfg := ParseJSONMap(supplier.ConfigJSON)
+		if boolFromAny(cfg["batch_quantity"]) || boolFromAny(cfg["native_batch"]) {
+			return true
+		}
+		if orderSec, ok := cfg["order"].(map[string]any); ok {
+			if boolFromAny(orderSec["batch_quantity"]) || boolFromAny(orderSec["native_batch"]) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -133,29 +133,35 @@ func (s *Scheduler) spawnLoop(ctx context.Context, interval time.Duration, fn fu
 	}()
 }
 
-func (s *Scheduler) pollOrdersTick(ctx context.Context) {
-	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
+type activeAccountRow struct {
+	id           int64
+	cookie       string
+	autoDelivery bool
+}
 
-	rows, err := s.Store.DB.QueryContext(ctx, `
+func (s *Scheduler) listActiveXianyuAccounts(ctx context.Context) []activeAccountRow {
+	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT id, cookie, auto_delivery FROM accounts
 		WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''
 	`)
 	if err != nil {
-		return
+		return nil
 	}
-	type acctRow struct {
-		id           int64
-		cookie       string
-		autoDelivery bool
-	}
-	var accts []acctRow
+	defer rows.Close()
+	var accts []activeAccountRow
 	for rows.Next() {
-		var a acctRow
+		var a activeAccountRow
 		if rows.Scan(&a.id, &a.cookie, &a.autoDelivery) == nil {
 			accts = append(accts, a)
 		}
 	}
-	_ = rows.Close()
+	return accts
+}
+
+func (s *Scheduler) pollOrdersTick(ctx context.Context) {
+	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
+	accts := s.listActiveXianyuAccounts(ctx)
+	rdb := s.Store.Reader()
 
 	for _, a := range accts {
 		if s.RiskGuard != nil {
@@ -166,7 +172,7 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 
 		// Snapshot previously-known refunding order numbers so we only notify on newly-entered refunding state.
 		prevRefunding := make(map[string]bool)
-		if rRows, rErr := s.Store.DB.QueryContext(ctx, `
+		if rRows, rErr := rdb.QueryContext(ctx, `
 			SELECT order_no FROM orders WHERE account_id = ? AND LOWER(status) = 'refunding'
 		`, a.id); rErr == nil {
 			for rRows.Next() {
@@ -184,19 +190,26 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 		}
 
 		if s.NotifySvc != nil {
-			if nRows, nErr := s.Store.DB.QueryContext(ctx, `
+			if nRows, nErr := rdb.QueryContext(ctx, `
 				SELECT order_no, item_title, amount FROM orders
 				WHERE account_id = ? AND LOWER(status) = 'refunding'
 			`, a.id); nErr == nil {
+				type refundAlert struct {
+					ono, title string
+					amt        float64
+				}
+				var alerts []refundAlert
 				for nRows.Next() {
-					var ono, title string
-					var amt float64
-					if nRows.Scan(&ono, &title, &amt) == nil && ono != "" && !prevRefunding[ono] {
-						s.NotifySvc.Send(ctx, "order_refunding", "买家申请退款告警",
-							fmt.Sprintf("订单 `%s`（%s，¥%.2f）已进入退款中状态，请及时处理或导出举证包。", ono, title, amt), false)
+					var ra refundAlert
+					if nRows.Scan(&ra.ono, &ra.title, &ra.amt) == nil && ra.ono != "" && !prevRefunding[ra.ono] {
+						alerts = append(alerts, ra)
 					}
 				}
 				_ = nRows.Close()
+				for _, ra := range alerts {
+					s.NotifySvc.Send(ctx, "order_refunding", "买家申请退款告警",
+						fmt.Sprintf("订单 `%s`（%s，¥%.2f）已进入退款中状态，请及时处理或导出举证包。", ra.ono, ra.title, ra.amt), false)
+				}
 			}
 		}
 
@@ -215,7 +228,7 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 		if autoEnabled && a.autoDelivery && s.FulfillSvc != nil {
 			cutoff24h := db.FormatUTCTime(db.NowUTC().Add(-24 * time.Hour))
 			cutoff2m := db.FormatUTCTime(db.NowUTC().Add(-2 * time.Minute))
-			sRows, sErr := s.Store.DB.QueryContext(ctx, `
+			sRows, sErr := rdb.QueryContext(ctx, `
 				SELECT o.id, o.order_no
 				FROM orders o
 				LEFT JOIN fulfillments f ON f.order_id = o.id
@@ -254,53 +267,26 @@ func (s *Scheduler) syncChatsTick(ctx context.Context) {
 	if s.ConnMgr == nil {
 		return
 	}
-	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT id FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''
-	`)
-	if err != nil {
-		return
-	}
-	var ids []int64
-	for rows.Next() {
-		var accID int64
-		if rows.Scan(&accID) == nil {
-			ids = append(ids, accID)
-		}
-	}
-	_ = rows.Close()
-
-	for _, accID := range ids {
+	for _, a := range s.listActiveXianyuAccounts(ctx) {
 		if s.RiskGuard != nil {
-			if open, _ := s.RiskGuard.IsCircuitOpen(accID); open {
+			if open, _ := s.RiskGuard.IsCircuitOpen(a.id); open {
 				continue
 			}
 		}
-		if _, _, err := xianyu.SyncAccountChats(ctx, s.Store, s.ConnMgr, s.RiskGuard, accID, "incremental"); err != nil {
-			log.Printf("[scheduler] incremental chat sync account=%d error: %v", accID, err)
+		if _, _, err := xianyu.SyncAccountChats(ctx, s.Store, s.ConnMgr, s.RiskGuard, a.id, "incremental"); err != nil {
+			log.Printf("[scheduler] incremental chat sync account=%d error: %v", a.id, err)
 		}
 	}
 }
 
 func (s *Scheduler) syncItemsTick(ctx context.Context) {
-	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT id FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''
-	`)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var accID int64
-		if rows.Scan(&accID) != nil {
-			continue
-		}
+	for _, a := range s.listActiveXianyuAccounts(ctx) {
 		if s.RiskGuard != nil {
-			if open, _ := s.RiskGuard.IsCircuitOpen(accID); open {
+			if open, _ := s.RiskGuard.IsCircuitOpen(a.id); open {
 				continue
 			}
 		}
-		_, _ = xianyu.SyncAccountItems(ctx, s.Store, s.RiskGuard, accID, "all", 5, nil)
+		_, _ = xianyu.SyncAccountItems(ctx, s.Store, s.RiskGuard, a.id, "all", 5, nil)
 	}
 }
 
@@ -321,10 +307,11 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 	}
 
 	// 1. Auto-polish once per day around polish_hour (CST)
+	rdb := s.Store.Reader()
 	loc := time.FixedZone("CST", 8*3600)
 	nowCST := time.Now().In(loc)
 	if nowCST.Hour() == s.Cfg.PolishHour {
-		rows, err := s.Store.DB.QueryContext(ctx, `
+		rows, err := rdb.QueryContext(ctx, `
 			SELECT pi.account_id, a.cookie, pi.item_id
 			FROM platform_items pi
 			JOIN accounts a ON a.id = pi.account_id
@@ -334,24 +321,30 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 			LIMIT 10
 		`, db.FormatUTCTime(db.NowUTC().Add(-20*time.Hour)))
 		if err == nil {
-			defer rows.Close()
+			type polishTarget struct {
+				accID          int64
+				cookie, itemID string
+			}
+			var targets []polishTarget
 			for rows.Next() {
-				var accID int64
-				var cookie, itemID string
-				if rows.Scan(&accID, &cookie, &itemID) != nil {
-					continue
+				var t polishTarget
+				if rows.Scan(&t.accID, &t.cookie, &t.itemID) == nil {
+					targets = append(targets, t)
 				}
+			}
+			_ = rows.Close()
+			for _, t := range targets {
 				if s.RiskGuard != nil {
-					if err := s.RiskGuard.EnforceAccountRateLimit(ctx, accID, 2*time.Second); err != nil {
+					if err := s.RiskGuard.EnforceAccountRateLimit(ctx, t.accID, 2*time.Second); err != nil {
 						continue
 					}
 				}
-				res := xianyu.PolishItem(ctx, cookie, itemID, &xianyu.MTOPOptions{
-					OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
+				res := xianyu.PolishItem(ctx, t.cookie, t.itemID, &xianyu.MTOPOptions{
+					OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, t.accID),
 				})
 				if res.Success {
 					nowStr := db.FormatUTCTime(db.NowUTC())
-					_, _ = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?`, nowStr, nowStr, itemID, accID)
+					_, _ = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?`, nowStr, nowStr, t.itemID, t.accID)
 				}
 			}
 		}
@@ -362,7 +355,7 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 	if raw, found, _ := s.Store.GetSetting(ctx, "rate_default_text", ""); found && strings.TrimSpace(raw) != "" {
 		rateText = strings.TrimSpace(raw)
 	}
-	rateRows, err := s.Store.DB.QueryContext(ctx, `
+	rateRows, err := rdb.QueryContext(ctx, `
 		SELECT o.id, o.account_id, o.order_no, a.cookie
 		FROM orders o
 		JOIN accounts a ON a.id = o.account_id
@@ -373,19 +366,25 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 		LIMIT 5
 	`)
 	if err == nil {
-		defer rateRows.Close()
+		type rateTarget struct {
+			ordID, accID    int64
+			orderNo, cookie string
+		}
+		var targets []rateTarget
 		for rateRows.Next() {
-			var ordID, accID int64
-			var orderNo, cookie string
-			if rateRows.Scan(&ordID, &accID, &orderNo, &cookie) != nil {
-				continue
+			var t rateTarget
+			if rateRows.Scan(&t.ordID, &t.accID, &t.orderNo, &t.cookie) == nil {
+				targets = append(targets, t)
 			}
-			res := xianyu.RateOrder(ctx, cookie, orderNo, rateText, 5, &xianyu.MTOPOptions{
-				OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
+		}
+		_ = rateRows.Close()
+		for _, t := range targets {
+			res := xianyu.RateOrder(ctx, t.cookie, t.orderNo, rateText, 5, &xianyu.MTOPOptions{
+				OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, t.accID),
 			})
 			if res.Success {
 				nowStr := db.FormatUTCTime(db.NowUTC())
-				_, _ = s.Store.DB.ExecContext(ctx, `UPDATE orders SET rated_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, ordID)
+				_, _ = s.Store.DB.ExecContext(ctx, `UPDATE orders SET rated_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, t.ordID)
 			}
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/fulfillment"
 )
 
 const (
@@ -52,6 +53,7 @@ type OrderNode struct {
 	ItemID         string  `json:"item_id"`
 	ItemTitle      string  `json:"item_title"`
 	ItemImage      string  `json:"item_image"`
+	SKUSpec        string  `json:"sku_spec"`
 	AmountCNY      float64 `json:"amount_cny"`
 	Quantity       int     `json:"quantity"`
 	StatusText     string  `json:"status_text"`
@@ -199,6 +201,15 @@ func NormalizeOrderNode(data map[string]any, fallbackOrderNo string) OrderNode {
 		mapStr(itemInfo, "picUrl"),
 		walked.itemImage,
 	)
+	skuSpec := firstNonEmpty(
+		extractSKUSpecFromMap(itemVO),
+		extractSKUSpecFromMap(itemInfo),
+		extractSKUSpecFromMap(commonData),
+		extractSKUSpecFromMap(commonInfo),
+		extractSKUSpecFromMap(utArgs),
+		extractSKUSpecFromMap(data),
+		walked.skuSpec,
+	)
 
 	amountCNY := firstPositiveMoney(
 		parseMoney(priceVO["totalPrice"], false),
@@ -211,7 +222,27 @@ func NormalizeOrderNode(data map[string]any, fallbackOrderNo string) OrderNode {
 		parseMoney(itemInfo["price"], false),
 		walked.amountCNY,
 	)
-	qty := asInt(firstNonNil(priceVO["buyNum"], data["quantity"], data["buyAmount"], itemInfo["quantity"], itemInfo["buyAmount"]))
+	qty := parseOrderQuantity(
+		priceVO["buyNum"],
+		priceVO["buyAmount"],
+		priceVO["quantity"],
+		priceVO["amountCount"],
+		itemVO["buyAmount"],
+		itemVO["quantity"],
+		itemVO["buyNum"],
+		itemVO["amountCount"],
+		itemInfo["buyAmount"],
+		itemInfo["quantity"],
+		itemInfo["buyNum"],
+		itemInfo["amountCount"],
+		commonData["buyAmount"],
+		commonData["quantity"],
+		commonData["amountCount"],
+		data["buyAmount"],
+		data["quantity"],
+		data["buyNum"],
+		data["amountCount"],
+	)
 	if qty <= 0 {
 		qty = walked.quantity
 	}
@@ -290,6 +321,7 @@ func NormalizeOrderNode(data map[string]any, fallbackOrderNo string) OrderNode {
 		ItemID:         itemID,
 		ItemTitle:      itemTitle,
 		ItemImage:      itemImage,
+		SKUSpec:        skuSpec,
 		AmountCNY:      amountCNY,
 		Quantity:       qty,
 		StatusText:     firstNonEmpty(statusText, combinedTitles),
@@ -674,6 +706,20 @@ func HydrateOrdersByIDs(ctx context.Context, cookie string, orderNos []string, c
 	}
 }
 
+// MatchProductIDForOrder resolves the bound product_id for an order via:
+// 0) `product_spec_mappings` matching (platform_item_id == itemID OR '') and skuSpec/itemTitle
+//    ordered by `priority DESC, length(spec_keyword) DESC`
+// 1..3) Fallback to MatchProductIDForItem (platform_items -> listings -> title_keywords_json).
+func MatchProductIDForOrder(ctx context.Context, store *db.Store, accountDBID int64, itemID, skuSpec, itemTitle string) *int64 {
+	if store == nil || store.DB == nil {
+		return nil
+	}
+	if specPID := fulfillment.MatchSpecMapping(ctx, store, accountDBID, itemID, skuSpec, itemTitle); specPID != nil && *specPID > 0 {
+		return specPID
+	}
+	return MatchProductIDForItem(ctx, store, accountDBID, itemID, itemTitle)
+}
+
 // MatchProductIDForItem resolves the bound product_id for an item via:
 // 1) platform_items.product_id by (account_id, item_id)
 // 2) listings.product_id by (account_id, item_id)
@@ -873,22 +919,43 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 
 	var existingID int64
 	var existingProdID sql.NullInt64
-	var existingConvID, existingItemID, existingItemTitle, existingSource string
+	var existingConvID, existingItemID, existingItemTitle, existingSKUSpec, existingSource string
+	var existingQty int
 	var existingIsHist bool
 	err := store.DB.QueryRowContext(ctx, `
-		SELECT id, product_id, conversation_id, item_id, item_title, is_history, source
+		SELECT id, product_id, conversation_id, item_id, item_title, COALESCE(sku_spec, ''), COALESCE(quantity, 1), is_history, source
 		FROM orders WHERE order_no = ?
-	`, node.OrderNo).Scan(&existingID, &existingProdID, &existingConvID, &existingItemID, &existingItemTitle, &existingIsHist, &existingSource)
+	`, node.OrderNo).Scan(&existingID, &existingProdID, &existingConvID, &existingItemID, &existingItemTitle, &existingSKUSpec, &existingQty, &existingIsHist, &existingSource)
+
+	effItemID := firstNonEmpty(node.ItemID, existingItemID)
+	effItemTitle := firstNonEmpty(node.ItemTitle, existingItemTitle)
+	effSKUSpec := firstNonEmpty(node.SKUSpec, existingSKUSpec)
+	effQty := node.Quantity
+	if existingQty > effQty {
+		effQty = existingQty
+	}
+	if effQty < 1 {
+		effQty = 1
+	}
 
 	var productID *int64
 	if err == nil && existingProdID.Valid {
 		v := existingProdID.Int64
 		productID = &v
+		// If a newly hydrated sku_spec arrived and the order was not yet delivered,
+		// allow explicit spec-mapping rules to refine an earlier item-level default binding.
+		if strings.TrimSpace(existingSKUSpec) == "" && strings.TrimSpace(effSKUSpec) != "" {
+			var fStatus string
+			_ = store.DB.QueryRowContext(ctx, `SELECT status FROM fulfillments WHERE order_id = ?`, existingID).Scan(&fStatus)
+			if fStatus != "delivered" {
+				if specPID := fulfillment.MatchSpecMappingStrictSpec(ctx, store, accountDBID, effItemID, effSKUSpec); specPID != nil && *specPID > 0 {
+					productID = specPID
+				}
+			}
+		}
 	}
 	if productID == nil {
-		effItemID := firstNonEmpty(node.ItemID, existingItemID)
-		effItemTitle := firstNonEmpty(node.ItemTitle, existingItemTitle)
-		productID = MatchProductIDForItem(ctx, store, accountDBID, effItemID, effItemTitle)
+		productID = MatchProductIDForOrder(ctx, store, accountDBID, effItemID, effSKUSpec, effItemTitle)
 	}
 	if convID == "" && existingConvID != "" {
 		convID = stripGoofishDomain(existingConvID)
@@ -901,12 +968,12 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 		}
 		res, insErr := store.DB.ExecContext(ctx, `
 			INSERT INTO orders
-			(account_id, order_no, product_id, item_id, item_title, item_image, buyer_id, buyer_nick, conversation_id,
+			(account_id, order_no, product_id, item_id, item_title, item_image, sku_spec, buyer_id, buyer_nick, conversation_id,
 			 amount, quantity, status, source, channel, is_history,
 			 order_created_at, paid_at, shipped_at, completed_at, closed_at, refund_at, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xianyu', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, accountDBID, node.OrderNo, productID, node.ItemID, node.ItemTitle, node.ItemImage, node.BuyerID, node.BuyerNick, convID,
-			node.AmountCNY, node.Quantity, status, source, isHistInt,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xianyu', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, accountDBID, node.OrderNo, productID, node.ItemID, node.ItemTitle, node.ItemImage, strings.TrimSpace(effSKUSpec), node.BuyerID, node.BuyerNick, convID,
+			node.AmountCNY, effQty, status, source, isHistInt,
 			db.FormatUTCTimePtr(orderCreatedAt), db.FormatUTCTimePtr(paidAt), db.FormatUTCTimePtr(shippedAt),
 			db.FormatUTCTimePtr(completedAt), db.FormatUTCTimePtr(closedAt), db.FormatUTCTimePtr(refundAt),
 			nowStr, nowStr)
@@ -921,14 +988,16 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 		}
 		_, updErr := store.DB.ExecContext(ctx, `
 			UPDATE orders
-			SET product_id = COALESCE(product_id, ?),
+			SET product_id = COALESCE(?, product_id),
 			    item_id = CASE WHEN ? != '' THEN ? ELSE item_id END,
 			    item_title = CASE WHEN ? != '' THEN ? ELSE item_title END,
 			    item_image = CASE WHEN ? != '' THEN ? ELSE item_image END,
+			    sku_spec = CASE WHEN ? != '' THEN ? ELSE sku_spec END,
 			    buyer_id = CASE WHEN ? != '' THEN ? ELSE buyer_id END,
 			    buyer_nick = CASE WHEN ? != '' THEN ? ELSE buyer_nick END,
 			    conversation_id = CASE WHEN ? != '' THEN ? ELSE conversation_id END,
 			    amount = CASE WHEN ? > 0 THEN ? ELSE amount END,
+			    quantity = CASE WHEN ? > quantity THEN ? ELSE quantity END,
 			    status = ?,
 			    order_created_at = COALESCE(order_created_at, ?),
 			    paid_at = COALESCE(paid_at, ?),
@@ -940,8 +1009,9 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 			WHERE id = ?
 		`, productID,
 			node.ItemID, node.ItemID, node.ItemTitle, node.ItemTitle, node.ItemImage, node.ItemImage,
+			strings.TrimSpace(effSKUSpec), strings.TrimSpace(effSKUSpec),
 			node.BuyerID, node.BuyerID, node.BuyerNick, node.BuyerNick, convID, convID,
-			node.AmountCNY, node.AmountCNY, status,
+			node.AmountCNY, node.AmountCNY, effQty, effQty, status,
 			db.FormatUTCTimePtr(orderCreatedAt), db.FormatUTCTimePtr(paidAt), db.FormatUTCTimePtr(shippedAt),
 			db.FormatUTCTimePtr(completedAt), db.FormatUTCTimePtr(closedAt), db.FormatUTCTimePtr(refundAt),
 			nowStr, existingID)
@@ -957,14 +1027,14 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 		AccountID:      accountDBID,
 		OrderNo:        node.OrderNo,
 		ProductID:      productID,
-		ItemID:         firstNonEmpty(node.ItemID, existingItemID),
-		ItemTitle:      firstNonEmpty(node.ItemTitle, existingItemTitle),
+		ItemID:         effItemID,
+		ItemTitle:      effItemTitle,
 		ItemImage:      node.ItemImage,
 		BuyerID:        node.BuyerID,
 		BuyerNick:      node.BuyerNick,
 		ConversationID: convID,
 		Amount:         node.AmountCNY,
-		Quantity:       node.Quantity,
+		Quantity:       effQty,
 		Status:         status,
 		Source:         source,
 		Channel:        "xianyu",
@@ -1567,6 +1637,7 @@ type walkedOrder struct {
 	itemID         string
 	itemTitle      string
 	itemImage      string
+	skuSpec        string
 	buyerID        string
 	buyerNick      string
 	conversationID string
@@ -1645,8 +1716,11 @@ func walkOrderComponents(root any) walkedOrder {
 				if acc.amountCNY <= 0 {
 					acc.amountCNY = parseMoney(nestedItem["price"], false)
 				}
-				if acc.quantity <= 0 && nestedItem["buyAmount"] != nil {
-					if q := asInt(nestedItem["buyAmount"]); q > 0 {
+				if acc.skuSpec == "" {
+					acc.skuSpec = extractSKUSpecFromMap(nestedItem)
+				}
+				if acc.quantity <= 0 {
+					if q := parseOrderQuantity(nestedItem["buyAmount"], nestedItem["quantity"], nestedItem["buyNum"], nestedItem["amountCount"]); q > 0 {
 						acc.quantity = q
 					}
 				}
@@ -1693,6 +1767,16 @@ func walkOrderComponents(root any) walkedOrder {
 					if acc.amountCNY <= 0 {
 						acc.amountCNY = parseMoney(val, false)
 					}
+				case "商品规格", "规格", "款式", "套餐", "属性":
+					if acc.skuSpec == "" {
+						acc.skuSpec = strings.TrimSpace(val)
+					}
+				case "数量", "购买数量":
+					if acc.quantity <= 0 {
+						if q := parseOrderQuantity(val); q > 0 {
+							acc.quantity = q
+						}
+					}
 				}
 			}
 			for k, v := range x {
@@ -1738,11 +1822,15 @@ func walkOrderComponents(root any) walkedOrder {
 					if acc.amountCNY <= 0 {
 						acc.amountCNY = parseMoney(v, false)
 					}
-				case "buyamount", "buynum", "quantity":
+				case "buyamount", "buynum", "quantity", "amountcount", "itemcount":
 					if acc.quantity <= 0 {
-						if q := asInt(v); q > 0 {
+						if q := parseOrderQuantity(v); q > 0 {
 							acc.quantity = q
 						}
+					}
+				case "skutext", "skudesc", "skuprops", "propertyvalue", "skuname", "skuspec", "spectext", "skupropertylist":
+					if acc.skuSpec == "" {
+						acc.skuSpec = extractSKUSpecValue(v)
 					}
 				}
 				visit(v)
@@ -1801,6 +1889,9 @@ func mergeOrderNodes(base, extra OrderNode) OrderNode {
 	}
 	if m.ItemImage == "" {
 		m.ItemImage = extra.ItemImage
+	}
+	if m.SKUSpec == "" {
+		m.SKUSpec = extra.SKUSpec
 	}
 	if m.CreateTime == "" {
 		m.CreateTime = extra.CreateTime
@@ -1914,4 +2005,94 @@ func ParseOrderTime(raw string) *time.Time {
 		return &utc
 	}
 	return nil
+}
+
+func parseOrderQuantity(vals ...any) int {
+	for _, v := range vals {
+		if v == nil {
+			continue
+		}
+		if q := asInt(v); q > 0 {
+			return q
+		}
+		if s, ok := v.(string); ok {
+			cleaned := strings.TrimSpace(s)
+			cleaned = strings.TrimLeft(cleaned, "xX×* ")
+			cleaned = strings.TrimRight(cleaned, "件个份条张 ")
+			if n, err := strconv.Atoi(strings.TrimSpace(cleaned)); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func extractSKUSpecFromMap(m map[string]any) string {
+	if len(m) == 0 {
+		return ""
+	}
+	for _, key := range []string{
+		"skuText", "skuDesc", "skuSpec", "sku_spec", "specText",
+		"skuName", "propertyValue", "skuProps", "skuPropertyList", "skuInfo",
+	} {
+		if raw, exists := m[key]; exists && raw != nil {
+			if s := extractSKUSpecValue(raw); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func extractSKUSpecValue(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" || s == "{}" || s == "[]" || strings.EqualFold(s, "null") {
+			return ""
+		}
+		if (strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) || (strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}")) {
+			var decoded any
+			dec := json.NewDecoder(strings.NewReader(s))
+			dec.UseNumber()
+			if err := dec.Decode(&decoded); err == nil && decoded != nil {
+				if inner := extractSKUSpecValue(decoded); inner != "" {
+					return inner
+				}
+			}
+		}
+		return s
+	case []any:
+		var parts []string
+		for _, elem := range x {
+			if p := extractSKUSpecValue(elem); p != "" {
+				parts = append(parts, p)
+			}
+		}
+		return strings.Join(parts, " / ")
+	case map[string]any:
+		for _, directKey := range []string{"skuText", "skuDesc", "specText", "fullText"} {
+			if ds := strings.TrimSpace(asString(x[directKey])); ds != "" {
+				return ds
+			}
+		}
+		propName := firstNonEmpty(mapStr(x, "propName"), mapStr(x, "propertyName"), mapStr(x, "name"), mapStr(x, "label"))
+		propVal := firstNonEmpty(mapStr(x, "valueName"), mapStr(x, "propertyValue"), mapStr(x, "propValue"), mapStr(x, "value"), mapStr(x, "text"), mapStr(x, "desc"))
+		if propVal != "" {
+			if propName != "" && !strings.Contains(propVal, propName) {
+				return propName + ": " + propVal
+			}
+			return propVal
+		}
+		if list, ok := x["props"]; ok {
+			return extractSKUSpecValue(list)
+		}
+		if list, ok := x["properties"]; ok {
+			return extractSKUSpecValue(list)
+		}
+	}
+	return ""
 }

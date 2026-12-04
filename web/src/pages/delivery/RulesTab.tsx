@@ -51,6 +51,7 @@ import {
 } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import type { CatalogItem } from './SuppliersTab'
+import { SpecMappingsSection } from './SpecMappingsSection'
 
 export interface RulePrefill {
   supplier: SupplierRecord
@@ -135,6 +136,7 @@ interface RuleFormState {
   sku_code: string
   name: string
   default_price_cny: string
+  min_price_cny: string
   delivery_mode: DeliveryMode
   delivery_template: string
   title_keywords: string
@@ -160,6 +162,7 @@ const EMPTY_FORM: RuleFormState = {
   sku_code: '',
   name: '',
   default_price_cny: '19.9',
+  min_price_cny: '0',
   delivery_mode: 'stock',
   delivery_template: '感谢购买！您的发货内容如下：\n{{content}}\n\n如有问题请随时联系客服。',
   title_keywords: '',
@@ -247,10 +250,11 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
       sku_code: p.sku_code || '',
       name: p.name || '',
       default_price_cny: String(p.default_price_cny ?? 0),
+      min_price_cny: String(p.min_price_cny ?? 0),
       delivery_mode: p.delivery_mode || 'stock',
       delivery_template: p.delivery_template || '',
       title_keywords: (p.title_keywords || []).join(', '),
-      low_stock_alert: String(p.low_stock_alert ?? 5),
+      low_stock_alert: String(p.low_stock_threshold ?? p.low_stock_alert ?? 5),
       auto_relist: Boolean(p.auto_relist),
       active: Boolean(p.active),
       supplier_id: p.supplier_id ? String(p.supplier_id) : '',
@@ -289,14 +293,20 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
         .map((s) => s.trim())
         .filter(Boolean)
 
+      const lowStockThreshold = Math.max(
+        0,
+        Math.floor(Number(form.low_stock_alert) || 0)
+      )
       const payload: DeliveryProductInput = {
         sku_code: form.sku_code.trim(),
         name: form.name.trim(),
         default_price_cny: Number(form.default_price_cny) || 0,
+        min_price_cny: Math.max(0, Number(form.min_price_cny) || 0),
         delivery_mode: form.delivery_mode,
         delivery_template: form.delivery_template,
         title_keywords: keywords,
-        low_stock_alert: Math.max(0, Math.floor(Number(form.low_stock_alert) || 0)),
+        low_stock_alert: lowStockThreshold,
+        low_stock_threshold: lowStockThreshold,
         auto_relist: form.auto_relist,
         active: form.active,
         warranty_type: form.warranty_type,
@@ -434,8 +444,9 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
               <TableBody>
                 {products.map((p) => {
                   const modeMeta = MODE_LABELS[p.delivery_mode] || MODE_LABELS.text
+                  const stockThreshold = p.low_stock_threshold ?? p.low_stock_alert ?? 0
                   const lowStock =
-                    p.delivery_mode === 'stock' && p.stock_available <= (p.low_stock_alert || 0)
+                    p.delivery_mode === 'stock' && p.stock_available <= stockThreshold
 
                   return (
                     <TableRow key={p.id}>
@@ -460,6 +471,11 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap items-center gap-1">
+                          {(p.min_price_cny ?? 0) > 0 && (
+                            <Badge variant="outline" className="font-mono text-[11px]">
+                              底价 {formatPrice(p.min_price_cny)}
+                            </Badge>
+                          )}
                           {p.margin_guard && (
                             <Badge variant="outline" className="text-[11px]">
                               <ShieldCheck className="mr-1 size-3 text-emerald-600" />
@@ -551,6 +567,9 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
         </Card>
       )}
 
+      {/* Multi-Spec SKU Mapping Rules */}
+      <SpecMappingsSection products={products} />
+
       {/* Rule Create / Edit Modal */}
       <Dialog open={modalOpen} onOpenChange={setModalOpen}>
         <DialogContent className="sm:max-w-2xl max-h-[88vh] overflow-y-auto">
@@ -583,7 +602,7 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
               </div>
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-3">
+            <div className="grid gap-4 sm:grid-cols-4">
               <div className="space-y-1.5">
                 <Label htmlFor="rule-mode">发货模式</Label>
                 <Select
@@ -610,6 +629,18 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
                   step="0.01"
                   value={form.default_price_cny}
                   onChange={(e) => setForm((f) => ({ ...f, default_price_cny: e.target.value }))}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="rule-min-price">议价底线 ¥</Label>
+                <Input
+                  id="rule-min-price"
+                  type="number"
+                  min="0"
+                  step="0.1"
+                  placeholder="0 按全局折扣"
+                  value={form.min_price_cny}
+                  onChange={(e) => setForm((f) => ({ ...f, min_price_cny: e.target.value }))}
                 />
               </div>
               <div className="space-y-1.5">
@@ -803,7 +834,9 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="rule-tpl">发货话术模板（支持 {`{{content}}`}、{`{{order_no}}`}）</Label>
+              <Label htmlFor="rule-tpl">
+                发货话术模板（支持 {`{{content}}`}、{`{{codes}}`}、{`{{code}}`}、{`{{order_no}}`}）
+              </Label>
               <Textarea
                 id="rule-tpl"
                 rows={4}
@@ -823,7 +856,7 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
                 />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="rule-low-stock">本地卡密低库存告警阈值</Label>
+                <Label htmlFor="rule-low-stock">低库存预警阈值（实时推送告警）</Label>
                 <Input
                   id="rule-low-stock"
                   type="number"

@@ -30,14 +30,15 @@ type DigisellerClient struct {
 
 // DigisellerPurchase is the parsed response from /purchases/unique-code/{code}.
 type DigisellerPurchase struct {
-	Inv       string  `json:"inv"`
-	IDGoods   string  `json:"id_goods"`
-	Amount    float64 `json:"amount"`
-	Currency  string  `json:"currency"`
-	Email     string  `json:"email"`
-	CntGoods  int     `json:"cnt_goods"`
-	DatePay   string  `json:"date_pay"`
-	UniqueKey string  `json:"unique_code"`
+	Inv         string  `json:"inv"`
+	IDGoods     string  `json:"id_goods"`
+	Amount      float64 `json:"amount"`
+	Currency    string  `json:"currency"`
+	Email       string  `json:"email"`
+	CntGoods    int     `json:"cnt_goods"`
+	OptionsSpec string  `json:"options_spec,omitempty"`
+	DatePay     string  `json:"date_pay"`
+	UniqueKey   string  `json:"unique_code"`
 }
 
 func (c *DigisellerClient) baseURL() string {
@@ -133,31 +134,46 @@ func (c *DigisellerClient) VerifyUniqueCode(ctx context.Context, token, uniqueCo
 	}
 
 	var parsed struct {
-		Retval   int     `json:"retval"`
-		Retdesc  string  `json:"retdesc"`
-		Inv      any     `json:"inv"`
-		IDGoods  any     `json:"id_goods"`
-		Amount   float64 `json:"amount"`
-		Currency string  `json:"type_curr"`
-		Email    string  `json:"email"`
-		CntGoods int     `json:"cnt_goods"`
-		DatePay  string  `json:"date_pay"`
+		Retval   int              `json:"retval"`
+		Retdesc  string           `json:"retdesc"`
+		Inv      any              `json:"inv"`
+		IDGoods  any              `json:"id_goods"`
+		Amount   float64          `json:"amount"`
+		Currency string           `json:"type_curr"`
+		Email    string           `json:"email"`
+		CntGoods any              `json:"cnt_goods"`
+		DatePay  string           `json:"date_pay"`
+		Options  []map[string]any `json:"options"`
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if err := unmarshalWithNumber(raw, &parsed); err != nil {
 		return nil, fmt.Errorf("Digiseller 核销响应解析失败: %w", err)
 	}
 	if parsed.Retval != 0 {
 		return nil, fmt.Errorf("Digiseller 核销码无效 (retval=%d): %s", parsed.Retval, security.Redact(parsed.Retdesc, token))
 	}
+	var optParts []string
+	for _, opt := range parsed.Options {
+		val := firstChannelStr(anyToIDString(opt["value"]), anyToIDString(opt["user_data"]), anyToIDString(opt["text"]))
+		if val == "" {
+			continue
+		}
+		name := anyToIDString(opt["name"])
+		if name != "" && !strings.Contains(val, name) {
+			optParts = append(optParts, name+": "+val)
+		} else {
+			optParts = append(optParts, val)
+		}
+	}
 	return &DigisellerPurchase{
-		Inv:       anyToIDString(parsed.Inv),
-		IDGoods:   anyToIDString(parsed.IDGoods),
-		Amount:    parsed.Amount,
-		Currency:  parsed.Currency,
-		Email:     strings.TrimSpace(parsed.Email),
-		CntGoods:  parsed.CntGoods,
-		DatePay:   parsed.DatePay,
-		UniqueKey: code,
+		Inv:         anyToIDString(parsed.Inv),
+		IDGoods:     anyToIDString(parsed.IDGoods),
+		Amount:      parsed.Amount,
+		Currency:    parsed.Currency,
+		Email:       strings.TrimSpace(parsed.Email),
+		CntGoods:    parseChannelQty(parsed.CntGoods),
+		OptionsSpec: strings.Join(optParts, " / "),
+		DatePay:     parsed.DatePay,
+		UniqueKey:   code,
 	}, nil
 }
 
@@ -213,7 +229,7 @@ func HandleDigisellerRedeem(
 	if strings.TrimSpace(idD) != "" {
 		lookupKeys = append(lookupKeys, strings.TrimSpace(idD))
 	}
-	product, err := resolveMappedProduct(ctx, store, cfgMap, lookupKeys...)
+	product, err := resolveChannelProduct(ctx, store, cfgMap, purchase.IDGoods, purchase.OptionsSpec, lookupKeys...)
 	if err != nil {
 		return nil, fmt.Errorf("Digiseller 商品映射失败: %w", err)
 	}
@@ -227,12 +243,16 @@ func HandleDigisellerRedeem(
 	}
 	orderNo := "digiseller-" + inv
 
+	qty := purchase.CntGoods
+	if qty < 1 {
+		qty = 1
+	}
 	amountCNY := purchase.Amount
 	if amountCNY <= 0 {
-		amountCNY = product.DefaultPriceCNY
+		amountCNY = product.DefaultPriceCNY * float64(qty)
 	} else if strings.EqualFold(purchase.Currency, "USD") || strings.EqualFold(purchase.Currency, "WMZ") {
 		fx := 7.1
-		if f, ok := cfgMap["fx"].(float64); ok && f > 0 {
+		if f := anyToFloat64(cfgMap["fx"]); f > 0 {
 			fx = f
 		}
 		amountCNY = amountCNY * fx
@@ -242,6 +262,9 @@ func HandleDigisellerRedeem(
 		Channel:   "ggsel",
 		OrderNo:   orderNo,
 		Product:   product,
+		ItemID:    firstChannelStr(purchase.IDGoods, strings.TrimSpace(idD), product.SKUCode),
+		SKUSpec:   purchase.OptionsSpec,
+		Quantity:  qty,
 		BuyerID:   purchase.Email,
 		BuyerNick: purchase.Email,
 		AmountCNY: amountCNY,

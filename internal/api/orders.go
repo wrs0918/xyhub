@@ -2,9 +2,7 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strings"
@@ -30,151 +28,17 @@ func maskCardContent(raw string) string {
 
 // --------------------------------------------------------------------------- Inventory
 
-func (s *Server) handleListInventory(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	prodID := parseQueryInt64Ptr(r, "product_id")
-	consumed := parseQueryBoolPtr(r, "consumed")
-
-	// Counts per product_id (available)
-	counts := map[string]int{}
-	cRows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT product_id, COUNT(*) FROM inventory_items WHERE consumed_at IS NULL GROUP BY product_id
-	`)
-	if err == nil {
-		defer cRows.Close()
-		for cRows.Next() {
-			var pid int64
-			var cnt int
-			if cRows.Scan(&pid, &cnt) == nil {
-				counts[fmt.Sprintf("%d", pid)] = cnt
-			}
-		}
-	}
-
-	conds := []string{"1=1"}
-	args := []any{}
-	if prodID != nil {
-		conds = append(conds, "product_id = ?")
-		args = append(args, *prodID)
-	}
-	if consumed != nil {
-		if *consumed {
-			conds = append(conds, "consumed_at IS NOT NULL")
-		} else {
-			conds = append(conds, "consumed_at IS NULL")
-		}
-	}
-
-	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT id, product_id, content, order_no, created_at, consumed_at
-		FROM inventory_items
-		WHERE `+strings.Join(conds, " AND ")+`
-		ORDER BY id DESC
-		LIMIT 500
-	`, args...)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer rows.Close()
-
-	type invDTO struct {
-		ID            int64   `json:"id"`
-		ProductID     int64   `json:"product_id"`
-		ContentMasked string  `json:"content_masked"`
-		Consumed      bool    `json:"consumed"`
-		OrderNo       *string `json:"order_no"`
-		CreatedAt     string  `json:"created_at"`
-		ConsumedAt    *string `json:"consumed_at"`
-	}
-	items := []invDTO{}
-	for rows.Next() {
-		var (
-			it         invDTO
-			content    string
-			orderNo    sql.NullString
-			consumedAt sql.NullString
-		)
-		if err := rows.Scan(&it.ID, &it.ProductID, &content, &orderNo, &it.CreatedAt, &consumedAt); err != nil {
-			continue
-		}
-		it.ContentMasked = maskCardContent(content)
-		it.Consumed = consumedAt.Valid && strings.TrimSpace(consumedAt.String) != ""
-		it.OrderNo = nullStrPtr(orderNo.String)
-		it.ConsumedAt = nullStrPtr(consumedAt.String)
-		items = append(items, it)
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"counts": counts,
-		"items":  items,
-	})
-}
-
-func (s *Server) handleImportInventory(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ProductID int64    `json:"product_id"`
-		Lines     []string `json:"lines"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	if body.ProductID <= 0 {
-		writeError(w, http.StatusBadRequest, "product_id 必填")
-		return
-	}
-
-	ctx := r.Context()
-	var exists int
-	if err := s.Store.DB.QueryRowContext(ctx, `SELECT 1 FROM products WHERE id = ?`, body.ProductID).Scan(&exists); err != nil {
-		writeError(w, http.StatusNotFound, "商品不存在")
-		return
-	}
-
-	nowStr := db.FormatUTCTime(db.NowUTC())
-	added := 0
-	skipped := 0
-	for _, raw := range body.Lines {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		sum := sha256.Sum256([]byte(line))
-		hash := hex.EncodeToString(sum[:])
-
-		var dup int
-		if err := s.Store.DB.QueryRowContext(ctx, `SELECT 1 FROM inventory_items WHERE product_id = ? AND content_hash = ? LIMIT 1`, body.ProductID, hash).Scan(&dup); err == nil {
-			skipped++
-			continue
-		}
-		_, err := s.Store.DB.ExecContext(ctx, `
-			INSERT INTO inventory_items (product_id, content, content_hash, order_no, created_at)
-			VALUES (?, ?, ?, '', ?)
-		`, body.ProductID, line, hash, nowStr)
-		if err == nil {
-			added++
-		}
-	}
-
-	var avail int
-	_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_items WHERE product_id = ? AND consumed_at IS NULL`, body.ProductID).Scan(&avail)
-	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "inventory.import", fmt.Sprintf("商品 #%d 入库 %d 条（跳过重复 %d）", body.ProductID, added, skipped))
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"added":              added,
-		"skipped_duplicates": skipped,
-		"available":          avail,
-	})
-}
-
 func (s *Server) handleDeleteInventoryItem(w http.ResponseWriter, r *http.Request) {
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "无效的库存 ID")
 		return
 	}
-	res, err := s.Store.DB.ExecContext(r.Context(), `DELETE FROM inventory_items WHERE id = ?`, id)
+	ctx := r.Context()
+	var prodID int64
+	_ = s.Store.Reader().QueryRowContext(ctx, `SELECT product_id FROM inventory_items WHERE id = ?`, id).Scan(&prodID)
+
+	res, err := s.Store.DB.ExecContext(ctx, `DELETE FROM inventory_items WHERE id = ?`, id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -183,36 +47,113 @@ func (s *Server) handleDeleteInventoryItem(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusNotFound, "库存项不存在")
 		return
 	}
+	if prodID > 0 {
+		fulfillment.NotifyStockChange(ctx, s.Store, s.NotifySvc, prodID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // --------------------------------------------------------------------------- Orders
 
 type orderDTO struct {
-	ID                int64   `json:"id"`
-	OrderNo           string  `json:"order_no"`
-	AccountID         int64   `json:"account_id"`
-	ProductID         *int64  `json:"product_id"`
-	Channel           string  `json:"channel"`
-	PlatformItemID    string  `json:"platform_item_id,omitempty"`
-	BuyerID           string  `json:"buyer_id"`
-	BuyerNick         string  `json:"buyer_nick,omitempty"`
-	ConversationID    string  `json:"conversation_id"`
-	ItemTitle         string  `json:"item_title"`
-	ItemImage         string  `json:"item_image,omitempty"`
-	Quantity          int     `json:"quantity"`
-	AmountCNY         float64 `json:"amount_cny"`
-	Amount            float64 `json:"amount"`
-	Status            string  `json:"status"`
-	OrderCreatedAt    *string `json:"order_created_at"`
-	PaidAt            *string `json:"paid_at"`
-	ShippedAt         *string `json:"shipped_at"`
-	CompletedAt       *string `json:"completed_at"`
-	RatedAt           *string `json:"rated_at"`
-	FulfillmentStatus string  `json:"fulfillment_status"`
-	FulfillmentMode   *string `json:"fulfillment_mode"`
-	FulfillmentError  *string `json:"fulfillment_error"`
-	DeliveredPreview  *string `json:"delivered_preview"`
+	ID                int64    `json:"id"`
+	OrderNo           string   `json:"order_no"`
+	AccountID         int64    `json:"account_id"`
+	ProductID         *int64   `json:"product_id"`
+	Channel           string   `json:"channel"`
+	PlatformItemID    string   `json:"platform_item_id,omitempty"`
+	BuyerID           string   `json:"buyer_id"`
+	BuyerNick         string   `json:"buyer_nick,omitempty"`
+	ConversationID    string   `json:"conversation_id"`
+	ItemTitle         string   `json:"item_title"`
+	ItemImage         string   `json:"item_image,omitempty"`
+	SKUSpec           string   `json:"sku_spec"`
+	Quantity          int      `json:"quantity"`
+	AmountCNY         float64  `json:"amount_cny"`
+	Amount            float64  `json:"amount"`
+	CostCNY           *float64 `json:"cost_cny,omitempty"`
+	SupplierID        *int64   `json:"supplier_id,omitempty"`
+	UpstreamOrderID   *string  `json:"upstream_order_id,omitempty"`
+	Status            string   `json:"status"`
+	OrderCreatedAt    *string  `json:"order_created_at"`
+	PaidAt            *string  `json:"paid_at"`
+	ShippedAt         *string  `json:"shipped_at"`
+	CompletedAt       *string  `json:"completed_at"`
+	RatedAt           *string  `json:"rated_at"`
+	FulfillmentStatus string   `json:"fulfillment_status"`
+	FulfillmentMode   *string  `json:"fulfillment_mode"`
+	FulfillmentError  *string  `json:"fulfillment_error"`
+	DeliveredPreview  *string  `json:"delivered_preview"`
+}
+
+const orderSelectColumns = `
+	SELECT o.id, o.order_no, o.account_id, o.product_id, COALESCE(NULLIF(o.channel, ''), 'xianyu'),
+	       o.item_id, o.buyer_id, o.buyer_nick, o.conversation_id, o.item_title, o.item_image, COALESCE(o.sku_spec, ''), o.quantity,
+	       o.amount, o.status, o.order_created_at, o.paid_at, o.shipped_at, o.completed_at, o.rated_at,
+	       COALESCE(f.status, 'pending'), f.mode, f.error, f.delivered_content,
+	       f.cost_cny, f.supplier_id, f.external_order_id
+	FROM orders o
+	LEFT JOIN fulfillments f ON f.order_id = o.id
+`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanOrderDTO(s rowScanner) (orderDTO, error) {
+	var (
+		d              orderDTO
+		prodID         sql.NullInt64
+		orderCreatedAt sql.NullString
+		paidAt         sql.NullString
+		shipAt         sql.NullString
+		completedAt    sql.NullString
+		ratedAt        sql.NullString
+		fMode          sql.NullString
+		fErr           sql.NullString
+		fDeliv         sql.NullString
+		fCostCNY       sql.NullFloat64
+		fSupplierID    sql.NullInt64
+		fExtOrderID    sql.NullString
+	)
+	if err := s.Scan(
+		&d.ID, &d.OrderNo, &d.AccountID, &prodID, &d.Channel,
+		&d.PlatformItemID, &d.BuyerID, &d.BuyerNick, &d.ConversationID, &d.ItemTitle, &d.ItemImage, &d.SKUSpec, &d.Quantity,
+		&d.Amount, &d.Status, &orderCreatedAt, &paidAt, &shipAt, &completedAt, &ratedAt,
+		&d.FulfillmentStatus, &fMode, &fErr, &fDeliv,
+		&fCostCNY, &fSupplierID, &fExtOrderID,
+	); err != nil {
+		return d, err
+	}
+	if d.Quantity < 1 {
+		d.Quantity = 1
+	}
+	d.AmountCNY = d.Amount
+	if prodID.Valid {
+		v := prodID.Int64
+		d.ProductID = &v
+	}
+	if fCostCNY.Valid && fCostCNY.Float64 > 0 {
+		v := suppliers.Round2(fCostCNY.Float64)
+		d.CostCNY = &v
+	}
+	if fSupplierID.Valid && fSupplierID.Int64 > 0 {
+		v := fSupplierID.Int64
+		d.SupplierID = &v
+	}
+	d.UpstreamOrderID = nullStrPtr(fExtOrderID.String)
+	d.OrderCreatedAt = nullStrPtr(orderCreatedAt.String)
+	d.PaidAt = nullStrPtr(paidAt.String)
+	d.ShippedAt = nullStrPtr(shipAt.String)
+	d.CompletedAt = nullStrPtr(completedAt.String)
+	d.RatedAt = nullStrPtr(ratedAt.String)
+	d.FulfillmentMode = nullStrPtr(fMode.String)
+	d.FulfillmentError = nullStrPtr(fErr.String)
+	if fDeliv.Valid && strings.TrimSpace(fDeliv.String) != "" {
+		preview := maskCardContent(fDeliv.String)
+		d.DeliveredPreview = &preview
+	}
+	return d, nil
 }
 
 func (s *Server) handleOrdersSummary(w http.ResponseWriter, r *http.Request) {
@@ -308,18 +249,12 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 	}
 	if q != "" {
 		like := "%" + q + "%"
-		conds = append(conds, "(o.order_no LIKE ? OR o.item_title LIKE ? OR o.buyer_id LIKE ? OR o.buyer_nick LIKE ?)")
-		args = append(args, like, like, like, like)
+		conds = append(conds, "(o.order_no LIKE ? OR o.item_title LIKE ? OR COALESCE(o.sku_spec, '') LIKE ? OR o.buyer_id LIKE ? OR o.buyer_nick LIKE ?)")
+		args = append(args, like, like, like, like, like)
 	}
 	args = append(args, limit)
 
-	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT o.id, o.order_no, o.account_id, o.product_id, COALESCE(NULLIF(o.channel, ''), 'xianyu'),
-		       o.item_id, o.buyer_id, o.buyer_nick, o.conversation_id, o.item_title, o.item_image, o.quantity,
-		       o.amount, o.status, o.order_created_at, o.paid_at, o.shipped_at, o.completed_at, o.rated_at,
-		       COALESCE(f.status, 'pending'), f.mode, f.error, f.delivered_content
-		FROM orders o
-		LEFT JOIN fulfillments f ON f.order_id = o.id
+	rows, err := s.Store.DB.QueryContext(ctx, orderSelectColumns+`
 		WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY COALESCE(o.order_created_at, o.paid_at, o.created_at) DESC, o.id DESC
 		LIMIT ?
@@ -332,41 +267,9 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 
 	out := []orderDTO{}
 	for rows.Next() {
-		var (
-			d              orderDTO
-			prodID         sql.NullInt64
-			orderCreatedAt sql.NullString
-			paidAt         sql.NullString
-			shipAt         sql.NullString
-			completedAt    sql.NullString
-			ratedAt        sql.NullString
-			fMode          sql.NullString
-			fErr           sql.NullString
-			fDeliv         sql.NullString
-		)
-		if err := rows.Scan(
-			&d.ID, &d.OrderNo, &d.AccountID, &prodID, &d.Channel,
-			&d.PlatformItemID, &d.BuyerID, &d.BuyerNick, &d.ConversationID, &d.ItemTitle, &d.ItemImage, &d.Quantity,
-			&d.Amount, &d.Status, &orderCreatedAt, &paidAt, &shipAt, &completedAt, &ratedAt,
-			&d.FulfillmentStatus, &fMode, &fErr, &fDeliv,
-		); err != nil {
+		d, scanErr := scanOrderDTO(rows)
+		if scanErr != nil {
 			continue
-		}
-		d.AmountCNY = d.Amount
-		if prodID.Valid {
-			v := prodID.Int64
-			d.ProductID = &v
-		}
-		d.OrderCreatedAt = nullStrPtr(orderCreatedAt.String)
-		d.PaidAt = nullStrPtr(paidAt.String)
-		d.ShippedAt = nullStrPtr(shipAt.String)
-		d.CompletedAt = nullStrPtr(completedAt.String)
-		d.RatedAt = nullStrPtr(ratedAt.String)
-		d.FulfillmentMode = nullStrPtr(fMode.String)
-		d.FulfillmentError = nullStrPtr(fErr.String)
-		if fDeliv.Valid && strings.TrimSpace(fDeliv.String) != "" {
-			preview := maskCardContent(fDeliv.String)
-			d.DeliveredPreview = &preview
 		}
 		out = append(out, d)
 	}
@@ -379,32 +282,7 @@ func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无效的订单 ID")
 		return
 	}
-	var (
-		d              orderDTO
-		prodID         sql.NullInt64
-		orderCreatedAt sql.NullString
-		paidAt         sql.NullString
-		shipAt         sql.NullString
-		completedAt    sql.NullString
-		ratedAt        sql.NullString
-		fMode          sql.NullString
-		fErr           sql.NullString
-		fDeliv         sql.NullString
-	)
-	err = s.Store.DB.QueryRowContext(r.Context(), `
-		SELECT o.id, o.order_no, o.account_id, o.product_id, COALESCE(NULLIF(o.channel, ''), 'xianyu'),
-		       o.item_id, o.buyer_id, o.buyer_nick, o.conversation_id, o.item_title, o.item_image, o.quantity,
-		       o.amount, o.status, o.order_created_at, o.paid_at, o.shipped_at, o.completed_at, o.rated_at,
-		       COALESCE(f.status, 'pending'), f.mode, f.error, f.delivered_content
-		FROM orders o
-		LEFT JOIN fulfillments f ON f.order_id = o.id
-		WHERE o.id = ?
-	`, id).Scan(
-		&d.ID, &d.OrderNo, &d.AccountID, &prodID, &d.Channel,
-		&d.PlatformItemID, &d.BuyerID, &d.BuyerNick, &d.ConversationID, &d.ItemTitle, &d.ItemImage, &d.Quantity,
-		&d.Amount, &d.Status, &orderCreatedAt, &paidAt, &shipAt, &completedAt, &ratedAt,
-		&d.FulfillmentStatus, &fMode, &fErr, &fDeliv,
-	)
+	d, err := scanOrderDTO(s.Store.DB.QueryRowContext(r.Context(), orderSelectColumns+` WHERE o.id = ?`, id))
 	if err == sql.ErrNoRows {
 		writeError(w, http.StatusNotFound, "订单不存在")
 		return
@@ -413,23 +291,147 @@ func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	d.AmountCNY = d.Amount
-	if prodID.Valid {
-		v := prodID.Int64
-		d.ProductID = &v
-	}
-	d.OrderCreatedAt = nullStrPtr(orderCreatedAt.String)
-	d.PaidAt = nullStrPtr(paidAt.String)
-	d.ShippedAt = nullStrPtr(shipAt.String)
-	d.CompletedAt = nullStrPtr(completedAt.String)
-	d.RatedAt = nullStrPtr(ratedAt.String)
-	d.FulfillmentMode = nullStrPtr(fMode.String)
-	d.FulfillmentError = nullStrPtr(fErr.String)
-	if fDeliv.Valid && strings.TrimSpace(fDeliv.String) != "" {
-		preview := maskCardContent(fDeliv.String)
-		d.DeliveredPreview = &preview
-	}
 	writeJSON(w, http.StatusOK, d)
+}
+
+// handleUpdateOrderCost records or updates an order's actual upstream cost (in USD or CNY).
+func (s *Server) handleUpdateOrderCost(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的订单 ID")
+		return
+	}
+	var body struct {
+		Cost            *float64 `json:"cost"`
+		CostCNY         *float64 `json:"cost_cny"`
+		Currency        string   `json:"currency"`
+		FXRate          *float64 `json:"fx_rate"`
+		SupplierID      *int64   `json:"supplier_id"`
+		UpstreamOrderID string   `json:"upstream_order_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	ctx := r.Context()
+	curr := strings.ToUpper(strings.TrimSpace(body.Currency))
+	var amount float64
+	switch {
+	case body.Cost != nil:
+		amount = *body.Cost
+		if curr == "" {
+			curr = "CNY"
+		}
+	case body.CostCNY != nil:
+		amount = *body.CostCNY
+		curr = "CNY"
+	default:
+		writeError(w, http.StatusBadRequest, "请提供 cost 或 cost_cny")
+		return
+	}
+	if amount < 0 {
+		writeError(w, http.StatusBadRequest, "成本金额不能为负数")
+		return
+	}
+
+	fx := s.configuredFXRate(ctx)
+	if body.FXRate != nil && *body.FXRate > 0 {
+		fx = *body.FXRate
+	} else if curr != "CNY" && body.SupplierID != nil && *body.SupplierID > 0 {
+		if sup, sErr := s.loadSupplierRow(ctx, *body.SupplierID); sErr == nil {
+			cfg := suppliers.ParseJSONMap(sup.ConfigJSON)
+			if f, ok := suppliers.ToFloat(cfg["fx"]); ok && f > 0 {
+				fx = f
+			}
+		}
+	}
+
+	costCNY, err := suppliers.RecordOrderUpstreamCost(ctx, s.Store, id, amount, curr, fx, body.SupplierID, body.UpstreamOrderID)
+	if err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			writeError(w, http.StatusNotFound, "订单不存在")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "order.cost", fmt.Sprintf("更新订单 #%d 上游成本 %.2f %s -> ¥%.2f", id, amount, curr, costCNY))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"order_id": id,
+		"cost":     amount,
+		"currency": curr,
+		"fx_rate":  fx,
+		"cost_cny": costCNY,
+	})
+}
+
+// handleSyncOrdersCost reconciles manual upstream orders and product costs from enabled suppliers.
+func (s *Server) handleSyncOrdersCost(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SupplierID *int64   `json:"supplier_id"`
+		FXRate     *float64 `json:"fx_rate"`
+	}
+	_ = decodeJSON(r, &body)
+
+	ctx := r.Context()
+	fxOverride := 0.0
+	if body.FXRate != nil && *body.FXRate > 0 {
+		fxOverride = *body.FXRate
+	}
+
+	query := `SELECT id FROM suppliers WHERE enabled = 1`
+	args := []any{}
+	if body.SupplierID != nil && *body.SupplierID > 0 {
+		query += ` AND id = ?`
+		args = append(args, *body.SupplierID)
+	}
+	rows, err := s.Store.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var supIDs []int64
+	for rows.Next() {
+		var sid int64
+		if rows.Scan(&sid) == nil {
+			supIDs = append(supIDs, sid)
+		}
+	}
+	_ = rows.Close()
+
+	totalReconciled := 0
+	totalProducts := 0
+	results := make([]*suppliers.ReconcileResult, 0, len(supIDs))
+	for _, sid := range supIDs {
+		sup, lErr := s.loadSupplierRow(ctx, sid)
+		if lErr != nil {
+			continue
+		}
+		res, rErr := suppliers.ReconcileSupplierOrders(ctx, s.Store, sup, fxOverride, s.SupplierOpts...)
+		if rErr != nil {
+			results = append(results, &suppliers.ReconcileResult{
+				OK:           false,
+				SupplierID:   sup.ID,
+				SupplierName: sup.Name,
+				Warnings:     []string{rErr.Error()},
+			})
+			continue
+		}
+		totalReconciled += res.OrdersReconciled
+		totalProducts += res.ProductsUpdated
+		results = append(results, res)
+	}
+
+	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "orders.sync_cost", fmt.Sprintf("同步上游成本：对账订单 %d 笔，更新商品成本 %d 个", totalReconciled, totalProducts))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"orders_reconciled": totalReconciled,
+		"products_updated":  totalProducts,
+		"results":           results,
+		"message":           fmt.Sprintf("已对账 %d 笔上游订单成本，更新 %d 个商品参考成本", totalReconciled, totalProducts),
+	})
 }
 
 func (s *Server) handleSyncOrders(w http.ResponseWriter, r *http.Request) {
@@ -544,14 +546,15 @@ func (s *Server) handleFulfillOrder(w http.ResponseWriter, r *http.Request) {
 			ord     db.Order
 			prodID  sql.NullInt64
 			channel sql.NullString
+			skuSpec string
 		)
 		err := s.Store.DB.QueryRowContext(ctx, `
 			SELECT id, account_id, order_no, product_id, item_id, item_title, buyer_id, buyer_nick,
-			       conversation_id, amount, quantity, status, COALESCE(NULLIF(channel, ''), 'xianyu')
+			       conversation_id, amount, quantity, status, COALESCE(NULLIF(channel, ''), 'xianyu'), COALESCE(sku_spec, '')
 			FROM orders WHERE id = ?
 		`, id).Scan(
 			&ord.ID, &ord.AccountID, &ord.OrderNo, &prodID, &ord.ItemID, &ord.ItemTitle,
-			&ord.BuyerID, &ord.BuyerNick, &ord.ConversationID, &ord.Amount, &ord.Quantity, &ord.Status, &channel,
+			&ord.BuyerID, &ord.BuyerNick, &ord.ConversationID, &ord.Amount, &ord.Quantity, &ord.Status, &channel, &skuSpec,
 		)
 		if err == sql.ErrNoRows {
 			writeError(w, http.StatusNotFound, "订单不存在")
@@ -561,12 +564,20 @@ func (s *Server) handleFulfillOrder(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if ord.Quantity < 1 {
+			ord.Quantity = 1
+		}
 		ord.Channel = channel.String
 		if prodID.Valid {
 			v := prodID.Int64
 			ord.ProductID = &v
+			if strings.TrimSpace(skuSpec) != "" {
+				if specPID := fulfillment.MatchSpecMappingStrictSpec(ctx, s.Store, ord.AccountID, ord.ItemID, skuSpec); specPID != nil && *specPID > 0 {
+					ord.ProductID = specPID
+				}
+			}
 		} else {
-			ord.ProductID = xianyu.MatchProductIDForItem(ctx, s.Store, ord.AccountID, ord.ItemID, ord.ItemTitle)
+			ord.ProductID = xianyu.MatchProductIDForOrder(ctx, s.Store, ord.AccountID, ord.ItemID, skuSpec, ord.ItemTitle)
 		}
 		convID := strings.TrimSpace(ord.ConversationID)
 		if convID == "" {
@@ -581,6 +592,8 @@ func (s *Server) handleFulfillOrder(w http.ResponseWriter, r *http.Request) {
 			"order_id":        ord.ID,
 			"order_no":        ord.OrderNo,
 			"status":          ord.Status,
+			"sku_spec":        skuSpec,
+			"quantity":        ord.Quantity,
 			"conversation_id": convID,
 			"product_id":      ord.ProductID,
 		}
@@ -613,6 +626,15 @@ func (s *Server) handleFulfillOrder(w http.ResponseWriter, r *http.Request) {
 		preview["sku_code"] = prod.SKUCode
 		preview["delivery_mode"] = mode
 
+		placeholders := make([]string, ord.Quantity)
+		for i := 0; i < ord.Quantity; i++ {
+			if ord.Quantity == 1 {
+				placeholders[i] = "<卡密占位符>"
+			} else {
+				placeholders[i] = fmt.Sprintf("<卡密占位符#%d>", i+1)
+			}
+		}
+
 		ok := true
 		msg := "订单履约试运行预览成功（未执行实际发货）"
 		switch mode {
@@ -627,22 +649,23 @@ func (s *Server) handleFulfillOrder(w http.ResponseWriter, r *http.Request) {
 			msg = dryRes.Message
 		case "stock":
 			var avail int
-			_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_items WHERE product_id = ? AND consumed_at IS NULL`, prod.ID).Scan(&avail)
+			nowStr := db.FormatUTCTime(db.NowUTC())
+			_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_items WHERE product_id = ? AND consumed_at IS NULL AND `+db.StockUnexpiredCond, prod.ID, nowStr).Scan(&avail)
 			preview["stock_available"] = avail
-			preview["rendered_preview"] = fulfillment.RenderDeliveryTemplate(prod.DeliveryTemplate, "<卡密占位符>", &ord, prod)
-			if avail <= 0 {
+			preview["rendered_preview"] = fulfillment.RenderMultiDeliveryTemplate(prod.DeliveryTemplate, placeholders, &ord, prod, skuSpec)
+			if avail < ord.Quantity {
 				ok = false
-				msg = "试运行提示：本地卡密库存不足（可用 0）"
+				msg = fmt.Sprintf("试运行提示：库存不足：需 %d 件，当前可用 %d 件", ord.Quantity, avail)
 			}
 		case "text":
-			rendered := fulfillment.RenderDeliveryTemplate(prod.DeliveryTemplate, "", &ord, prod)
+			rendered := fulfillment.RenderMultiDeliveryTemplate(prod.DeliveryTemplate, nil, &ord, prod, skuSpec)
 			preview["rendered_preview"] = rendered
 			if strings.TrimSpace(rendered) == "" {
 				ok = false
 				msg = "试运行提示：固定话术渲染结果为空"
 			}
 		default:
-			preview["rendered_preview"] = fulfillment.RenderDeliveryTemplate(prod.DeliveryTemplate, "<Webhook 响应内容>", &ord, prod)
+			preview["rendered_preview"] = fulfillment.RenderMultiDeliveryTemplate(prod.DeliveryTemplate, placeholders, &ord, prod, skuSpec)
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{

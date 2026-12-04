@@ -3,66 +3,190 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
+// --------------------------------------------------------------------------- Singleflight + Pre-marshaled JSON TTL Cache
+
+type jsonCacheEntry struct {
+	payload []byte
+	expAt   time.Time
+}
+
+type sfCall struct {
+	done    chan struct{}
+	payload []byte
+	err     error
+}
+
+type jsonTTLCache struct {
+	mu       sync.RWMutex
+	gen      uint64
+	entries  map[string]jsonCacheEntry
+	inflight map[string]*sfCall
+}
+
+func newJSONTTLCache() *jsonTTLCache {
+	return &jsonTTLCache{
+		entries:  make(map[string]jsonCacheEntry, 8),
+		inflight: make(map[string]*sfCall, 4),
+	}
+}
+
+func (c *jsonTTLCache) InvalidateAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.gen++
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+// GetOrCompute returns cached pre-marshaled JSON bytes if fresh; otherwise coalesces
+// concurrent callers on the same key via singleflight so only 1 goroutine hits SQLite.
+func (c *jsonTTLCache) GetOrCompute(key string, ttl time.Duration, compute func() (any, error)) ([]byte, error) {
+	if c == nil {
+		val, err := compute()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(val)
+	}
+
+	now := time.Now()
+	c.mu.RLock()
+	if ent, ok := c.entries[key]; ok && now.Before(ent.expAt) {
+		c.mu.RUnlock()
+		return ent.payload, nil
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	if ent, ok := c.entries[key]; ok && time.Now().Before(ent.expAt) {
+		c.mu.Unlock()
+		return ent.payload, nil
+	}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.payload, call.err
+	}
+	startGen := c.gen
+	call := &sfCall{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	val, err := compute()
+	var data []byte
+	if err == nil {
+		data, err = json.Marshal(val)
+	}
+
+	c.mu.Lock()
+	call.payload = data
+	call.err = err
+	delete(c.inflight, key)
+	// Only store if no write invalidation occurred while computing.
+	if err == nil && c.gen == startGen {
+		c.entries[key] = jsonCacheEntry{
+			payload: data,
+			expAt:   time.Now().Add(ttl),
+		}
+	}
+	close(call.done)
+	c.mu.Unlock()
+
+	return data, err
+}
+
+func (s *Server) invalidateReadCache() {
+	if s != nil && s.readCache != nil {
+		s.readCache.InvalidateAll()
+	}
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, raw []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+// --------------------------------------------------------------------------- Health & Dashboard Handlers
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
+	raw, err := s.readCache.GetOrCompute("health", 1*time.Second, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
 
-	var totalAccounts, onlineAccounts int
-	_ = s.Store.DB.QueryRowContext(ctx, `
-		SELECT COUNT(*), COALESCE(SUM(CASE WHEN ws_connected = 1 THEN 1 ELSE 0 END), 0)
-		FROM accounts
-		WHERE seller_type != 'channel'
-	`).Scan(&totalAccounts, &onlineAccounts)
+		var totalAccounts, onlineAccounts int
+		_ = s.Store.Reader().QueryRowContext(ctx, `
+			SELECT COUNT(*), COALESCE(SUM(CASE WHEN ws_connected = 1 THEN 1 ELSE 0 END), 0)
+			FROM accounts
+			WHERE seller_type != 'channel'
+		`).Scan(&totalAccounts, &onlineAccounts)
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":          "ok",
-		"automation":      autoEnabled,
-		"online_accounts": onlineAccounts,
-		"total_accounts":  totalAccounts,
+		return map[string]any{
+			"status":          "ok",
+			"automation":      autoEnabled,
+			"online_accounts": onlineAccounts,
+			"total_accounts":  totalAccounts,
+		}, nil
 	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeRawJSON(w, http.StatusOK, raw)
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	raw, err := s.readCache.GetOrCompute("dashboard", 2*time.Second, func() (any, error) {
+		return s.computeDashboardPayload()
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeRawJSON(w, http.StatusOK, raw)
+}
+
+func (s *Server) computeDashboardPayload() (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rdb := s.Store.Reader()
 	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
 
-	var accountsTotal, onlineAccounts int
-	_ = s.Store.DB.QueryRowContext(ctx, `
-		SELECT COUNT(*), COALESCE(SUM(CASE WHEN ws_connected = 1 THEN 1 ELSE 0 END), 0)
-		FROM accounts
-		WHERE seller_type != 'channel'
-	`).Scan(&accountsTotal, &onlineAccounts)
-
-	var itemsOnline, itemsAuditing, itemsOffline int
-	_ = s.Store.DB.QueryRowContext(ctx, `
+	// Single consolidated scalar query for accounts, platform_items, drafts, and orders.
+	var (
+		accountsTotal, onlineAccounts             int
+		itemsOnline, itemsAuditing, itemsOffline  int
+		drafts, ordersTotal, ordersPending        int
+	)
+	_ = rdb.QueryRowContext(ctx, `
 		SELECT
-			COALESCE(SUM(CASE WHEN status = 'online' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status = 'auditing' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status = 'offline' THEN 1 ELSE 0 END), 0)
-		FROM platform_items
-		WHERE status != 'deleted'
-	`).Scan(&itemsOnline, &itemsAuditing, &itemsOffline)
+			(SELECT COUNT(*) FROM accounts WHERE seller_type != 'channel'),
+			(SELECT COALESCE(SUM(CASE WHEN ws_connected = 1 THEN 1 ELSE 0 END), 0) FROM accounts WHERE seller_type != 'channel'),
+			(SELECT COALESCE(SUM(CASE WHEN status = 'online' THEN 1 ELSE 0 END), 0) FROM platform_items WHERE status != 'deleted'),
+			(SELECT COALESCE(SUM(CASE WHEN status = 'auditing' THEN 1 ELSE 0 END), 0) FROM platform_items WHERE status != 'deleted'),
+			(SELECT COALESCE(SUM(CASE WHEN status = 'offline' THEN 1 ELSE 0 END), 0) FROM platform_items WHERE status != 'deleted'),
+			(SELECT COUNT(*) FROM listings WHERE is_preset = 0 AND status IN ('draft', 'approved')),
+			(SELECT COUNT(*) FROM orders),
+			(SELECT COALESCE(SUM(CASE WHEN LOWER(status) IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款') THEN 1 ELSE 0 END), 0) FROM orders)
+	`).Scan(
+		&accountsTotal, &onlineAccounts,
+		&itemsOnline, &itemsAuditing, &itemsOffline,
+		&drafts, &ordersTotal, &ordersPending,
+	)
 
-	var drafts int
-	_ = s.Store.DB.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM listings WHERE is_preset = 0 AND status IN ('draft', 'approved')
-	`).Scan(&drafts)
-
-	var ordersTotal, ordersPending int
-	_ = s.Store.DB.QueryRowContext(ctx, `
-		SELECT
-			COUNT(*),
-			COALESCE(SUM(CASE WHEN LOWER(status) IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款') THEN 1 ELSE 0 END), 0)
-		FROM orders
-	`).Scan(&ordersTotal, &ordersPending)
-
-	// Single GROUP BY SQL query for low-stock products (ZERO N+1!)
+	// Single GROUP BY SQL query for low-stock products (uses partial index ix_inventory_items_avail).
 	type lowStockRow struct {
 		ID             int64  `json:"id"`
 		SKUCode        string `json:"sku_code"`
@@ -73,17 +197,20 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		Alert          int    `json:"alert"`
 	}
 	lowStock := []lowStockRow{}
-	stockRows, err := s.Store.DB.QueryContext(ctx, `
+	if stockRows, err := rdb.QueryContext(ctx, `
 		SELECT p.id, p.sku_code, p.name, p.low_stock_alert,
-		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL THEN 1 ELSE 0 END), 0) AS avail
+		       COALESCE(inv.avail, 0) AS avail
 		FROM products p
-		LEFT JOIN inventory_items i ON i.product_id = p.id
+		LEFT JOIN (
+			SELECT product_id, COUNT(*) AS avail
+			FROM inventory_items
+			WHERE consumed_at IS NULL
+			GROUP BY product_id
+		) inv ON inv.product_id = p.id
 		WHERE p.active = 1 AND LOWER(p.delivery_mode) = 'stock'
-		GROUP BY p.id, p.sku_code, p.name, p.low_stock_alert
-		HAVING avail <= p.low_stock_alert
+		  AND COALESCE(inv.avail, 0) <= p.low_stock_alert
 		ORDER BY avail ASC, p.id ASC
-	`)
-	if err == nil {
+	`); err == nil {
 		defer stockRows.Close()
 		for stockRows.Next() {
 			var row lowStockRow
@@ -104,13 +231,12 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		CreatedAt string `json:"created_at"`
 	}
 	recentAudits := []auditEntry{}
-	auditRows, err := s.Store.DB.QueryContext(ctx, `
+	if auditRows, err := rdb.QueryContext(ctx, `
 		SELECT id, actor, action, detail, created_at
 		FROM audit_logs
 		ORDER BY id DESC
 		LIMIT 10
-	`)
-	if err == nil {
+	`); err == nil {
 		defer auditRows.Close()
 		for auditRows.Next() {
 			var a auditEntry
@@ -131,20 +257,19 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		Balance    map[string]any `json:"balance"`
 	}
 	supList := []supSummary{}
-	supRows, err := s.Store.DB.QueryContext(ctx, `
+	if supRows, err := rdb.QueryContext(ctx, `
 		SELECT id, name, adapter, enabled, last_status, last_error, last_balance, balance_currency, last_checked_at
 		FROM suppliers
 		ORDER BY id ASC
-	`)
-	if err == nil {
+	`); err == nil {
 		defer supRows.Close()
 		for supRows.Next() {
 			var (
-				ss         supSummary
-				lastErr    sql.NullString
-				lastBal    sql.NullFloat64
-				balCurr    sql.NullString
-				lastChk    sql.NullString
+				ss      supSummary
+				lastErr sql.NullString
+				lastBal sql.NullFloat64
+				balCurr sql.NullString
+				lastChk sql.NullString
 			)
 			if scanErr := supRows.Scan(&ss.ID, &ss.Name, &ss.Adapter, &ss.Enabled, &ss.LastStatus, &lastErr, &lastBal, &balCurr, &lastChk); scanErr == nil {
 				if lastErr.Valid && lastErr.String != "" {
@@ -172,7 +297,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"automation_enabled": autoEnabled,
 		"accounts":           accountsTotal,
 		"online_accounts":    onlineAccounts,
@@ -185,28 +310,32 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"low_stock_products": lowStock,
 		"recent_audits":      recentAudits,
 		"suppliers":          supList,
-	})
+	}, nil
 }
 
 func (s *Server) handleSyncTouch(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	rows, err := s.Store.DB.QueryContext(ctx, `
+	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT id FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''
 	`)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "triggered": []int64{}})
 		return
 	}
-	defer rows.Close()
+
+	var candidateIDs []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			candidateIDs = append(candidateIDs, id)
+		}
+	}
+	_ = rows.Close()
 
 	now := time.Now()
 	triggered := []int64{}
 	s.touchMu.Lock()
-	for rows.Next() {
-		var id int64
-		if scanErr := rows.Scan(&id); scanErr != nil {
-			continue
-		}
+	for _, id := range candidateIDs {
 		if last, ok := s.lastTouchAt[id]; ok && now.Sub(last) < 90*time.Second {
 			continue
 		}
@@ -217,13 +346,13 @@ func (s *Server) handleSyncTouch(w http.ResponseWriter, r *http.Request) {
 
 	for _, id := range triggered {
 		accID := id
-		go func() {
+		s.TriggerIncrementalChatSync(accID)
+		s.runTouchTask(func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 			_, _ = xianyu.SyncAccountItems(bgCtx, s.Store, s.RiskGuard, accID, "all", 2, nil)
-		}()
-		s.TriggerIncrementalChatSync(accID)
-		go func() {
+		})
+		s.runTouchTask(func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
 			if cookie, err := s.getAccountCookie(bgCtx, accID); err == nil {
@@ -234,11 +363,27 @@ func (s *Server) handleSyncTouch(w http.ResponseWriter, r *http.Request) {
 					_, _, _ = xianyu.UpsertSyncedOrder(bgCtx, s.Store, accID, node, "live", false)
 				}
 			}
-		}()
+		})
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"triggered": triggered,
 	})
+}
+
+func (s *Server) runTouchTask(fn func()) {
+	if s.touchSem == nil {
+		go fn()
+		return
+	}
+	select {
+	case s.touchSem <- struct{}{}:
+		go func() {
+			defer func() { <-s.touchSem }()
+			fn()
+		}()
+	default:
+		// Skip when background sync workers are already saturated.
+	}
 }

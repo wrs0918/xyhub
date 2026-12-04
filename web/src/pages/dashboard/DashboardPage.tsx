@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
   AlertTriangle,
@@ -24,6 +24,7 @@ import {
   formatCurrency,
   formatPercent,
   formatRelativeTime,
+  getChannelMeta,
 } from '@/lib/utils'
 import { PageHeader } from '@/components/common/PageHeader'
 import { StatCard } from '@/components/common/StatCard'
@@ -48,35 +49,12 @@ import {
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Skeleton } from '@/components/ui/skeleton'
 
-const CHANNEL_LABELS: Record<string, string> = {
-  xianyu: '闲鱼',
-  ggsel: 'GGSel',
-  digiseller: 'GGSel',
-  sellauth: 'SellAuth',
-  redeem: '提卡页',
-  inbound: 'Webhook',
-  webhook: 'Webhook',
-}
-
-function channelLabel(code: string, fallback?: string): string {
-  if (fallback) return fallback
-  const key = code.toLowerCase()
-  return CHANNEL_LABELS[key] ?? code
-}
-
-function channelBadgeVariant(code: string): 'default' | 'info' | 'success' | 'warning' | 'secondary' {
-  const key = code.toLowerCase()
-  if (key === 'xianyu') return 'warning'
-  if (key === 'ggsel' || key === 'digiseller') return 'info'
-  if (key === 'sellauth') return 'default'
-  if (key === 'redeem') return 'success'
-  return 'secondary'
-}
-
 export function DashboardPage() {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const [periodDays, setPeriodDays] = useState<number>(30)
   const [runningWatchdog, setRunningWatchdog] = useState(false)
+  const [syncingCost, setSyncingCost] = useState(false)
 
   const dashboardQuery = useQuery({
     queryKey: ['dashboard'],
@@ -127,6 +105,26 @@ export function DashboardPage() {
       refundOrdersQuery.refetch(),
     ])
     toast.success('经营台数据已刷新')
+  }
+
+  const handleSyncCost = async () => {
+    setSyncingCost(true)
+    try {
+      const res = await apiClient.syncOrdersCost()
+      await Promise.all([
+        profitQuery.refetch(),
+        queryClient.invalidateQueries({ queryKey: ['orders'] }),
+        queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+      ])
+      toast.success(
+        res.message ||
+          `已对账 ${res.orders_reconciled} 笔订单成本，更新 ${res.products_updated} 个商品上游价`
+      )
+    } catch (err) {
+      toast.error(errorMessage(err, '同步上游成本失败'))
+    } finally {
+      setSyncingCost(false)
+    }
   }
 
   const handleRunWatchdog = async () => {
@@ -221,7 +219,7 @@ export function DashboardPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="今日待办与经营总览"
+        title="总览"
         description="全渠道真实净利核算、待办告警、货源余额与近期审计日志"
         badge={
           dashboard && (
@@ -332,7 +330,7 @@ export function DashboardPage() {
           <CardHeader className="pb-3">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <CardTitle className="text-base">今日待办与告警</CardTitle>
+                <CardTitle className="text-base">待办与告警</CardTitle>
                 <CardDescription>优先处理退款纠纷、待发货订单与库存异常</CardDescription>
               </div>
               <Badge variant={todoItems.length > 0 ? 'destructive' : 'success'}>
@@ -345,7 +343,7 @@ export function DashboardPage() {
               <div className="flex items-center gap-3 rounded-lg border border-dashed bg-muted/30 px-4 py-6 text-sm text-muted-foreground">
                 <CheckCircle2 className="size-5 shrink-0 text-emerald-500" />
                 <div>
-                  <div className="font-medium text-foreground">今日暂无紧急待办</div>
+                  <div className="font-medium text-foreground">当前暂无紧急待办</div>
                   <div className="text-xs">账号在线、订单与库存状态良好，可以前往发品或扩展新渠道。</div>
                 </div>
               </div>
@@ -568,12 +566,11 @@ export function DashboardPage() {
                       <TableBody>
                         {profit.by_channel.map((row) => {
                           const riskReserve = row.gross_revenue_cny * 0.02
+                          const chMeta = getChannelMeta(row.channel, row.channel_name)
                           return (
                             <TableRow key={row.channel}>
                               <TableCell>
-                                <Badge variant={channelBadgeVariant(row.channel)}>
-                                  {channelLabel(row.channel, row.channel_name)}
-                                </Badge>
+                                <Badge variant={chMeta.variant}>{chMeta.label}</Badge>
                               </TableCell>
                               <TableCell className="text-right tabular-nums">
                                 {row.orders_count}
@@ -617,10 +614,22 @@ export function DashboardPage() {
 
               {/* SKU Margin Table */}
               <div>
-                <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  <Package className="size-3.5" />
-                  SKU 利润率排行
-                </h3>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    <Package className="size-3.5" />
+                    SKU 利润率排行
+                  </h3>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    disabled={syncingCost}
+                    onClick={() => void handleSyncCost()}
+                  >
+                    <DollarSign className={cn('size-3.5', syncingCost && 'animate-pulse')} />
+                    {syncingCost ? '对账中…' : '同步上游成本'}
+                  </Button>
+                </div>
                 {profit.by_sku.length === 0 ? (
                   <div className="rounded-lg border border-dashed py-6 text-center text-xs text-muted-foreground">
                     暂无 SKU 维度利润数据
@@ -659,7 +668,20 @@ export function DashboardPage() {
                               {formatCurrency(sku.gross_revenue_cny)}
                             </TableCell>
                             <TableCell className="text-right tabular-nums text-muted-foreground">
-                              {formatCurrency(sku.cost_cny)}
+                              {sku.cost_cny > 0 ? (
+                                formatCurrency(sku.cost_cny)
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    navigate(`/orders?q=${encodeURIComponent(sku.product_name)}`)
+                                  }
+                                  className="text-amber-600 underline decoration-dotted underline-offset-2 hover:text-amber-500 dark:text-amber-400"
+                                  title="点击前往订单页录入该商品的上游采购成本"
+                                >
+                                  ¥0 (录入)
+                                </button>
+                              )}
                             </TableCell>
                             <TableCell className="text-right tabular-nums text-muted-foreground">
                               {formatCurrency(sku.fee_cny)}

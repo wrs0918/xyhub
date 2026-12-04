@@ -372,3 +372,145 @@ func TestWebhookSupplier_CallAndSSRF(t *testing.T) {
 		t.Fatalf("unexpected webhook result: %+v", res)
 	}
 }
+
+func TestWebhookSupplier_Preserves19DigitOrderID(t *testing.T) {
+	const exactOrderNo = "5127635378241018940"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Return unquoted 19-digit numeric order_id in JSON response
+		_, _ = w.Write([]byte(`{"content":"KEY-19","order_id":5127635378241018940}`))
+	}))
+	defer srv.Close()
+
+	prod := &db.Product{
+		SKUCode:              "WH-19",
+		WebhookURL:           srv.URL,
+		WebhookMethod:        "POST",
+		WebhookBodyTemplate:  `{"order_no":{order_no},"sku":"{sku_code}"}`,
+		WebhookResponseField: "content",
+	}
+
+	payload, err := BuildWebhookPayload(prod, WebhookRequest{OrderNo: exactOrderNo, AmountCNY: 39.9})
+	if err != nil {
+		t.Fatalf("BuildWebhookPayload error: %v", err)
+	}
+	if got := ContentToText(payload["order_no"]); got != exactOrderNo {
+		t.Fatalf("BuildWebhookPayload corrupted 19-digit order_no: got %q, want %q", got, exactOrderNo)
+	}
+
+	res, err := CallWebhookSupplier(context.Background(), prod, WebhookRequest{OrderNo: exactOrderNo, AmountCNY: 39.9}, WithHTTPClient(srv.Client()), WithAllowPrivate(true))
+	if err != nil {
+		t.Fatalf("CallWebhookSupplier error: %v", err)
+	}
+	if res.ExternalOrderID != exactOrderNo {
+		t.Fatalf("CallWebhookSupplier corrupted 19-digit external_order_id: got %q, want %q", res.ExternalOrderID, exactOrderNo)
+	}
+}
+
+func TestReconcileSupplierOrders_ProdsellerManualOrderUSD(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/v1/orders":
+			_, _ = w.Write([]byte(`{
+				"orders": [
+					{
+						"orderId": "ps-manual-zoom-1",
+						"productId": "zoom-pro-1m",
+						"productName": "Zoom Pro 1 Month Private Account",
+						"quantity": 1,
+						"amount": 0.95,
+						"status": "completed",
+						"createdAt": "` + db.FormatUTCTime(db.NowUTC()) + `"
+					}
+				]
+			}`))
+		case r.Method == "GET" && r.URL.Path == "/v1/products":
+			_, _ = w.Write([]byte(`{
+				"products": [
+					{"id": "zoom-pro-1m", "name": "Zoom Pro 1 Month Private Account", "price": 0.95, "stock": 25, "inStock": true}
+				]
+			}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	cfgJSON := `{
+		"fx": 7.1,
+		"currency": "USD",
+		"auth": {"type": "header", "name": "X-API-Key"},
+		"catalog": {"path": "/products", "items_path": "products"},
+		"order": {"method": "POST", "path": "/orders", "cost_path": "amount"}
+	}`
+	res, err := store.DB.ExecContext(ctx, `
+		INSERT INTO suppliers (name, adapter, base_url, api_key, config_json, enabled, created_at, updated_at)
+		VALUES ('Prodseller', 'generic_http', ?, 'sk_test_123456', ?, 1, ?, ?)
+	`, srv.URL+"/v1", cfgJSON, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert supplier: %v", err)
+	}
+	supID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, created_at, updated_at) VALUES ('acc-1', 'Seller', ?, ?)`, nowStr, nowStr)
+	accID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, delivery_mode, supplier_id, upstream_sku, created_at, updated_at)
+		VALUES ('ZOOM-1M', 'Zoom Pro 1个月独享账号', 'supplier', ?, 'zoom-pro-1m', ?, ?)
+	`, supID, nowStr, nowStr)
+	prodID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO orders (account_id, order_no, product_id, item_title, buyer_nick, amount, quantity, status, channel, paid_at, created_at, updated_at)
+		VALUES (?, '5127635378241018940', ?, 'Zoom Pro 1个月独享账号', '传播幸福者', 39.90, 1, 'shipped', 'xianyu', ?, ?, ?)
+	`, accID, prodID, nowStr, nowStr, nowStr)
+	orderID, _ := res.LastInsertId()
+
+	sup := &db.Supplier{
+		ID:         supID,
+		Name:       "Prodseller",
+		Adapter:    "generic_http",
+		BaseURL:    srv.URL + "/v1",
+		APIKey:     "sk_test_123456",
+		ConfigJSON: cfgJSON,
+		Enabled:    true,
+	}
+
+	rec, err := ReconcileSupplierOrders(ctx, store, sup, 0, WithHTTPClient(srv.Client()), WithAllowPrivate(true))
+	if err != nil {
+		t.Fatalf("ReconcileSupplierOrders error: %v", err)
+	}
+	if rec.OrdersReconciled != 1 || rec.ProductsUpdated != 1 {
+		t.Fatalf("unexpected reconcile summary: %+v", rec)
+	}
+	// $0.95 * 7.1 = 6.745 -> rounded to 6.75 CNY
+	var costCNY float64
+	var extID string
+	if err := store.DB.QueryRowContext(ctx, `SELECT cost_cny, external_order_id FROM fulfillments WHERE order_id = ?`, orderID).Scan(&costCNY, &extID); err != nil {
+		t.Fatalf("query reconciled fulfillment: %v", err)
+	}
+	if costCNY != 6.75 || extID != "ps-manual-zoom-1" {
+		t.Fatalf("reconciled fulfillment = (cost=%v, ext=%q), want (6.75, 'ps-manual-zoom-1')", costCNY, extID)
+	}
+
+	var prodCost float64
+	if err := store.DB.QueryRowContext(ctx, `SELECT upstream_cost_cny FROM products WHERE id = ?`, prodID).Scan(&prodCost); err != nil || prodCost != 6.75 {
+		t.Fatalf("products.upstream_cost_cny = %v (err=%v), want 6.75", prodCost, err)
+	}
+
+	// Idempotent second run: order already has cost_cny > 0, so 0 new reconciliations.
+	rec2, err := ReconcileSupplierOrders(ctx, store, sup, 0, WithHTTPClient(srv.Client()), WithAllowPrivate(true))
+	if err != nil || rec2.OrdersReconciled != 0 {
+		t.Fatalf("second reconcile = (%+v, %v), want 0 new reconciliations", rec2, err)
+	}
+}

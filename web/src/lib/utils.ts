@@ -151,3 +151,27 @@ export function errorMessage(err: unknown, fallback = '操作失败'): string {
   if (typeof err === 'string' && err.trim()) return err
   return fallback
 }
+
+export type ChannelBadgeVariant = 'default' | 'info' | 'success' | 'warning' | 'secondary'
+
+const CHANNEL_META_MAP: Record<string, { label: string; variant: ChannelBadgeVariant }> = {
+  xianyu: { label: '闲鱼', variant: 'warning' },
+  ggsel: { label: 'GGSel', variant: 'info' },
+  digiseller: { label: 'GGSel', variant: 'info' },
+  sellauth: { label: 'SellAuth', variant: 'default' },
+  redeem: { label: '提卡页', variant: 'success' },
+  inbound: { label: 'Webhook', variant: 'secondary' },
+  webhook: { label: 'Webhook', variant: 'secondary' },
+}
+
+export function getChannelMeta(
+  code: string | null | undefined,
+  fallbackLabel?: string
+): { label: string; variant: ChannelBadgeVariant } {
+  const key = (code || 'xianyu').toLowerCase()
+  const found = CHANNEL_META_MAP[key]
+  if (found) {
+    return fallbackLabel ? { ...found, label: fallbackLabel } : found
+  }
+  return { label: fallbackLabel || code || '闲鱼', variant: 'secondary' }
+}

@@ -185,7 +185,7 @@ export function QuickStartPage() {
               刷新状态
             </Button>
             <Button size="sm" onClick={() => navigate('/dashboard')}>
-              进入今日待办
+              进入总览
               <ArrowRight className="size-4" />
             </Button>
           </>
@@ -208,7 +208,7 @@ export function QuickStartPage() {
                 </CardTitle>
                 <CardDescription>
                   {completedCount === steps.length
-                    ? '你的多渠道自动履约环境已就绪，可随时前往今日待办监控经营数据。'
+                    ? '你的多渠道自动履约环境已就绪，可随时前往总览监控经营数据。'
                     : '完成下方剩余步骤，建议在正式放量前先使用试运行（Dry-Run）验证。'}
                 </CardDescription>
               </div>

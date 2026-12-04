@@ -50,13 +50,41 @@ type sellAuthPayload struct {
 	InvoiceID     any     `json:"invoice_id"`
 	ProductID     any     `json:"product_id"`
 	VariantID     any     `json:"variant_id"`
+	VariantName   string  `json:"variant_name"`
+	Variant       any     `json:"variant"`
 	SKU           string  `json:"sku"`
+	SKUSpec       string  `json:"sku_spec"`
 	Email         string  `json:"email"`
 	CustomerEmail string  `json:"customer_email"`
 	Price         float64 `json:"price"`
 	Amount        float64 `json:"amount"`
 	Currency      string  `json:"currency"`
-	Quantity      int     `json:"quantity"`
+	Quantity      any     `json:"quantity"`
+}
+
+func extractSellAuthVariantSpec(p sellAuthPayload) string {
+	if s := strings.TrimSpace(p.SKUSpec); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(p.VariantName); s != "" {
+		return s
+	}
+	switch v := p.Variant.(type) {
+	case string:
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	case map[string]any:
+		for _, k := range []string{"name", "title", "label", "sku"} {
+			if s := anyToIDString(v[k]); s != "" {
+				return s
+			}
+		}
+	}
+	if vID := anyToIDString(p.VariantID); vID != "" {
+		return vID
+	}
+	return ""
 }
 
 func anyToIDString(v any) string {
@@ -115,7 +143,7 @@ func HandleSellAuthWebhook(
 	}
 
 	var payload sellAuthPayload
-	if err := json.Unmarshal(rawBody, &payload); err != nil {
+	if err := unmarshalWithNumber(rawBody, &payload); err != nil {
 		return nil, fmt.Errorf("SellAuth 请求体解析失败: %w", err)
 	}
 	invoiceID := anyToIDString(payload.InvoiceID)
@@ -126,31 +154,35 @@ func HandleSellAuthWebhook(
 		return nil, fmt.Errorf("SellAuth 请求缺少 invoice_id")
 	}
 
+	extItemID := anyToIDString(payload.ProductID)
+	skuSpec := extractSellAuthVariantSpec(payload)
+	qty := parseChannelQty(payload.Quantity)
+
 	var lookupKeys []string
 	if v := anyToIDString(payload.VariantID); v != "" {
 		lookupKeys = append(lookupKeys, v)
 	}
-	if p := anyToIDString(payload.ProductID); p != "" {
-		lookupKeys = append(lookupKeys, p)
+	if extItemID != "" {
+		lookupKeys = append(lookupKeys, extItemID)
 	}
 	if s := strings.TrimSpace(payload.SKU); s != "" {
 		lookupKeys = append(lookupKeys, s)
 	}
-	product, err := resolveMappedProduct(ctx, store, cfgMap, lookupKeys...)
+	product, err := resolveChannelProduct(ctx, store, cfgMap, extItemID, skuSpec, lookupKeys...)
 	if err != nil {
 		return nil, fmt.Errorf("SellAuth 商品映射失败: %w", err)
 	}
 
 	amount := payload.Amount
 	if amount <= 0 {
-		amount = payload.Price
+		amount = payload.Price * float64(qty)
 	}
 	if amount <= 0 {
-		amount = product.DefaultPriceCNY
+		amount = product.DefaultPriceCNY * float64(qty)
 	}
 	if strings.EqualFold(payload.Currency, "USD") {
 		fx := 7.1
-		if f, ok := cfgMap["fx"].(float64); ok && f > 0 {
+		if f := anyToFloat64(cfgMap["fx"]); f > 0 {
 			fx = f
 		}
 		amount = amount * fx
@@ -166,6 +198,9 @@ func HandleSellAuthWebhook(
 		Channel:   "sellauth",
 		OrderNo:   orderNo,
 		Product:   product,
+		ItemID:    firstChannelStr(extItemID, product.SKUCode),
+		SKUSpec:   skuSpec,
+		Quantity:  qty,
 		BuyerID:   buyer,
 		BuyerNick: buyer,
 		AmountCNY: amount,

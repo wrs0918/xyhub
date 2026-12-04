@@ -6,7 +6,7 @@ import {
   Compass,
   Database,
   Globe,
-  ListChecks,
+  LayoutDashboard,
   LogOut,
   Menu,
   MessageCircle,
@@ -52,7 +52,7 @@ export const APP_NAV_GROUPS: NavGroup[] = [
     label: '开始',
     items: [
       { to: '/quickstart', label: '新手引导', hint: '快速完成首次配置', icon: Compass },
-      { to: '/dashboard', label: '今日待办', hint: '核心指标、利润与待办', icon: ListChecks },
+      { to: '/dashboard', label: '总览', hint: '核心指标、利润与待办', icon: LayoutDashboard },
     ],
   },
   {
@@ -173,6 +173,12 @@ export function AppShell({
       ) ?? null
     )
   }, [location.pathname])
+
+  React.useEffect(() => {
+    document.title = activeNav?.label
+      ? `${activeNav.label} · xyhub`
+      : 'xyhub · 多渠道数字商品履约中枢'
+  }, [activeNav?.label])
 
   const renderNav = (isCollapsed: boolean, onItemClick?: () => void) => (
     <nav className="flex flex-col gap-4 px-2 py-3">

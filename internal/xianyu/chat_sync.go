@@ -123,6 +123,50 @@ func isValidPeerNick(name string) bool {
 	return !isAllDigits(s)
 }
 
+func normalizeMediaURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "//") {
+		s = "https:" + s
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return s
+	}
+	return ""
+}
+
+func isLikelyAudioURL(raw string) bool {
+	u := normalizeMediaURL(raw)
+	if u == "" {
+		return false
+	}
+	lower := strings.ToLower(u)
+	if idx := strings.IndexAny(lower, "?#"); idx >= 0 {
+		lower = lower[:idx]
+	}
+	for _, ext := range []string{".amr", ".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".3gp", ".3gpp", ".spx", ".silk", ".flac"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMediaMsgType(t string) bool {
+	return t == "audio" || t == "image" || t == "video"
+}
+
+func isMediaPlaceholder(content string) bool {
+	switch strings.TrimSpace(content) {
+	case "[语音]", "[语音消息]", "[图片]", "[图片消息]", "[视频]", "[视频消息]":
+		return true
+	}
+	return false
+}
+
 func extractImagePayload(content map[string]any, payload map[string]any) {
 	if content == nil || payload == nil {
 		return
@@ -132,7 +176,7 @@ func extractImagePayload(content map[string]any, payload map[string]any) {
 	var urls []string
 	for i, p := range pics {
 		if pm := asMap(p); pm != nil {
-			if u := mapStr(pm, "url"); u != "" {
+			if u := normalizeMediaURL(mapStr(pm, "url")); u != "" {
 				urls = append(urls, u)
 			}
 			if i == 0 {
@@ -142,41 +186,121 @@ func extractImagePayload(content map[string]any, payload map[string]any) {
 		}
 	}
 	if len(urls) == 0 {
-		if u := firstNonEmpty(mapStr(img, "url"), mapStr(content, "picUrl")); u != "" {
+		if u := normalizeMediaURL(firstNonEmpty(mapStr(img, "url"), mapStr(content, "picUrl"), mapStr(content, "imageUrl"))); u != "" {
 			urls = append(urls, u)
 		}
 	}
 	payload["urls"] = urls
 }
 
-func extractAudioPayload(content map[string]any, payload map[string]any) {
-	if content == nil || payload == nil {
-		return
+var audioURLKeys = []string{
+	"url", "audioUrl", "voiceUrl", "downloadUrl", "mediaUrl",
+	"amrUrl", "ossUrl", "playUrl", "fileUrl", "src",
+}
+
+func findFirstURLRecursive(node any, depth int) string {
+	if node == nil || depth > 5 {
+		return ""
 	}
-	audio := asMap(content["audio"])
-	audioURL := firstNonEmpty(
-		mapStr(audio, "url"),
-		mapStr(audio, "audioUrl"),
-		mapStr(audio, "downloadUrl"),
-		mapStr(audio, "mediaUrl"),
-	)
-	if audioURL == "" && audio != nil {
-		keys := make([]string, 0, len(audio))
-		for k := range audio {
+	switch x := node.(type) {
+	case string:
+		return normalizeMediaURL(x)
+	case map[string]any:
+		for _, k := range audioURLKeys {
+			if u := normalizeMediaURL(mapStr(x, k)); u != "" {
+				return u
+			}
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if s, ok := audio[k].(string); ok {
-				s = strings.TrimSpace(s)
-				if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
-					audioURL = s
-					break
+			if s, ok := x[k].(string); ok {
+				if u := normalizeMediaURL(s); u != "" {
+					return u
 				}
 			}
 		}
+		for _, k := range keys {
+			if _, isStr := x[k].(string); !isStr {
+				if u := findFirstURLRecursive(x[k], depth+1); u != "" {
+					return u
+				}
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if u := findFirstURLRecursive(item, depth+1); u != "" {
+				return u
+			}
+		}
 	}
-	dur := asInt(firstNonNil(audio["duration"], audio["audioDuration"], audio["length"]))
+	return ""
+}
+
+func findAudioContainer(content map[string]any) map[string]any {
+	if content == nil {
+		return nil
+	}
+	for _, k := range []string{"audio", "voice", "audioContent", "sound", "audioInfo"} {
+		if m := asMap(content[k]); m != nil {
+			return m
+		}
+	}
+	if m := asMap(content["media"]); m != nil {
+		if findFirstURLRecursive(m, 0) != "" || m["duration"] != nil || m["audioDuration"] != nil {
+			return m
+		}
+	}
+	return nil
+}
+
+func hasAudioContent(content map[string]any) bool {
+	if content == nil {
+		return false
+	}
+	for _, k := range []string{"audio", "voice", "audioContent", "sound", "audioInfo"} {
+		if content[k] != nil {
+			return true
+		}
+	}
+	for _, k := range []string{"audioUrl", "voiceUrl", "amrUrl"} {
+		if normalizeMediaURL(mapStr(content, k)) != "" {
+			return true
+		}
+	}
+	for _, k := range []string{"url", "downloadUrl", "mediaUrl", "ossUrl", "playUrl", "src"} {
+		if isLikelyAudioURL(mapStr(content, k)) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAudioPayload(content map[string]any, payload map[string]any) {
+	if content == nil || payload == nil {
+		return
+	}
+	audio := findAudioContainer(content)
+	audioURL := findFirstURLRecursive(audio, 0)
+	if audioURL == "" {
+		for _, k := range audioURLKeys {
+			if u := normalizeMediaURL(mapStr(content, k)); u != "" {
+				audioURL = u
+				break
+			}
+		}
+	}
+	if audioURL == "" {
+		audioURL = findFirstURLRecursive(content, 0)
+	}
+
+	dur := asInt(firstNonNil(
+		audio["duration"], audio["audioDuration"], audio["voiceDuration"], audio["durationMs"], audio["length"], audio["time"], audio["seconds"],
+		content["duration"], content["audioDuration"], content["voiceDuration"], content["durationMs"], content["length"],
+	))
 	if dur > 600 {
 		dur = (dur + 500) / 1000
 		if dur < 1 {
@@ -186,8 +310,16 @@ func extractAudioPayload(content map[string]any, payload map[string]any) {
 	asrText := strings.TrimSpace(firstNonEmpty(
 		mapStr(audio, "recognition"),
 		mapStr(audio, "asrText"),
+		mapStr(audio, "transcript"),
 		mapStr(audio, "text"),
 		mapStr(audio, "translate"),
+		mapStr(audio, "voiceText"),
+		mapStr(content, "recognition"),
+		mapStr(content, "asrText"),
+		mapStr(content, "transcript"),
+		mapStr(content, "text"),
+		mapStr(content, "translate"),
+		mapStr(content, "voiceText"),
 	))
 	if audioURL != "" {
 		payload["audio_url"] = audioURL
@@ -199,6 +331,108 @@ func extractAudioPayload(content map[string]any, payload map[string]any) {
 	if asrText != "" {
 		payload["transcript"] = asrText
 	}
+}
+
+func parseNormalizedContent(content map[string]any, ct int, payload map[string]any) (msgType, text, orderNo, itemID string) {
+	msgType = "unknown"
+	if content == nil {
+		return msgType, "", "", ""
+	}
+	switch ct {
+	case CTText:
+		msgType = "text"
+		text = mapStr(asMap(content["text"]), "text")
+	case CTImage:
+		msgType = "image"
+		extractImagePayload(content, payload)
+		text = "[图片]"
+	case CTAudio:
+		msgType = "audio"
+		extractAudioPayload(content, payload)
+		text = "[语音]"
+	case CTVideo:
+		msgType = "video"
+		vid := asMap(content["video"])
+		var urls []string
+		if u := normalizeMediaURL(mapStr(vid, "url")); u != "" {
+			urls = append(urls, u)
+		}
+		payload["urls"] = urls
+		payload["snapshot"] = normalizeMediaURL(mapStr(vid, "snapshot"))
+		payload["duration"] = vid["duration"]
+		text = "[视频]"
+	case CTTip:
+		msgType = "tip"
+		text = StripHTML(mapStr(asMap(content["tip"]), "tip"))
+	case CTTextCard:
+		msgType = "card"
+		card := asMap(content["textCard"])
+		title := StripHTML(mapStr(card, "title"))
+		body := StripHTML(mapStr(card, "content"))
+		text = strings.TrimSpace(title + " " + body)
+		payload["title"] = title
+		payload["desc"] = body
+		col := &cardCollected{}
+		collectCard(card, col)
+		payload["url"] = col.url
+		orderNo = col.orderNo
+		itemID = col.itemID
+	case CTDXCardA, CTDXCardB:
+		msgType = "card"
+		col := &cardCollected{}
+		collectCard(asMap(content["dxCard"]), col)
+		if len(col.texts) > 0 {
+			limit := len(col.texts)
+			if limit > 4 {
+				limit = 4
+			}
+			text = strings.Join(col.texts[:limit], " · ")
+			payload["title"] = col.texts[0]
+			if limit > 1 {
+				payload["desc"] = strings.Join(col.texts[1:limit], " ")
+			}
+		} else {
+			text = "[卡片消息]"
+		}
+		payload["url"] = col.url
+		orderNo = col.orderNo
+		itemID = col.itemID
+	case CTTransfer:
+		msgType = "transfer"
+		tr := asMap(content["transfer"])
+		title := StripHTML(mapStr(tr, "title"))
+		body := StripHTML(mapStr(tr, "content"))
+		text = firstNonEmpty(strings.TrimSpace(title+" "+body), "[系统通知]")
+		pageURL := mapStr(asMap(asMap(tr["action"])["page"]), "url")
+		payload["title"] = title
+		payload["desc"] = body
+		payload["url"] = pageURL
+		orderNo = OrderNoFromURL(pageURL)
+	case CTWithdraw:
+		msgType = "withdraw"
+		wd := asMap(content["withdrawTip"])
+		text = firstNonEmpty(mapStr(wd, "withdrawText"), "[撤回了一条消息]")
+		if origin := mapStr(asMap(asMap(wd["originContent"])["text"]), "text"); origin != "" {
+			payload["origin_text"] = origin
+		}
+	case CTEmptySystem:
+		msgType = "tip"
+		text = "[系统消息]"
+	default:
+		if hasAudioContent(content) {
+			msgType = "audio"
+			extractAudioPayload(content, payload)
+			text = "[语音]"
+		} else if content["image"] != nil {
+			msgType = "image"
+			extractImagePayload(content, payload)
+			text = "[图片]"
+		} else if summary := StripHTML(mapStr(asMap(content["lite"]), "summary")); summary != "" {
+			msgType = "card"
+			text = summary
+		}
+	}
+	return msgType, text, orderNo, itemID
 }
 
 // NormalizedSession represents a Goofish IM conversation from IMPaas LWP or pc.session.sync v3.0.
@@ -482,96 +716,9 @@ func NormalizeMessage(raw map[string]any, myIDs map[string]bool, role, peerID st
 	}
 
 	payload := make(map[string]any)
-	text := ""
-	msgType := "unknown"
-	orderNo := ""
-	itemID := ""
-
-	switch ct {
-	case CTText:
-		msgType = "text"
-		text = mapStr(asMap(content["text"]), "text")
-	case CTImage:
-		msgType = "image"
-		extractImagePayload(content, payload)
-		text = "[图片]"
-	case CTAudio:
-		msgType = "audio"
-		extractAudioPayload(content, payload)
-		text = "[语音]"
-	case CTVideo:
-		msgType = "video"
-		vid := asMap(content["video"])
-		var urls []string
-		if u := mapStr(vid, "url"); u != "" {
-			urls = append(urls, u)
-		}
-		payload["urls"] = urls
-		payload["snapshot"] = mapStr(vid, "snapshot")
-		payload["duration"] = vid["duration"]
-		text = "[视频]"
-	case CTTip:
-		msgType = "tip"
-		text = StripHTML(mapStr(asMap(content["tip"]), "tip"))
-	case CTTextCard:
-		msgType = "card"
-		card := asMap(content["textCard"])
-		title := StripHTML(mapStr(card, "title"))
-		body := StripHTML(mapStr(card, "content"))
-		text = strings.TrimSpace(title + " " + body)
-		payload["title"] = title
-		payload["desc"] = body
-		col := &cardCollected{}
-		collectCard(card, col)
-		payload["url"] = col.url
-		orderNo = col.orderNo
-	case CTDXCardA, CTDXCardB:
-		msgType = "card"
-		col := &cardCollected{}
-		collectCard(asMap(content["dxCard"]), col)
-		if len(col.texts) > 0 {
-			limit := len(col.texts)
-			if limit > 4 {
-				limit = 4
-			}
-			text = strings.Join(col.texts[:limit], " · ")
-			payload["title"] = col.texts[0]
-			if limit > 1 {
-				payload["desc"] = strings.Join(col.texts[1:limit], " ")
-			}
-		} else {
-			text = "[卡片消息]"
-		}
-		payload["url"] = col.url
-		orderNo = col.orderNo
-		itemID = col.itemID
-	case CTTransfer:
-		msgType = "transfer"
-		tr := asMap(content["transfer"])
-		title := StripHTML(mapStr(tr, "title"))
-		body := StripHTML(mapStr(tr, "content"))
-		text = firstNonEmpty(strings.TrimSpace(title+" "+body), "[系统通知]")
-		pageURL := mapStr(asMap(asMap(tr["action"])["page"]), "url")
-		payload["title"] = title
-		payload["desc"] = body
-		payload["url"] = pageURL
-		orderNo = OrderNoFromURL(pageURL)
-	case CTWithdraw:
-		msgType = "withdraw"
-		wd := asMap(content["withdrawTip"])
-		text = firstNonEmpty(mapStr(wd, "withdrawText"), "[撤回了一条消息]")
-		payload["origin_text"] = mapStr(asMap(asMap(wd["originContent"])["text"]), "text")
-	case CTEmptySystem:
-		msgType = "tip"
-		text = "[系统消息]"
-	default:
-		if content != nil && content["audio"] != nil {
-			msgType = "audio"
-			extractAudioPayload(content, payload)
-			text = "[语音]"
-		} else {
-			text = fmt.Sprintf("[暂不支持的消息类型 %d]", ct)
-		}
+	msgType, text, orderNo, itemID := parseNormalizedContent(content, ct, payload)
+	if text == "" && msgType == "unknown" {
+		text = fmt.Sprintf("[暂不支持的消息类型 %d]", ct)
 	}
 
 	if args := asMap(raw["args"]); args != nil && orderNo == "" {
@@ -820,99 +967,17 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 					}
 					if effectiveContent["contentType"] != nil {
 						ct = asInt(effectiveContent["contentType"])
+					} else if effectiveContent["type"] != nil {
+						if t := asInt(effectiveContent["type"]); t > 0 {
+							ct = t
+						}
 					}
 				}
 			}
 		}
 
 		if effectiveContent != nil {
-			switch ct {
-			case CTText:
-				msgType = "text"
-				text = mapStr(asMap(effectiveContent["text"]), "text")
-			case CTImage:
-				msgType = "image"
-				extractImagePayload(effectiveContent, payload)
-				text = "[图片]"
-			case CTAudio:
-				msgType = "audio"
-				extractAudioPayload(effectiveContent, payload)
-				text = "[语音]"
-			case CTVideo:
-				msgType = "video"
-				vid := asMap(effectiveContent["video"])
-				var urls []string
-				if u := mapStr(vid, "url"); u != "" {
-					urls = append(urls, u)
-				}
-				payload["urls"] = urls
-				payload["snapshot"] = mapStr(vid, "snapshot")
-				payload["duration"] = vid["duration"]
-				text = "[视频]"
-			case CTTextCard:
-				msgType = "card"
-				card := asMap(effectiveContent["textCard"])
-				title := StripHTML(mapStr(card, "title"))
-				body := StripHTML(mapStr(card, "content"))
-				text = strings.TrimSpace(title + " " + body)
-				payload["title"] = title
-				payload["desc"] = body
-				col := &cardCollected{}
-				collectCard(card, col)
-				payload["url"] = col.url
-				orderNo = col.orderNo
-				itemID = col.itemID
-			case CTTip:
-				msgType = "tip"
-				text = StripHTML(mapStr(asMap(effectiveContent["tip"]), "tip"))
-			case CTTransfer:
-				msgType = "transfer"
-				tr := asMap(effectiveContent["transfer"])
-				title := StripHTML(mapStr(tr, "title"))
-				body := StripHTML(mapStr(tr, "content"))
-				text = firstNonEmpty(strings.TrimSpace(title+" "+body), "[系统通知]")
-				pageURL := mapStr(asMap(asMap(tr["action"])["page"]), "url")
-				payload["title"] = title
-				payload["desc"] = body
-				payload["url"] = pageURL
-				orderNo = OrderNoFromURL(pageURL)
-			case CTDXCardA, CTDXCardB:
-				msgType = "card"
-				col := &cardCollected{}
-				collectCard(asMap(effectiveContent["dxCard"]), col)
-				if len(col.texts) > 0 {
-					limit := len(col.texts)
-					if limit > 4 {
-						limit = 4
-					}
-					text = strings.Join(col.texts[:limit], " · ")
-					payload["title"] = col.texts[0]
-					if limit > 1 {
-						payload["desc"] = strings.Join(col.texts[1:limit], " ")
-					}
-				} else {
-					text = "[卡片消息]"
-				}
-				payload["url"] = col.url
-				orderNo = col.orderNo
-				itemID = col.itemID
-			case CTWithdraw:
-				msgType = "withdraw"
-				wd := asMap(effectiveContent["withdrawTip"])
-				text = firstNonEmpty(mapStr(wd, "withdrawText"), "[撤回了一条消息]")
-			case CTEmptySystem:
-				msgType = "tip"
-				text = "[系统消息]"
-			default:
-				if effectiveContent["audio"] != nil {
-					msgType = "audio"
-					extractAudioPayload(effectiveContent, payload)
-					text = "[语音]"
-				} else if summary := StripHTML(mapStr(asMap(effectiveContent["lite"]), "summary")); summary != "" {
-					msgType = "card"
-					text = summary
-				}
-			}
+			msgType, text, orderNo, itemID = parseNormalizedContent(effectiveContent, ct, payload)
 
 			if text == "" {
 				if summary := StripHTML(mapStr(asMap(effectiveContent["lite"]), "summary")); summary != "" {
@@ -1280,12 +1345,41 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 		msgType := "text"
 		payload := make(map[string]any)
 		extraTexts := []string{mapStr(bizTag, "taskName"), mapStr(extJSON, "taskName")}
-		payload3 := asMap(asMap(message["6"])["3"])
+		contentObj := asMap(message["6"])
+		outerCT := asInt(firstNonNil(contentObj["1"], contentObj["contentType"]))
+		payload3 := asMap(contentObj["3"])
+		var candidateBlobs []any
 		for _, blobKey := range []string{"5", "1", "2"} {
-			rawBlob := payload3[blobKey]
-			if rawBlob == nil {
-				continue
+			if rawBlob := payload3[blobKey]; rawBlob != nil {
+				candidateBlobs = append(candidateBlobs, rawBlob)
 			}
+		}
+		// Also inspect direct LWP MessageContent fields (e.g. contentType=3 audio or contentType=2 image
+		// sent directly on message["6"] without wrapping inside 101 custom payload3).
+		if contentObj != nil {
+			for _, directKey := range []string{"audio", "voice", "audioContent", "image", "4", "5", "6", "2", "content"} {
+				if rawVal := contentObj[directKey]; rawVal != nil {
+					if m := asMap(rawVal); m != nil {
+						if directKey == "audio" || directKey == "voice" || directKey == "audioContent" {
+							candidateBlobs = append(candidateBlobs, map[string]any{"contentType": CTAudio, directKey: m})
+						} else if directKey == "image" {
+							candidateBlobs = append(candidateBlobs, map[string]any{"contentType": CTImage, "image": m})
+						} else {
+							candidateBlobs = append(candidateBlobs, m)
+						}
+					} else if outerCT == CTAudio || outerCT == CTImage {
+						if dec := decodeContentBlob(rawVal); len(dec) > 0 {
+							candidateBlobs = append(candidateBlobs, dec)
+						}
+					}
+				}
+			}
+			if outerCT == CTAudio || hasAudioContent(contentObj) {
+				candidateBlobs = append(candidateBlobs, contentObj)
+			}
+		}
+
+		for _, rawBlob := range candidateBlobs {
 			decoded := decodeContentBlob(rawBlob)
 			if len(decoded) == 0 {
 				continue
@@ -1295,6 +1389,9 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 				contentNode = decoded
 			}
 			ct := asInt(contentNode["contentType"])
+			if ct == 0 && contentNode["type"] != nil {
+				ct = asInt(contentNode["type"])
+			}
 			if ct == 101 {
 				if customData := asMap(contentNode["custom"])["data"]; customData != nil {
 					inner := decodeContentBlob(customData)
@@ -1305,45 +1402,34 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 							contentNode = inner
 						}
 						ct = asInt(contentNode["contentType"])
+						if ct == 0 && contentNode["type"] != nil {
+							ct = asInt(contentNode["type"])
+						}
 					}
 				}
 			}
-			switch ct {
-			case CTText:
-				msgType = "text"
-				if t := mapStr(asMap(contentNode["text"]), "text"); t != "" {
-					text = t
+			if ct == 0 && outerCT > 0 && outerCT != 101 {
+				ct = outerCT
+			}
+
+			parsedType, parsedText, parsedOrder, parsedItem := parseNormalizedContent(contentNode, ct, payload)
+			if parsedType != "" && parsedType != "unknown" {
+				if parsedType == "audio" || msgType != "audio" {
+					msgType = parsedType
 				}
-			case CTImage:
-				msgType = "image"
-				extractImagePayload(contentNode, payload)
-				if text == "" {
-					text = "[图片]"
-				}
-			case CTAudio:
-				msgType = "audio"
-				extractAudioPayload(contentNode, payload)
-				if text == "" {
-					text = "[语音]"
-				}
-			case CTVideo:
-				msgType = "video"
-				if text == "" {
-					text = "[视频]"
-				}
-			case CTTextCard, CTDXCardA, CTDXCardB, CTTransfer:
-				msgType = "card"
-			case CTTip, CTEmptySystem:
-				msgType = "tip"
-			default:
-				if contentNode["audio"] != nil {
-					msgType = "audio"
-					extractAudioPayload(contentNode, payload)
-					if text == "" {
-						text = "[语音]"
-					}
+				if parsedType == "text" && parsedText != "" {
+					text = parsedText
+				} else if text == "" && parsedText != "" {
+					text = parsedText
 				}
 			}
+			if parsedOrder != "" && orderID == "" {
+				orderID = parsedOrder
+			}
+			if parsedItem != "" && itemID == "" {
+				itemID = parsedItem
+			}
+
 			walked := walkPayloadMetadata(decoded)
 			if walked.orderID != "" && orderID == "" {
 				orderID = walked.orderID
@@ -1360,6 +1446,9 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 					text = walked.texts[0]
 				}
 			}
+		}
+		if msgType == "audio" && text == "" {
+			text = "[语音]"
 		}
 
 		if amountCNY == nil {
@@ -1571,23 +1660,73 @@ func isLiveOrLocalSource(source string) bool {
 	return false
 }
 
+func isEmptyPayloadVal(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x) == ""
+	case []string:
+		return len(x) == 0
+	case []any:
+		return len(x) == 0
+	case map[string]any:
+		return len(x) == 0
+	}
+	return false
+}
+
+func extractMediaURLFingerprint(payload map[string]any) string {
+	if payload == nil {
+		return ""
+	}
+	if u := normalizeMediaURL(mapStr(payload, "audio_url")); u != "" {
+		return u
+	}
+	switch urls := payload["urls"].(type) {
+	case []string:
+		for _, raw := range urls {
+			if u := normalizeMediaURL(raw); u != "" {
+				return u
+			}
+		}
+	case []any:
+		for _, item := range urls {
+			if s, ok := item.(string); ok {
+				if u := normalizeMediaURL(s); u != "" {
+					return u
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func hasConflictingMediaURLs(existingPayloadJSON string, incomingPayload map[string]any) bool {
+	a := extractMediaURLFingerprint(parseJSONMap(existingPayloadJSON))
+	b := extractMediaURLFingerprint(incomingPayload)
+	return a != "" && b != "" && a != b
+}
+
 func mergeMessagePayloadJSON(existingPayload string, incoming map[string]any) string {
-	inMap := make(map[string]any, len(incoming)+1)
+	merged := make(map[string]any)
+	if prevMap := parseJSONMap(existingPayload); prevMap != nil {
+		for k, v := range prevMap {
+			if !isEmptyPayloadVal(v) {
+				merged[k] = v
+			}
+		}
+	}
 	for k, v := range incoming {
-		inMap[k] = v
-	}
-	prevMap := parseJSONMap(existingPayload)
-	if prevMap != nil && strings.TrimSpace(asString(inMap["transcript"])) == "" {
-		if prevTranscript := strings.TrimSpace(asString(prevMap["transcript"])); prevTranscript != "" {
-			inMap["transcript"] = prevTranscript
+		if !isEmptyPayloadVal(v) {
+			merged[k] = v
 		}
 	}
-	if len(inMap) == 0 && prevMap != nil && len(prevMap) > 0 {
-		if b, err := json.Marshal(prevMap); err == nil && len(b) > 0 {
-			return string(b)
-		}
+	if len(merged) == 0 {
+		return "{}"
 	}
-	b, _ := json.Marshal(inMap)
+	b, _ := json.Marshal(merged)
 	if len(b) == 0 {
 		return "{}"
 	}
@@ -1606,9 +1745,10 @@ func updateMatchedChatMessage(ctx context.Context, store *db.Store, accountDBID,
 	}
 
 	existingWeakType := existingType == "" || existingType == "unknown" || existingType == "tip"
+	upgradeToMedia := isMediaMsgType(m.Type) && (existingWeakType || isMediaPlaceholder(existingContent) || (m.Type == "audio" && existingType != "audio"))
 	newType := existingType
 	newDir := existingDir
-	if existingWeakType && m.Type != "" && m.Type != "unknown" {
+	if (existingWeakType && m.Type != "" && m.Type != "unknown") || upgradeToMedia {
 		newType = m.Type
 		if m.Direction != "" {
 			newDir = m.Direction
@@ -1620,7 +1760,7 @@ func updateMatchedChatMessage(ctx context.Context, store *db.Store, accountDBID,
 	}
 	newPayload := existingPayload
 	trimmedOld := strings.TrimSpace(existingPayload)
-	if mergedPayload != "{}" && (trimmedOld == "" || trimmedOld == "{}" || existingWeakType || len(mergedPayload) > len(trimmedOld)) {
+	if mergedPayload != "{}" && (trimmedOld == "" || trimmedOld == "{}" || existingWeakType || upgradeToMedia || mergedPayload != trimmedOld) {
 		newPayload = mergedPayload
 	}
 	if strings.TrimSpace(newPayload) == "" {
@@ -1748,6 +1888,9 @@ func UpsertChatMessage(ctx context.Context, store *db.Store, accountDBID int64, 
 
 			incomingIsLiveOrLocal := isLiveOrLocalSource(incomingSource)
 			for _, cand := range candidates {
+				if hasConflictingMediaURLs(cand.payloadJSON, m.Payload) {
+					continue
+				}
 				existingIsLiveOrLocal := isLiveOrLocalSource(cand.source)
 				if existingIsLiveOrLocal != incomingIsLiveOrLocal || isEchoSyntheticExternalID(cand.externalID) {
 					if uErr := updateMatchedChatMessage(ctx, store, accountDBID, cand.id, cand.externalID, cand.msgType, cand.direction, cand.content, cand.payloadJSON, m); uErr != nil {
@@ -1778,6 +1921,9 @@ func UpsertChatMessage(ctx context.Context, store *db.Store, accountDBID int64, 
 		return false, err
 	}
 	affected, _ := res.RowsAffected()
+	if affected > 0 && m.Direction == "out" {
+		MaybePauseConversationOnManualOut(ctx, store, accountDBID, m, incomingSource, created)
+	}
 	return affected > 0, nil
 }
 
@@ -1868,6 +2014,10 @@ func DeduplicateChatMessages(ctx context.Context, store *db.Store, accountDBID i
 				break
 			}
 			if all[j].direction != all[i].direction || all[j].content != all[i].content {
+				continue
+			}
+			// Never collapse two distinct media messages (e.g. consecutive voice notes or images) with different URLs.
+			if urlA, urlB := extractMediaURLFingerprint(parseJSONMap(all[j].payloadJSON)), extractMediaURLFingerprint(parseJSONMap(all[i].payloadJSON)); urlA != "" && urlB != "" && urlA != urlB {
 				continue
 			}
 
@@ -2001,6 +2151,28 @@ func RepairPollutedChatData(ctx context.Context, store *db.Store, accountDBID in
 	if val, found, _ := store.GetSetting(ctx, fixKey, ""); !found || val != "1" {
 		_, _ = store.DB.ExecContext(ctx, `UPDATE chat_conversations SET buyer_avatar = '' WHERE account_id = ?`, accountDBID)
 		_ = store.SetSetting(ctx, fixKey, "1")
+	}
+
+	// Auto-repair any existing voice message rows whose payload already contains audio_url
+	// but whose msg_type or direction was previously misclassified as text/tip/system.
+	if myUID != "" {
+		_, _ = store.DB.ExecContext(ctx, `
+			UPDATE messages
+			SET msg_type = 'audio',
+			    direction = CASE WHEN direction = 'system' THEN (CASE WHEN sender_id = ? THEN 'out' ELSE 'in' END) ELSE direction END
+			WHERE account_id = ?
+			  AND payload_json LIKE '%"audio_url"%'
+			  AND (msg_type != 'audio' OR direction = 'system')
+		`, myUID, accountDBID)
+	} else {
+		_, _ = store.DB.ExecContext(ctx, `
+			UPDATE messages
+			SET msg_type = 'audio',
+			    direction = CASE WHEN direction = 'system' THEN 'in' ELSE direction END
+			WHERE account_id = ?
+			  AND payload_json LIKE '%"audio_url"%'
+			  AND (msg_type != 'audio' OR direction = 'system')
+		`, accountDBID)
 	}
 
 	DeduplicateChatMessages(ctx, store, accountDBID)

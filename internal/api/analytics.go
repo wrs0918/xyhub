@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -8,9 +9,20 @@ import (
 	"github.com/wrs0918/xyhub/internal/analytics"
 )
 
+func (s *Server) configuredFXRate(ctx context.Context) float64 {
+	if s.Store != nil && s.Store.DB != nil {
+		if rawSetting, found, _ := s.Store.GetSetting(ctx, "fx_rate_usd_cny", ""); found {
+			if parsed, err := strconv.ParseFloat(strings.TrimSpace(rawSetting), 64); err == nil && parsed > 0 {
+				return parsed
+			}
+		}
+	}
+	return 7.25
+}
+
 func (s *Server) handleProfitAnalytics(w http.ResponseWriter, r *http.Request) {
 	days := parseQueryInt(r, "days", 30)
-	fx := 7.25
+	fx := s.configuredFXRate(r.Context())
 	if rawFX := strings.TrimSpace(r.URL.Query().Get("fx")); rawFX != "" {
 		if parsed, err := strconv.ParseFloat(rawFX, 64); err == nil && parsed > 0 {
 			fx = parsed

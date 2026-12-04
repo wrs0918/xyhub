@@ -216,6 +216,7 @@ var baseSchemaDDL = []string{
 		status VARCHAR(32) NOT NULL DEFAULT 'unknown',
 		source VARCHAR(16) NOT NULL DEFAULT 'live',
 		channel VARCHAR(32) DEFAULT 'xianyu',
+		sku_spec TEXT NOT NULL DEFAULT '',
 		is_history BOOLEAN NOT NULL DEFAULT 0,
 		order_created_at DATETIME,
 		paid_at DATETIME,
@@ -256,6 +257,7 @@ var baseSchemaDDL = []string{
 		order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
 		order_no VARCHAR(128) NOT NULL DEFAULT '',
 		consumed_at DATETIME,
+		expires_at DATETIME,
 		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
 	`CREATE TABLE IF NOT EXISTS fulfillments (
@@ -271,6 +273,7 @@ var baseSchemaDDL = []string{
 		supplier_id INTEGER,
 		cost_cny NUMERIC(12, 2),
 		upstream_status VARCHAR(32) NOT NULL DEFAULT '',
+		sub_deliveries_json TEXT NOT NULL DEFAULT '',
 		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
@@ -341,24 +344,48 @@ var baseSchemaDDL = []string{
 		created_at VARCHAR(40) NOT NULL,
 		updated_at VARCHAR(40) NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS product_spec_mappings (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		account_id INTEGER NOT NULL DEFAULT 0,
+		platform_item_id TEXT NOT NULL DEFAULT '',
+		spec_keyword TEXT NOT NULL,
+		product_id INTEGER NOT NULL,
+		priority INTEGER NOT NULL DEFAULT 0,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
 }
 
 var postMigrationIndexes = []string{
+	`CREATE INDEX IF NOT EXISTS ix_accounts_seller_enabled ON accounts (seller_type, enabled)`,
 	`CREATE INDEX IF NOT EXISTS ix_products_supplier_id ON products (supplier_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_products_active_mode ON products (active, delivery_mode)`,
 	`CREATE INDEX IF NOT EXISTS ix_platform_items_account_id ON platform_items (account_id)`,
 	`CREATE INDEX IF NOT EXISTS ix_platform_items_item_id ON platform_items (item_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_platform_items_status ON platform_items (status)`,
+	`CREATE INDEX IF NOT EXISTS ix_platform_items_product_status ON platform_items (product_id, status)`,
 	`CREATE INDEX IF NOT EXISTS ix_listings_source_listing_id ON listings (source_listing_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_listings_preset_status ON listings (is_preset, status)`,
 	`CREATE INDEX IF NOT EXISTS ix_messages_conversation_id ON messages (conversation_id)`,
 	`CREATE INDEX IF NOT EXISTS ix_messages_thread ON messages (account_id, conversation_id, created_at, id)`,
 	`CREATE INDEX IF NOT EXISTS ix_chat_conversations_account_id ON chat_conversations (account_id)`,
 	`CREATE INDEX IF NOT EXISTS ix_chat_conversations_conversation_id ON chat_conversations (conversation_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_chat_conversations_order_no ON chat_conversations (account_id, order_no)`,
+	`CREATE INDEX IF NOT EXISTS ix_chat_conversations_buyer ON chat_conversations (account_id, buyer_id, last_message_at DESC)`,
 	`CREATE INDEX IF NOT EXISTS ix_orders_account_status_created ON orders (account_id, status, created_at, id)`,
 	`CREATE INDEX IF NOT EXISTS ix_orders_channel_status ON orders (channel, status, created_at)`,
+	`CREATE INDEX IF NOT EXISTS ix_orders_status ON orders (status)`,
+	`CREATE INDEX IF NOT EXISTS ix_orders_product_id ON orders (product_id)`,
 	`CREATE INDEX IF NOT EXISTS ix_inventory_items_product_id ON inventory_items (product_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_inventory_items_avail ON inventory_items (product_id, id) WHERE consumed_at IS NULL`,
+	`CREATE INDEX IF NOT EXISTS ix_inventory_items_order_id ON inventory_items (order_id) WHERE order_id IS NOT NULL`,
 	`CREATE INDEX IF NOT EXISTS ix_inventory_items_content_hash ON inventory_items (content_hash)`,
+	`CREATE INDEX IF NOT EXISTS ix_fulfillments_status_updated ON fulfillments (status, updated_at)`,
 	`CREATE INDEX IF NOT EXISTS ix_redeem_codes_product_status ON redeem_codes (product_id, status)`,
 	`CREATE INDEX IF NOT EXISTS ix_redeem_codes_batch ON redeem_codes (batch_id)`,
 	`CREATE INDEX IF NOT EXISTS ix_compliance_rules_mode_enabled ON compliance_rules (mode, enabled)`,
+	`CREATE INDEX IF NOT EXISTS ix_product_spec_mappings_lookup ON product_spec_mappings (enabled, platform_item_id, priority DESC)`,
+	`CREATE INDEX IF NOT EXISTS ix_product_spec_mappings_product ON product_spec_mappings (product_id)`,
 }
 
 type columnMigration struct {
@@ -409,10 +436,12 @@ var columnMigrations = map[string][]columnMigration{
 		{name: "closed_at", def: "DATETIME"},
 		{name: "rated_at", def: "DATETIME"},
 		{name: "channel", def: "VARCHAR(32) DEFAULT 'xianyu'"},
+		{name: "sku_spec", def: "TEXT NOT NULL DEFAULT ''"},
 	},
 	"inventory_items": {
 		{name: "content_hash", def: "VARCHAR(64) DEFAULT ''"},
 		{name: "order_no", def: "VARCHAR(128) DEFAULT ''"},
+		{name: "expires_at", def: "DATETIME"},
 	},
 	"fulfillments": {
 		{name: "mode", def: "VARCHAR(24) DEFAULT ''"},
@@ -423,6 +452,7 @@ var columnMigrations = map[string][]columnMigration{
 		{name: "supplier_id", def: "INTEGER"},
 		{name: "cost_cny", def: "NUMERIC(12, 2)"},
 		{name: "upstream_status", def: "VARCHAR(32) DEFAULT ''"},
+		{name: "sub_deliveries_json", def: "TEXT NOT NULL DEFAULT ''"},
 	},
 	"products": {
 		{name: "supplier_id", def: "INTEGER REFERENCES suppliers(id) ON DELETE SET NULL"},

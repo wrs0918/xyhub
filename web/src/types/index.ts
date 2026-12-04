@@ -2,33 +2,11 @@
 // Core Domain Types (self-contained so legacy src/types.ts can be removed)
 // ---------------------------------------------------------------------------
 
-export type NavPageId =
-  | 'quickstart'
-  | 'dashboard'
-  | 'accounts'
-  | 'items'
-  | 'cards'
-  | 'publish'
-  | 'delivery'
-  | 'operations'
-  | 'settings'
-
-export type OperationsTabId = 'orders' | 'messages' | 'rules'
-
-export type DeliveryTabId = 'suppliers' | 'rules' | 'stock'
-
 export interface AuthMeResponse {
   authenticated?: boolean
   username: string
   csrf_token: string
   auth_mode?: string
-}
-
-export interface HealthStatus {
-  status: string
-  automation: boolean
-  online_accounts: number
-  total_accounts: number
 }
 
 export interface LowStockProductSummary {
@@ -347,10 +325,13 @@ export interface DeliveryProduct {
   webhook_response_field: string
   webhook_timeout_sec: number
   low_stock_alert: number
+  low_stock_threshold?: number
+  min_price_cny?: number
   auto_relist: boolean
   active: boolean
   stock_available: number
   stock_used: number
+  stock_expired?: number
   supplier_id?: number | null
   upstream_sku?: string
   supplier_params?: Record<string, unknown>
@@ -380,6 +361,8 @@ export interface DeliveryProductInput {
   webhook_response_field?: string
   webhook_timeout_sec?: number
   low_stock_alert?: number
+  low_stock_threshold?: number
+  min_price_cny?: number
   auto_relist?: boolean
   active?: boolean
   supplier_id?: number | null
@@ -392,21 +375,18 @@ export interface DeliveryProductInput {
   auto_downshelf_on_oos?: boolean
 }
 
-export interface WebhookTestResponse {
-  ok: boolean
-  dry_run?: boolean
-  status_code?: number | null
-  sample_content?: string | null
-  warning?: string | null
-  error?: string | null
-}
-
 export interface InventoryItemRecord {
   id: number
   product_id: number
   content_masked: string
   content?: string
   consumed: boolean
+  expired?: boolean
+  status?: 'available' | 'consumed' | 'expired' | string
+  batch_tag?: string
+  expires_at?: string | null
+  order_id?: number | null
+  consumed_order_id?: number | null
   order_no?: string | null
   created_at?: string
   consumed_at?: string | null
@@ -419,8 +399,34 @@ export interface InventoryListResponse {
 
 export interface InventoryImportResponse {
   added: number
+  imported?: number
   skipped_duplicates: number
   available: number
+  available_count?: number
+}
+
+export interface StockImportPayload {
+  lines: string[]
+  expires_at?: string | null
+  batch_tag?: string
+  skip_duplicates?: boolean
+}
+
+export interface StockDedupResponse {
+  ok?: boolean
+  removed: number
+  available_count: number
+}
+
+export interface StockPurgePayload {
+  scope?: 'expired' | 'available'
+  ids?: number[]
+}
+
+export interface StockPurgeResponse {
+  ok?: boolean
+  deleted: number
+  available_count?: number
 }
 
 export interface OrderRecord {
@@ -434,6 +440,7 @@ export interface OrderRecord {
   buyer_nick?: string
   conversation_id: string
   item_title: string
+  sku_spec?: string
   quantity: number
   amount_cny?: number
   amount?: number
@@ -448,6 +455,35 @@ export interface OrderRecord {
   fulfillment_mode?: string | null
   fulfillment_error?: string | null
   delivered_preview?: string | null
+  cost_cny?: number | null
+  supplier_id?: number | null
+  upstream_order_id?: string | null
+}
+
+export interface OrderCostUpdatePayload {
+  cost?: number
+  currency?: 'USD' | 'CNY' | string
+  cost_cny?: number
+  fx_rate?: number
+  supplier_id?: number
+  upstream_order_id?: string
+}
+
+export interface OrderCostUpdateResponse {
+  ok: boolean
+  order_id: number
+  cost: number
+  currency: string
+  fx_rate: number
+  cost_cny: number
+}
+
+export interface SyncOrdersCostResponse {
+  ok: boolean
+  orders_reconciled: number
+  products_updated: number
+  message: string
+  results?: Array<Record<string, unknown>>
 }
 
 export interface OrderSyncResponse {
@@ -530,6 +566,77 @@ export interface AutoReplyRuleInput {
   reply_text: string
   account_id: number | null
   enabled: boolean
+}
+
+export interface AiCsConfig {
+  ai_enabled?: boolean
+  ai_api_key_set?: boolean
+  ai_base_url?: string
+  ai_model?: string
+  ai_cs_enabled: boolean
+  ai_cs_system_prompt: string
+  default_system_prompt?: string
+  ai_cs_max_discount_pct: number
+  ai_cs_takeover_pause_minutes: number
+}
+
+export interface AiCsConfigPatch {
+  ai_cs_enabled?: boolean
+  ai_cs_system_prompt?: string
+  ai_cs_max_discount_pct?: number
+  ai_cs_takeover_pause_minutes?: number
+}
+
+export interface AiCsTestPayload {
+  message: string
+  item_title?: string
+  item_price?: number
+  min_price_cny?: number
+  max_discount_pct?: number
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>
+}
+
+export interface AiCsTestResponse {
+  ok?: boolean
+  reply: string
+  intent: string
+  floor_price: number
+  triggered_guardrail: boolean | string
+  guardrail_reason?: string
+  buyer_offer?: number | null
+  compliance_sanitized?: boolean
+  llm_used?: boolean
+  notice?: string
+}
+
+export interface ConversationAiPauseResponse {
+  ok?: boolean
+  paused?: boolean
+  ai_paused_until: string | null
+}
+
+export interface SpecMapping {
+  id: number
+  account_id: number
+  account_nickname?: string
+  platform_item_id: string
+  item_title?: string
+  spec_keyword: string
+  product_id: number
+  product_name?: string
+  sku_code?: string
+  priority: number
+  enabled: boolean
+  created_at?: string
+}
+
+export interface SpecMappingInput {
+  account_id?: number
+  platform_item_id?: string
+  spec_keyword: string
+  product_id: number
+  priority?: number
+  enabled?: boolean
 }
 
 // ---------------------------------------------------------------------------

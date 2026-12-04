@@ -1,18 +1,11 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { flexRender } from '@tanstack/react-table'
-import {
-  getCoreRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
-  useLegacyTable,
-  type LegacyColumnDef,
-} from '@tanstack/react-table/legacy'
 import {
   ChevronLeft,
   ChevronRight,
   ClipboardList,
+  DollarSign,
   Eye,
   History,
   RefreshCw,
@@ -26,6 +19,7 @@ import {
   errorMessage,
   formatDateTime,
   formatPrice,
+  getChannelMeta,
 } from '@/lib/utils'
 import type { OrderRecord } from '@/types/index'
 import { PageHeader } from '@/components/common/PageHeader'
@@ -62,23 +56,9 @@ import {
 } from './OrderDrawer'
 import { EvidencePackDialog } from './EvidencePackDialog'
 
-const CHANNEL_META: Record<
-  string,
-  { label: string; variant: 'warning' | 'info' | 'default' | 'success' | 'secondary' }
-> = {
-  xianyu: { label: '闲鱼', variant: 'warning' },
-  ggsel: { label: 'GGSel', variant: 'info' },
-  digiseller: { label: 'GGSel', variant: 'info' },
-  sellauth: { label: 'SellAuth', variant: 'default' },
-  redeem: { label: '提卡页', variant: 'success' },
-  inbound: { label: 'Webhook', variant: 'secondary' },
-  webhook: { label: 'Webhook', variant: 'secondary' },
-}
+const PAGE_SIZE = 20
 
 export interface OrdersPageProps {
-  accounts?: unknown[]
-  notify?: (type: 'success' | 'error' | 'info', text: string) => void
-  onNavigate?: unknown
   initialStatus?: string
   initialKeyword?: string
   onOpenChat?: (target: OpenChatTarget) => void
@@ -113,6 +93,8 @@ export function OrdersPage(props: OrdersPageProps = {}) {
   )
   const [syncing, setSyncing] = useState(false)
   const [historySyncing, setHistorySyncing] = useState(false)
+  const [costSyncing, setCostSyncing] = useState(false)
+  const [pageIndex, setPageIndex] = useState(0)
 
   // Selected order for slide-over drawer
   const [drawerOrder, setDrawerOrder] = useState<OrderRecord | null>(null)
@@ -176,7 +158,7 @@ export function OrdersPage(props: OrdersPageProps = {}) {
         }
       }
       if (kw) {
-        const hay = `${o.order_no} ${o.item_title} ${o.buyer_id} ${o.buyer_nick ?? ''}`.toLowerCase()
+        const hay = `${o.order_no} ${o.item_title} ${o.sku_spec ?? ''} ${o.buyer_id} ${o.buyer_nick ?? ''}`.toLowerCase()
         if (!hay.includes(kw)) return false
       }
       return true
@@ -198,6 +180,24 @@ export function OrdersPage(props: OrdersPageProps = {}) {
       toast.error(errorMessage(err, '同步最新订单失败'))
     } finally {
       setSyncing(false)
+    }
+  }
+
+  const handleSyncCost = async () => {
+    setCostSyncing(true)
+    try {
+      const res = await apiClient.syncOrdersCost()
+      void queryClient.invalidateQueries({ queryKey: ['orders'] })
+      void queryClient.invalidateQueries({ queryKey: ['analytics-profit'] })
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+      toast.success(
+        res.message ||
+          `已对账 ${res.orders_reconciled} 笔订单成本，更新 ${res.products_updated} 个商品上游价`
+      )
+    } catch (err) {
+      toast.error(errorMessage(err, '同步上游成本失败'))
+    } finally {
+      setCostSyncing(false)
     }
   }
 
@@ -239,118 +239,20 @@ export function OrdersPage(props: OrdersPageProps = {}) {
     navigate(`/chat?${params.toString()}`)
   }
 
-  const columns = useMemo<LegacyColumnDef<OrderRecord>[]>(
-    () => [
-      {
-        accessorKey: 'channel',
-        header: '渠道',
-        cell: ({ row }) => {
-          const key = (row.original.channel || 'xianyu').toLowerCase()
-          const meta = CHANNEL_META[key] ?? {
-            label: row.original.channel || '闲鱼',
-            variant: 'secondary' as const,
-          }
-          return <Badge variant={meta.variant}>{meta.label}</Badge>
-        },
-      },
-      {
-        accessorKey: 'order_no',
-        header: '订单 / 商品',
-        cell: ({ row }) => {
-          const o = row.original
-          return (
-            <div className="min-w-[220px] max-w-[340px] space-y-0.5">
-              <div className="line-clamp-1 text-sm font-medium">{o.item_title}</div>
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <span className="font-mono">{o.order_no}</span>
-                <span>·</span>
-                <span>买家 {o.buyer_nick || o.buyer_id}</span>
-              </div>
-            </div>
-          )
-        },
-      },
-      {
-        id: 'amount',
-        header: '金额',
-        cell: ({ row }) => (
-          <div className="tabular-nums">
-            <div className="font-semibold">
-              {formatPrice(row.original.amount_cny ?? row.original.amount)}
-            </div>
-            <div className="text-xs text-muted-foreground">× {row.original.quantity}</div>
-          </div>
-        ),
-      },
-      {
-        accessorKey: 'status',
-        header: '订单状态',
-        cell: ({ row }) => (
-          <Badge variant={getOrderStatusBadgeVariant(row.original.status)}>
-            {formatOrderStatusLabel(row.original.status)}
-          </Badge>
-        ),
-      },
-      {
-        accessorKey: 'fulfillment_status',
-        header: '履约状态',
-        cell: ({ row }) => {
-          const meta = getFulfillmentStatusMeta(row.original)
-          return <Badge variant={meta.variant}>{meta.label}</Badge>
-        },
-      },
-      {
-        accessorKey: 'paid_at',
-        header: '下单 / 付款时间',
-        cell: ({ row }) => (
-          <span className="text-xs text-muted-foreground font-mono">
-            {formatDateTime(row.original.paid_at || row.original.order_created_at)}
-          </span>
-        ),
-      },
-      {
-        id: 'actions',
-        header: () => <div className="text-right">操作</div>,
-        cell: ({ row }) => {
-          const o = row.original
-          const isRefund = classifyOrderTab(o.status) === 'refund'
-          return (
-            <div className="flex items-center justify-end gap-1.5">
-              <Button
-                variant={isRefund ? 'destructive' : 'ghost'}
-                size="sm"
-                className="h-7 px-2 text-xs"
-                title="生成闲鱼小法庭维权证据包"
-                onClick={() => setEvidenceOrder(o)}
-              >
-                <Scale className="size-3.5" />
-                证据包
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-7 px-2.5 text-xs"
-                onClick={() => setDrawerOrder(o)}
-              >
-                <Eye className="size-3.5" />
-                详情
-              </Button>
-            </div>
-          )
-        },
-      },
-    ],
-    []
-  )
+  useEffect(() => {
+    setPageIndex(0)
+  }, [statusTab, channelFilter, accountFilter, searchText])
 
-  const table = useLegacyTable({
-    data: filteredOrders,
-    columns,
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    initialState: { pagination: { pageIndex: 0, pageSize: 20 } },
-  })
+  const totalPages = Math.max(1, Math.ceil(filteredOrders.length / PAGE_SIZE))
+  const safePageIndex = Math.min(pageIndex, totalPages - 1)
+  const pagedOrders = useMemo(
+    () =>
+      filteredOrders.slice(
+        safePageIndex * PAGE_SIZE,
+        (safePageIndex + 1) * PAGE_SIZE
+      ),
+    [filteredOrders, safePageIndex]
+  )
 
   return (
     <div className="space-y-5">
@@ -366,6 +268,15 @@ export function OrdersPage(props: OrdersPageProps = {}) {
         }
         actions={
           <>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={costSyncing}
+              onClick={() => void handleSyncCost()}
+            >
+              <DollarSign className={cn('size-4', costSyncing && 'animate-pulse')} />
+              {costSyncing ? '对账中…' : '同步上游成本'}
+            </Button>
             <Button
               variant="outline"
               size="sm"
@@ -479,54 +390,139 @@ export function OrdersPage(props: OrdersPageProps = {}) {
           <div className="rounded-xl border bg-card">
             <Table>
               <TableHeader>
-                {table.getHeaderGroups().map((hg) => (
-                  <TableRow key={hg.id}>
-                    {hg.headers.map((header) => (
-                      <TableHead key={header.id}>
-                        {header.isPlaceholder
-                          ? null
-                          : flexRender(
-                              header.column.columnDef.header,
-                              header.getContext()
-                            )}
-                      </TableHead>
-                    ))}
-                  </TableRow>
-                ))}
+                <TableRow>
+                  <TableHead>渠道</TableHead>
+                  <TableHead>订单 / 商品</TableHead>
+                  <TableHead>金额</TableHead>
+                  <TableHead>订单状态</TableHead>
+                  <TableHead>履约状态</TableHead>
+                  <TableHead>下单 / 付款时间</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
               </TableHeader>
               <TableBody>
-                {table.getRowModel().rows.map((row) => (
-                  <TableRow
-                    key={row.id}
-                    className="cursor-pointer"
-                    onClick={() => setDrawerOrder(row.original)}
-                  >
-                    {row.getVisibleCells().map((cell) => (
-                      <TableCell
-                        key={cell.id}
-                        onClick={
-                          cell.column.id === 'actions'
-                            ? (e) => e.stopPropagation()
-                            : undefined
-                        }
-                      >
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                {pagedOrders.map((o) => {
+                  const meta = getChannelMeta(o.channel)
+                  const fulfillMeta = getFulfillmentStatusMeta(o)
+                  const isRefund = classifyOrderTab(o.status) === 'refund'
+                  return (
+                    <TableRow
+                      key={o.id}
+                      className="cursor-pointer"
+                      onClick={() => setDrawerOrder(o)}
+                    >
+                      <TableCell>
+                        <Badge variant={meta.variant}>{meta.label}</Badge>
                       </TableCell>
-                    ))}
-                  </TableRow>
-                ))}
+                      <TableCell>
+                        <div className="min-w-[220px] max-w-[360px] space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="line-clamp-1 text-sm font-medium">
+                              {o.item_title}
+                            </span>
+                          </div>
+                          {(o.sku_spec || o.quantity > 1) && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {o.sku_spec && (
+                                <Badge
+                                  variant="info"
+                                  className="h-5 px-1.5 text-[10px] font-normal"
+                                >
+                                  规格：{o.sku_spec}
+                                </Badge>
+                              )}
+                              {o.quantity > 1 && (
+                                <Badge
+                                  variant="warning"
+                                  className="h-5 px-1.5 font-mono text-[10px] font-semibold"
+                                >
+                                  × {o.quantity}
+                                </Badge>
+                              )}
+                            </div>
+                          )}
+                          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                            <span className="font-mono">{o.order_no}</span>
+                            <span>·</span>
+                            <span>买家 {o.buyer_nick || o.buyer_id}</span>
+                          </div>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="tabular-nums">
+                          <div className="font-semibold">
+                            {formatPrice(o.amount_cny ?? o.amount)}
+                          </div>
+                          <div className="text-xs text-muted-foreground">
+                            <span
+                              className={cn(
+                                o.quantity > 1 &&
+                                  'font-mono font-semibold text-amber-600 dark:text-amber-400'
+                              )}
+                            >
+                              × {o.quantity}
+                            </span>
+                            {o.cost_cny != null && o.cost_cny > 0 && (
+                              <span className="ml-1.5 text-emerald-600 dark:text-emerald-400">
+                                · 成本 {formatPrice(o.cost_cny)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={getOrderStatusBadgeVariant(o.status)}>
+                          {formatOrderStatusLabel(o.status)}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={fulfillMeta.variant}>{fulfillMeta.label}</Badge>
+                      </TableCell>
+                      <TableCell>
+                        <span className="text-xs text-muted-foreground font-mono">
+                          {formatDateTime(o.paid_at || o.order_created_at)}
+                        </span>
+                      </TableCell>
+                      <TableCell onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center justify-end gap-1.5">
+                          <Button
+                            variant={isRefund ? 'destructive' : 'ghost'}
+                            size="sm"
+                            className="h-7 px-2 text-xs"
+                            title="生成闲鱼小法庭维权证据包"
+                            onClick={() => setEvidenceOrder(o)}
+                          >
+                            <Scale className="size-3.5" />
+                            证据包
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2.5 text-xs"
+                            onClick={() => setDrawerOrder(o)}
+                          >
+                            <Eye className="size-3.5" />
+                            详情
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
               </TableBody>
             </Table>
           </div>
 
           <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <div>共 {filteredOrders.length} 笔订单</div>
+            <div>
+              共 {filteredOrders.length} 笔订单 · 第 {safePageIndex + 1} / {totalPages} 页
+            </div>
             <div className="flex items-center gap-1.5">
               <Button
                 variant="outline"
                 size="sm"
-                disabled={!table.getCanPreviousPage()}
-                onClick={() => table.previousPage()}
+                disabled={safePageIndex <= 0}
+                onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
               >
                 <ChevronLeft className="size-4" />
                 上一页
@@ -534,8 +530,8 @@ export function OrdersPage(props: OrdersPageProps = {}) {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={!table.getCanNextPage()}
-                onClick={() => table.nextPage()}
+                disabled={safePageIndex >= totalPages - 1}
+                onClick={() => setPageIndex((p) => Math.min(totalPages - 1, p + 1))}
               >
                 下一页
                 <ChevronRight className="size-4" />

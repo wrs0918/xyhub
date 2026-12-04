@@ -102,7 +102,7 @@ func ComputeProfit(ctx context.Context, store *db.Store, days int, fxRate float6
 		fxRate = 7.1
 	}
 
-	var args []any
+	args := []any{fxRate}
 	timeFilter := ""
 	if days > 0 {
 		cutoff := db.FormatUTCTime(time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour))
@@ -118,7 +118,17 @@ SELECT
 	COUNT(o.id) AS order_count,
 	SUM(CASE WHEN LOWER(o.status) IN ('refunded', '已退款') THEN 1 ELSE 0 END) AS refund_count,
 	COALESCE(SUM(o.amount), 0.0) AS gross_revenue_cny,
-	COALESCE(SUM(COALESCE(f.cost_cny, 0.0)), 0.0) AS upstream_cost_cny,
+	COALESCE(SUM(
+		CASE
+			WHEN f.cost_cny IS NOT NULL AND f.cost_cny > 0 THEN f.cost_cny
+			WHEN p.upstream_cost_cny IS NOT NULL AND p.upstream_cost_cny > 0 THEN p.upstream_cost_cny * MAX(COALESCE(o.quantity, 1), 1)
+			WHEN p.supplier_params_json IS NOT NULL AND json_valid(p.supplier_params_json) AND CAST(COALESCE(json_extract(p.supplier_params_json, '$.cost_cny'), 0) AS REAL) > 0
+				THEN CAST(json_extract(p.supplier_params_json, '$.cost_cny') AS REAL) * MAX(COALESCE(o.quantity, 1), 1)
+			WHEN p.supplier_params_json IS NOT NULL AND json_valid(p.supplier_params_json) AND CAST(COALESCE(json_extract(p.supplier_params_json, '$.cost_usd'), 0) AS REAL) > 0
+				THEN CAST(json_extract(p.supplier_params_json, '$.cost_usd') AS REAL) * ? * MAX(COALESCE(o.quantity, 1), 1)
+			ELSE 0.0
+		END
+	), 0.0) AS upstream_cost_cny,
 	COALESCE(SUM(
 		CASE
 			WHEN LOWER(o.status) IN ('refunded', '已退款') THEN 0.0

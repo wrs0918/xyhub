@@ -23,7 +23,6 @@ import (
 const (
 	// MaxResponseBytes caps upstream HTTP responses at 2MB.
 	MaxResponseBytes = 2 * 1024 * 1024
-	defaultTimeout   = 20 * time.Second
 )
 
 // BuildOption configures how a SupplierAdapter is constructed (primarily for testing).
@@ -506,9 +505,10 @@ func boolFromAny(v any) bool {
 	return false
 }
 
-// Round2 rounds a float64 to 2 decimal places.
+// Round2 rounds a float64 to 2 decimal places (with 1e-9 decimal half-up stability
+// so e.g. 0.95 * 7.1 = 6.744999999999999 rounds cleanly to 6.75).
 func Round2(v float64) float64 {
-	return math.Round(v*100) / 100
+	return math.Round(v*100+math.Copysign(1e-9, v)) / 100
 }
 
 func floatPtr(v float64) *float64 {

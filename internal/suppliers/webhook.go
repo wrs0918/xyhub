@@ -20,28 +20,31 @@ import (
 
 // WebhookRequest holds order context for a legacy outbound webhook supplier call.
 type WebhookRequest struct {
-	OrderNo      string
-	AccountID    string
-	BuyerID      string
-	ItemID       string
-	Quantity     int
-	AmountCNY    float64
-	DryRun       bool
-	ExtraHeaders map[string]string
+	OrderNo        string
+	AccountID      string
+	BuyerID        string
+	ItemID         string
+	Quantity       int
+	SubIndex       int
+	IdempotencyKey string
+	AmountCNY      float64
+	DryRun         bool
+	ExtraHeaders   map[string]string
 }
 
 // WebhookResult is returned by CallWebhookSupplier.
 type WebhookResult struct {
-	OK              bool   `json:"ok"`
-	StatusCode      int    `json:"status_code"`
-	Content         string `json:"content"`
-	ExternalOrderID string `json:"external_order_id"`
-	Raw             any    `json:"raw,omitempty"`
+	OK              bool     `json:"ok"`
+	StatusCode      int      `json:"status_code"`
+	Content         string   `json:"content"`
+	ExternalOrderID string   `json:"external_order_id"`
+	CostCNY         *float64 `json:"cost_cny,omitempty"`
+	Raw             any      `json:"raw,omitempty"`
 }
 
 func jsonEscapeInline(val any) string {
 	switch v := val.(type) {
-	case int, int64, float64:
+	case int, int64, float64, json.Number:
 		return fmt.Sprint(v)
 	default:
 		b, _ := json.Marshal(fmt.Sprint(v))
@@ -84,6 +87,7 @@ func BuildWebhookPayload(product *db.Product, req WebhookRequest) (map[string]an
 		"sku_key":    defaultBody["sku_key"],
 		"sku_code":   defaultBody["sku_key"],
 		"quantity":   defaultBody["quantity"],
+		"sub_index":  req.SubIndex,
 		"amount_cny": defaultBody["amount_cny"],
 	}
 	rendered := tmpl
@@ -91,7 +95,9 @@ func BuildWebhookPayload(product *db.Product, req WebhookRequest) (map[string]an
 		rendered = strings.ReplaceAll(rendered, "{"+k+"}", jsonEscapeInline(v))
 	}
 	var parsed map[string]any
-	if err := json.Unmarshal([]byte(rendered), &parsed); err != nil || parsed == nil {
+	dec := json.NewDecoder(strings.NewReader(rendered))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err != nil || parsed == nil {
 		return nil, &types.SupplierError{Code: "config_error", Message: fmt.Sprintf("Webhook 请求体 JSON 模板语法错误: %v", err)}
 	}
 	return parsed, nil
@@ -249,7 +255,15 @@ func CallWebhookSupplier(ctx context.Context, product *db.Product, req WebhookRe
 	}
 
 	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set("Idempotency-Key", MakeIdempotencyKey(req.OrderNo))
+	idemKey := strings.TrimSpace(req.IdempotencyKey)
+	if idemKey == "" {
+		if req.SubIndex > 0 {
+			idemKey = MakeSubIdempotencyKey(req.OrderNo, req.SubIndex)
+		} else {
+			idemKey = MakeIdempotencyKey(req.OrderNo)
+		}
+	}
+	httpReq.Header.Set("Idempotency-Key", idemKey)
 	for k, v := range rawHeaders {
 		httpReq.Header.Set(k, fmt.Sprint(v))
 	}
@@ -290,7 +304,9 @@ func CallWebhookSupplier(ctx context.Context, product *db.Product, req WebhookRe
 	}
 
 	var rawData any
-	if err := json.Unmarshal(limited, &rawData); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(limited))
+	dec.UseNumber()
+	if err := dec.Decode(&rawData); err != nil {
 		rawData = string(limited)
 	}
 
@@ -322,10 +338,17 @@ func CallWebhookSupplier(ctx context.Context, product *db.Product, req WebhookRe
 		return nil, err
 	}
 	extID := ""
+	var costCNY *float64
 	if m, ok := rawData.(map[string]any); ok {
 		for _, k := range []string{"external_order_id", "order_id", "orderId"} {
 			if v := ContentToText(m[k]); v != "" {
 				extID = v
+				break
+			}
+		}
+		for _, k := range []string{"cost_cny", "costCNY", "cost"} {
+			if c, ok := ToFloat(m[k]); ok && c >= 0 {
+				costCNY = floatPtr(Round2(c))
 				break
 			}
 		}
@@ -335,6 +358,7 @@ func CallWebhookSupplier(ctx context.Context, product *db.Product, req WebhookRe
 		StatusCode:      resp.StatusCode,
 		Content:         content,
 		ExternalOrderID: extID,
+		CostCNY:         costCNY,
 		Raw:             rawData,
 	}, nil
 }

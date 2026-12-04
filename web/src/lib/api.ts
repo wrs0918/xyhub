@@ -3,9 +3,12 @@ import type {
   AccountPatchPayload,
   AccountVerifyResult,
   AiCopyResponse,
+  AiCsConfig,
+  AiCsConfigPatch,
+  AiCsTestPayload,
+  AiCsTestResponse,
   AppSettings,
   AuditInsightsResult,
-  AuditLogEntry,
   AuthMeResponse,
   AutoReplyRule,
   AutoReplyRuleInput,
@@ -15,11 +18,11 @@ import type {
   ComplianceRule,
   ComplianceRuleUpsertInput,
   ComplianceScanResult,
+  ConversationAiPauseResponse,
   DashboardData,
   DeliveryProduct,
   DeliveryProductInput,
   EvidencePack,
-  HealthStatus,
   InventoryImportResponse,
   InventoryListResponse,
   ItemEditPayload,
@@ -34,6 +37,8 @@ import type {
   OpenConversationPayload,
   OpenConversationResponse,
   OrderActionResponse,
+  OrderCostUpdatePayload,
+  OrderCostUpdateResponse,
   OrderRecord,
   OrderSyncResponse,
   PresetPublishResponse,
@@ -44,10 +49,16 @@ import type {
   RedeemCodeBatchInput,
   RedeemResult,
   SettingsPatchPayload,
+  SpecMapping,
+  SpecMappingInput,
+  StockDedupResponse,
+  StockImportPayload,
+  StockPurgePayload,
+  StockPurgeResponse,
   SupplierInput,
   SupplierRecord,
+  SyncOrdersCostResponse,
   WatchdogStatus,
-  WebhookTestResponse,
   XianyuAddress,
   XianyuCategory,
   XianyuItem,
@@ -282,6 +293,41 @@ export interface HistorySyncState {
   message?: string
 }
 
+function normalizeAiCsConfig(raw: Record<string, unknown>): AiCsConfig {
+  return {
+    ai_enabled: raw.ai_enabled !== undefined ? Boolean(raw.ai_enabled) : undefined,
+    ai_api_key_set:
+      raw.ai_api_key_set !== undefined ? Boolean(raw.ai_api_key_set) : undefined,
+    ai_base_url: typeof raw.ai_base_url === 'string' ? raw.ai_base_url : undefined,
+    ai_model: typeof raw.ai_model === 'string' ? raw.ai_model : undefined,
+    ai_cs_enabled: Boolean(raw.ai_cs_enabled ?? raw.enabled ?? false),
+    ai_cs_system_prompt: String(raw.ai_cs_system_prompt ?? raw.system_prompt ?? ''),
+    default_system_prompt:
+      typeof raw.default_system_prompt === 'string'
+        ? raw.default_system_prompt
+        : undefined,
+    ai_cs_max_discount_pct: Number(
+      raw.ai_cs_max_discount_pct ?? raw.max_discount_pct ?? 0
+    ),
+    ai_cs_takeover_pause_minutes: Number(
+      raw.ai_cs_takeover_pause_minutes ?? raw.takeover_pause_minutes ?? 30
+    ),
+  }
+}
+
+function normalizeInventoryImport(raw: Record<string, unknown>): InventoryImportResponse {
+  const added = Number(raw.imported ?? raw.added ?? 0)
+  const skipped = Number(raw.skipped_duplicates ?? raw.skipped ?? 0)
+  const available = Number(raw.available_count ?? raw.available ?? 0)
+  return {
+    added,
+    imported: added,
+    skipped_duplicates: skipped,
+    available,
+    available_count: available,
+  }
+}
+
 export const apiClient = {
   // Auth
   me: () => api<AuthMeResponse>('/auth/me'),
@@ -298,7 +344,6 @@ export const apiClient = {
     }),
 
   // Dashboard & Settings
-  health: () => api<HealthStatus>('/health'),
   dashboard: () => api<DashboardData>('/dashboard'),
   touchSync: () => api<{ ok: boolean; triggered: number[] }>('/sync/touch', { method: 'POST' }),
   getSettings: () => api<AppSettings>('/settings'),
@@ -309,7 +354,6 @@ export const apiClient = {
       method: 'POST',
       body: message ? { message } : {},
     }),
-  auditLogs: (limit = 100) => api<AuditLogEntry[]>(`/audit-logs${buildQuery({ limit })}`),
 
   // Accounts
   listAccounts: () => api<Account[]>('/accounts'),
@@ -392,8 +436,6 @@ export const apiClient = {
     api<ListingDraft>(`/listings/${id}`, { method: 'PATCH', body }),
   deleteListing: (id: number) =>
     api<{ ok: boolean }>(`/listings/${id}`, { method: 'DELETE' }),
-  approveListing: (id: number) =>
-    api<ListingDraft>(`/listings/${id}/approve`, { method: 'POST' }),
   publishListing: (id: number, dry_run = false) =>
     api<ListingPublishResponse>(`/listings/${id}/publish`, {
       method: 'POST',
@@ -421,6 +463,11 @@ export const apiClient = {
     }),
   testSupplier: (id: number) =>
     api<Record<string, unknown>>(`/suppliers/${id}/test`, { method: 'POST' }),
+  reconcileSupplierOrders: (id: number, body: { fx_rate?: number } = {}) =>
+    api<Record<string, unknown>>(`/suppliers/${id}/reconcile`, {
+      method: 'POST',
+      body,
+    }),
   listProducts: () => api<DeliveryProduct[]>('/products'),
   createProduct: (body: DeliveryProductInput) =>
     api<DeliveryProduct>('/products', { method: 'POST', body }),
@@ -428,22 +475,121 @@ export const apiClient = {
     api<DeliveryProduct>(`/products/${id}`, { method: 'PATCH', body }),
   deleteProduct: (id: number) =>
     api<{ ok: boolean }>(`/products/${id}`, { method: 'DELETE' }),
-  testProductWebhook: (id: number) =>
-    api<WebhookTestResponse>(`/products/${id}/test-webhook`, { method: 'POST' }),
   testProductDelivery: (id: number, amount_cny?: number) =>
     api<Record<string, unknown>>(`/products/${id}/test-delivery`, {
       method: 'POST',
       body: amount_cny !== undefined ? { amount_cny } : {},
     }),
-  listInventory: (filters: { product_id?: number; consumed?: boolean } = {}) =>
-    api<InventoryListResponse>(`/inventory${buildQuery(filters)}`),
-  importInventory: (product_id: number, lines: string[]) =>
-    api<InventoryImportResponse>('/inventory', {
+  listInventory: (
+    filters: { product_id?: number; consumed?: boolean; status?: string } = {}
+  ) => api<InventoryListResponse>(`/inventory${buildQuery(filters)}`),
+  importInventory: (
+    product_id: number,
+    lines: string[],
+    extra: { expires_at?: string | null; batch_tag?: string } = {}
+  ) =>
+    api<Record<string, unknown>>(`/products/${product_id}/stock`, {
       method: 'POST',
-      body: { product_id, lines },
-    }),
+      body: {
+        lines,
+        ...(extra.expires_at ? { expires_at: extra.expires_at } : {}),
+        ...(extra.batch_tag ? { batch_tag: extra.batch_tag } : {}),
+        skip_duplicates: true,
+      },
+    }).then(normalizeInventoryImport),
+  importProductStock: (productId: number, payload: StockImportPayload) =>
+    api<Record<string, unknown>>(`/products/${productId}/stock`, {
+      method: 'POST',
+      body: {
+        lines: payload.lines,
+        ...(payload.expires_at ? { expires_at: payload.expires_at } : {}),
+        ...(payload.batch_tag ? { batch_tag: payload.batch_tag } : {}),
+        skip_duplicates: payload.skip_duplicates ?? true,
+      },
+    }).then(normalizeInventoryImport),
+  dedupProductStock: (productId: number) =>
+    api<Record<string, unknown>>(`/products/${productId}/stock/dedup`, {
+      method: 'POST',
+      body: {},
+    }).then(
+      (r): StockDedupResponse => ({
+        ok: true,
+        removed: Number(r.removed ?? r.deleted ?? 0),
+        available_count: Number(r.available_count ?? r.available ?? 0),
+      })
+    ),
+  purgeProductStock: (productId: number, body: StockPurgePayload) =>
+    api<Record<string, unknown>>(`/products/${productId}/stock/purge`, {
+      method: 'POST',
+      body,
+    }).then(
+      (r): StockPurgeResponse => ({
+        ok: true,
+        deleted: Number(r.deleted ?? r.purged ?? r.removed ?? 0),
+        available_count:
+          r.available_count !== undefined || r.available !== undefined
+            ? Number(r.available_count ?? r.available ?? 0)
+            : undefined,
+      })
+    ),
+  exportProductStock: async (
+    productId: number,
+    params: { status?: string; format?: 'txt' | 'csv' } = {}
+  ): Promise<{ filename: string }> => {
+    const status = params.status || 'available'
+    const format = params.format || 'txt'
+    const res = await fetch(
+      `/api/products/${productId}/stock/export${buildQuery({ status, format })}`,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: csrfToken ? { 'X-CSRF-Token': csrfToken } : {},
+      }
+    )
+    if (!res.ok) {
+      if (res.status === 401) {
+        window.dispatchEvent(new Event('unauthorized'))
+      }
+      const errPayload = await res.json().catch(() => null)
+      throw new Error(formatErrorPayload(errPayload, res.status))
+    }
+    const blob = await res.blob()
+    const disp = res.headers.get('Content-Disposition') || ''
+    const match = /filename\*?=(?:UTF-8''|")?([^\s";]+)/i.exec(disp)
+    const filename = match?.[1]
+      ? decodeURIComponent(match[1].replace(/^"+|"+$/g, ''))
+      : `stock-product-${productId}-${status}.${format}`
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+    return { filename }
+  },
   deleteInventoryItem: (id: number) =>
     api<{ ok: boolean }>(`/inventory/${id}`, { method: 'DELETE' }),
+
+  // Multi-Spec SKU Mappings
+  listSpecMappings: (
+    filters: {
+      account_id?: number
+      platform_item_id?: string
+      product_id?: number
+      enabled?: boolean
+    } = {}
+  ) =>
+    api<SpecMapping[] | { items: SpecMapping[] }>(
+      `/spec-mappings${buildQuery(filters)}`
+    ).then((res) => (Array.isArray(res) ? res : (res?.items ?? []))),
+  createSpecMapping: (body: SpecMappingInput) =>
+    api<SpecMapping>('/spec-mappings', { method: 'POST', body }),
+  updateSpecMapping: (id: number, body: Partial<SpecMappingInput>) =>
+    api<SpecMapping>(`/spec-mappings/${id}`, { method: 'PUT', body }),
+  deleteSpecMapping: (id: number) =>
+    api<{ ok: boolean }>(`/spec-mappings/${id}`, { method: 'DELETE' }),
 
   // Orders, Messages & Auto-Reply Rules
   listOrders: (filters: {
@@ -457,6 +603,16 @@ export const apiClient = {
     api<OrderSyncResponse>('/orders/sync', {
       method: 'POST',
       body: account_id ? { account_id } : {},
+    }),
+  syncOrdersCost: (body: { supplier_id?: number; fx_rate?: number } = {}) =>
+    api<SyncOrdersCostResponse>('/orders/sync-cost', {
+      method: 'POST',
+      body,
+    }),
+  updateOrderCost: (id: number, body: OrderCostUpdatePayload) =>
+    api<OrderCostUpdateResponse>(`/orders/${id}/cost`, {
+      method: 'PATCH',
+      body,
     }),
   fulfillOrder: (id: number, options: { dry_run?: boolean; force_retry?: boolean } = {}) =>
     api<OrderActionResponse>(`/orders/${id}/fulfill`, {
@@ -496,6 +652,56 @@ export const apiClient = {
   deleteRule: (id: number) =>
     api<{ ok: boolean }>(`/rules/${id}`, { method: 'DELETE' }),
 
+  // AI Smart Customer Service & Bargaining Guardrails
+  getAiCsConfig: () =>
+    api<Record<string, unknown>>('/ai-cs/config').then(normalizeAiCsConfig),
+  updateAiCsConfig: (body: AiCsConfigPatch) =>
+    api<Record<string, unknown>>('/ai-cs/config', {
+      method: 'PUT',
+      body,
+    }).then(normalizeAiCsConfig),
+  testAiCs: (body: AiCsTestPayload) =>
+    api<Record<string, unknown>>('/ai-cs/test', {
+      method: 'POST',
+      body,
+    }).then(
+      (r): AiCsTestResponse => ({
+        ok: r.ok !== undefined ? Boolean(r.ok) : true,
+        reply: String(r.reply ?? ''),
+        intent: String(r.intent ?? 'general'),
+        floor_price: Number(r.floor_price ?? 0),
+        triggered_guardrail:
+          typeof r.triggered_guardrail === 'string'
+            ? r.triggered_guardrail
+            : Boolean(r.triggered_guardrail),
+        guardrail_reason:
+          typeof r.guardrail_reason === 'string'
+            ? r.guardrail_reason
+            : typeof r.triggered_guardrail === 'string' && r.triggered_guardrail
+              ? r.triggered_guardrail
+              : undefined,
+        buyer_offer:
+          typeof r.buyer_offer === 'number' ? r.buyer_offer : null,
+        compliance_sanitized:
+          r.compliance_sanitized !== undefined
+            ? Boolean(r.compliance_sanitized)
+            : undefined,
+        llm_used: r.llm_used !== undefined ? Boolean(r.llm_used) : undefined,
+        notice: typeof r.notice === 'string' ? r.notice : undefined,
+      })
+    ),
+  setConversationAiPause: (
+    conversationId: number,
+    body: { paused: boolean; minutes?: number }
+  ) =>
+    api<ConversationAiPauseResponse>(
+      `/chat/conversations/${conversationId}/ai-pause`,
+      {
+        method: 'POST',
+        body,
+      }
+    ),
+
   // Chat & History Sync
   openConversation: (payload: OpenConversationPayload) =>
     api<OpenConversationResponse>('/chat/conversations/open', {
@@ -527,8 +733,6 @@ export const apiClient = {
       method: 'POST',
       body: { scope: 'all', mode: 'full', ...body },
     }),
-  accountHistorySyncStatus: (accountId: number) =>
-    api<HistorySyncState>(`/accounts/${accountId}/sync/status`),
   historySyncStatusAll: (account_id?: number) =>
     api<{ items: HistorySyncState[]; running?: boolean }>(`/sync/status${buildQuery({ account_id })}`),
 
@@ -583,5 +787,3 @@ export const apiClient = {
   redeemPublicCode: (body: { code: string; contact?: string; email?: string }) =>
     api<RedeemResult>('/public/redeem', { method: 'POST', body }),
 }
-
-export const client = apiClient

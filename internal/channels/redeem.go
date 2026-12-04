@@ -90,6 +90,13 @@ func (r *RedeemService) allowIP(ip string) bool {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(r.ipAttempts) > 1024 {
+		for k, times := range r.ipAttempts {
+			if len(times) == 0 || !times[len(times)-1].After(cutoff) {
+				delete(r.ipAttempts, k)
+			}
+		}
+	}
 	prev := r.ipAttempts[key]
 	kept := prev[:0]
 	for _, ts := range prev {
@@ -217,7 +224,7 @@ func (r *RedeemService) Redeem(ctx context.Context, rawCode, clientIP string) (*
 		redeemedAtRaw    sql.NullString
 		expiresAtRaw     sql.NullString
 	)
-	err := r.Store.DB.QueryRowContext(ctx, `
+	err := r.Store.Reader().QueryRowContext(ctx, `
 		SELECT id, code, product_id, channel, price_cny, status, order_id, delivered_content, redeemed_at, expires_at
 		FROM redeem_codes WHERE code = ?
 	`, code).Scan(

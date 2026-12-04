@@ -1,0 +1,72 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+)
+
+// DefaultAICSSystemPrompt is the built-in system prompt seeded for AI Smart Customer Service.
+const DefaultAICSSystemPrompt = "你是闲鱼数字商品店铺的智能客服助手。请用礼貌、自然、简洁的中文在闲鱼站内回复买家咨询（一般控制在 1~3 句话）。" +
+	"严格遵守以下原则：1）仅基于提供的商品公开信息与库存状态如实作答，切勿编造虚假权益或承诺；" +
+	"2）严禁引导站外交易或提供微信、QQ、手机号、外部网址等联系方式；" +
+	"3）严禁泄露任何内部成本、货源信息或卡密内容；" +
+	"4）若买家议价，必须严格遵守系统给定的议价底线价格，绝不报出或同意低于底线的价格。"
+
+var defaultAICSSettings = []struct {
+	key string
+	val string
+}{
+	{key: "ai_enabled", val: "true"},
+	{key: "ai_cs_enabled", val: "false"},
+	{key: "ai_cs_system_prompt", val: DefaultAICSSystemPrompt},
+	{key: "ai_cs_max_discount_pct", val: "0"},
+	{key: "ai_cs_takeover_pause_minutes", val: "30"},
+	{key: "ai_cs_rate_limit_per_min", val: "6"},
+}
+
+// EnsureAICSMigrations idempotently adds AI Smart Customer Service schema columns,
+// indexes, and default settings:
+//   - chat_conversations.ai_paused_until DATETIME
+//   - products.min_price_cny REAL NOT NULL DEFAULT 0
+//   - default AI CS settings in settings table
+func EnsureAICSMigrations(ctx context.Context, sqlDB *sql.DB) error {
+	if sqlDB == nil {
+		return fmt.Errorf("sqlDB is nil")
+	}
+
+	if cols, err := tableColumns(ctx, sqlDB, "chat_conversations"); err != nil {
+		return fmt.Errorf("inspect chat_conversations: %w", err)
+	} else if len(cols) > 0 {
+		if _, ok := cols["ai_paused_until"]; !ok {
+			if _, err := sqlDB.ExecContext(ctx, `ALTER TABLE chat_conversations ADD COLUMN ai_paused_until DATETIME`); err != nil {
+				return fmt.Errorf("alter chat_conversations.ai_paused_until: %w", err)
+			}
+		}
+		if _, err := sqlDB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS ix_chat_conversations_ai_paused ON chat_conversations (account_id, conversation_id, ai_paused_until)`); err != nil {
+			return fmt.Errorf("create ix_chat_conversations_ai_paused: %w", err)
+		}
+	}
+
+	if cols, err := tableColumns(ctx, sqlDB, "products"); err != nil {
+		return fmt.Errorf("inspect products: %w", err)
+	} else if len(cols) > 0 {
+		if _, ok := cols["min_price_cny"]; !ok {
+			if _, err := sqlDB.ExecContext(ctx, `ALTER TABLE products ADD COLUMN min_price_cny REAL NOT NULL DEFAULT 0`); err != nil {
+				return fmt.Errorf("alter products.min_price_cny: %w", err)
+			}
+		}
+	}
+
+	if cols, err := tableColumns(ctx, sqlDB, "settings"); err != nil {
+		return fmt.Errorf("inspect settings: %w", err)
+	} else if len(cols) > 0 {
+		for _, kv := range defaultAICSSettings {
+			if _, err := sqlDB.ExecContext(ctx, `INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)`, kv.key, kv.val); err != nil {
+				return fmt.Errorf("seed setting %s: %w", kv.key, err)
+			}
+		}
+	}
+
+	return nil
+}

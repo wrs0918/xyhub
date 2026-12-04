@@ -2,8 +2,11 @@ package analytics
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"math/rand"
 	"testing"
+	"testing/quick"
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/db"
@@ -133,5 +136,199 @@ func TestComputeProfit_ExactMathAndXianyuCap(t *testing.T) {
 	}
 	if len(report.BySKU) != 2 {
 		t.Fatalf("expected 2 SKUs, got %d", len(report.BySKU))
+	}
+}
+
+func TestComputeProfit_ZoomProManualUSDAndFallbacks(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	nowStr := db.FormatUTCTime(time.Now().UTC())
+	res, _ := store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, created_at, updated_at) VALUES ('acc-z', 'Seller', ?, ?)`, nowStr, nowStr)
+	accID, _ := res.LastInsertId()
+
+	// Product 1: Zoom Pro with synced upstream_cost_cny = 6.75 ($0.95 * 7.1)
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, warranty_type, upstream_cost_cny, created_at, updated_at)
+		VALUES ('ZOOM-1M', 'Zoom Pro 1个月独享账号', 'first_login', 6.75, ?, ?)
+	`, nowStr, nowStr)
+	zoomProdID, _ := res.LastInsertId()
+
+	// Product 2: Fallback via supplier_params_json cost_usd = 0.95
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, warranty_type, supplier_params_json, created_at, updated_at)
+		VALUES ('ZOOM-USD', 'Zoom Pro USD Param', 'none', '{"cost_usd": 0.95}', ?, ?)
+	`, nowStr, nowStr)
+	usdProdID, _ := res.LastInsertId()
+
+	// Manual order on Zoom Pro with NO fulfillment row -> must pick up products.upstream_cost_cny = 6.75!
+	_, err = store.DB.ExecContext(ctx, `
+		INSERT INTO orders (account_id, order_no, product_id, item_title, amount, quantity, status, channel, paid_at, created_at, updated_at)
+		VALUES (?, '5127635378241018940', ?, 'Zoom Pro 1个月独享账号', 39.90, 1, 'shipped', 'xianyu', ?, ?, ?)
+	`, accID, zoomProdID, nowStr, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert zoom order: %v", err)
+	}
+
+	// Manual order on USD-param product (qty=2) with NO fulfillment row -> 0.95 * 7.2 * 2 = 13.68
+	_, err = store.DB.ExecContext(ctx, `
+		INSERT INTO orders (account_id, order_no, product_id, item_title, amount, quantity, status, channel, paid_at, created_at, updated_at)
+		VALUES (?, 'zoom-usd-1', ?, 'Zoom Pro USD Param', 80.00, 2, 'completed', 'xianyu', ?, ?, ?)
+	`, accID, usdProdID, nowStr, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert usd order: %v", err)
+	}
+
+	report, err := ComputeProfit(ctx, store, 30, 7.2)
+	if err != nil {
+		t.Fatalf("ComputeProfit error: %v", err)
+	}
+	if len(report.BySKU) != 2 {
+		t.Fatalf("expected 2 SKUs, got %d", len(report.BySKU))
+	}
+
+	skuByCode := map[string]SKUProfitBreakdown{}
+	for _, s := range report.BySKU {
+		skuByCode[s.SKUCode] = s
+	}
+
+	zoom := skuByCode["ZOOM-1M"]
+	if !almostEqual(zoom.UpstreamCostCNY, 6.75) {
+		t.Errorf("ZOOM-1M UpstreamCostCNY = %v, want 6.75", zoom.UpstreamCostCNY)
+	}
+	if zoom.TrueNetProfitCNY >= zoom.GrossRevenueCNY {
+		t.Errorf("ZOOM-1M TrueNetProfitCNY=%v should deduct cost/fees from GrossRevenue=%v", zoom.TrueNetProfitCNY, zoom.GrossRevenueCNY)
+	}
+
+	usdSKU := skuByCode["ZOOM-USD"]
+	if !almostEqual(usdSKU.UpstreamCostCNY, 13.68) {
+		t.Errorf("ZOOM-USD UpstreamCostCNY = %v, want 13.68 (0.95 * 7.2 * 2)", usdSKU.UpstreamCostCNY)
+	}
+}
+
+func TestProperty_SKUProfitAndMarginInvariants(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	nowStr := db.FormatUTCTime(time.Now().UTC())
+	res, err := store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, created_at, updated_at) VALUES ('prop-acc', 'Prop', ?, ?)`, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	accID, _ := res.LastInsertId()
+
+	prop := func(priceCents1, priceCents2 uint16, usdCents1, cnyCents2 uint16, qty1, qty2 uint8, fxTenths uint8) bool {
+		_, _ = store.DB.ExecContext(ctx, `DELETE FROM fulfillments`)
+		_, _ = store.DB.ExecContext(ctx, `DELETE FROM orders`)
+		_, _ = store.DB.ExecContext(ctx, `DELETE FROM products`)
+
+		rev1 := round2(float64(priceCents1%20000+500) / 100.0)
+		rev2 := round2(float64(priceCents2%20000+500) / 100.0)
+		costUSD1 := round2(float64(usdCents1%2000+10) / 100.0)
+		costCNY2 := round2(float64(cnyCents2%5000+10) / 100.0)
+		q1 := int(qty1%3) + 1
+		q2 := int(qty2%3) + 1
+		fx := round2(6.0 + float64(fxTenths%30)/10.0)
+
+		// SKU 1: USD cost via supplier_params_json (no fulfillment row)
+		r1, err := store.DB.ExecContext(ctx, `
+			INSERT INTO products (sku_code, name, warranty_type, supplier_params_json, created_at, updated_at)
+			VALUES ('SKU-USD', 'USD Product', 'first_login', ?, ?, ?)
+		`, fmt.Sprintf(`{"cost_usd": %.2f}`, costUSD1), nowStr, nowStr)
+		if err != nil {
+			return false
+		}
+		p1, _ := r1.LastInsertId()
+
+		// SKU 2: Explicit CNY cost recorded in fulfillments
+		r2, err := store.DB.ExecContext(ctx, `
+			INSERT INTO products (sku_code, name, warranty_type, created_at, updated_at)
+			VALUES ('SKU-CNY', 'CNY Product', 'none', ?, ?)
+		`, nowStr, nowStr)
+		if err != nil {
+			return false
+		}
+		p2, _ := r2.LastInsertId()
+
+		_, err = store.DB.ExecContext(ctx, `
+			INSERT INTO orders (account_id, order_no, product_id, item_title, amount, quantity, status, channel, paid_at, created_at, updated_at)
+			VALUES (?, 'ord-p1', ?, 'USD Product', ?, ?, 'completed', 'xianyu', ?, ?, ?)
+		`, accID, p1, rev1, q1, nowStr, nowStr, nowStr)
+		if err != nil {
+			return false
+		}
+
+		o2r, err := store.DB.ExecContext(ctx, `
+			INSERT INTO orders (account_id, order_no, product_id, item_title, amount, quantity, status, channel, paid_at, created_at, updated_at)
+			VALUES (?, 'ord-p2', ?, 'CNY Product', ?, ?, 'completed', 'sellauth', ?, ?, ?)
+		`, accID, p2, rev2, q2, nowStr, nowStr, nowStr)
+		if err != nil {
+			return false
+		}
+		o2ID, _ := o2r.LastInsertId()
+		_, err = store.DB.ExecContext(ctx, `
+			INSERT INTO fulfillments (order_id, status, mode, cost_cny, created_at, updated_at)
+			VALUES (?, 'delivered', 'manual', ?, ?, ?)
+		`, o2ID, costCNY2, nowStr, nowStr)
+		if err != nil {
+			return false
+		}
+
+		rep, err := ComputeProfit(ctx, store, 30, fx)
+		if err != nil || len(rep.BySKU) != 2 {
+			return false
+		}
+
+		var sumRev, sumCost, sumFee, sumRes, sumRef float64
+		for _, s := range rep.BySKU {
+			// Every SKU must satisfy exact profit & margin invariants.
+			wantNet := round2(s.GrossRevenueCNY - s.UpstreamCostCNY - s.ChannelFeeCNY - s.RiskReserveCNY - s.RefundLossCNY)
+			if !almostEqual(s.TrueNetProfitCNY, wantNet) {
+				return false
+			}
+			wantMargin := round2(s.TrueNetProfitCNY / s.GrossRevenueCNY * 100.0)
+			if !almostEqual(s.MarginPct, wantMargin) {
+				return false
+			}
+			if s.SKUCode == "SKU-USD" {
+				expectedCost := round2(costUSD1 * fx * float64(q1))
+				if !almostEqual(s.UpstreamCostCNY, expectedCost) {
+					return false
+				}
+			}
+			if s.SKUCode == "SKU-CNY" {
+				if !almostEqual(s.UpstreamCostCNY, costCNY2) {
+					return false
+				}
+			}
+			sumRev += s.GrossRevenueCNY
+			sumCost += s.UpstreamCostCNY
+			sumFee += s.ChannelFeeCNY
+			sumRes += s.RiskReserveCNY
+			sumRef += s.RefundLossCNY
+		}
+
+		// Grand total invariants (allow 0.01 tolerance for independent bucket rounding)
+		if math.Abs(rep.GrossRevenueCNY-round2(sumRev)) > 0.011 || math.Abs(rep.UpstreamCostCNY-round2(sumCost)) > 0.011 {
+			return false
+		}
+		wantTotalNet := round2(rep.GrossRevenueCNY - rep.UpstreamCostCNY - rep.ChannelFeeCNY - rep.RiskReserveCNY - rep.RefundLossCNY)
+		return almostEqual(rep.TrueNetProfitCNY, wantTotalNet)
+	}
+
+	cfg := &quick.Config{
+		MaxCount: 80,
+		Rand:     rand.New(rand.NewSource(99)),
+	}
+	if err := quick.Check(prop, cfg); err != nil {
+		t.Fatalf("SKU profit property failed: %v", err)
 	}
 }

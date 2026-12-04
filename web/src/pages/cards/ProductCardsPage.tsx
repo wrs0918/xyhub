@@ -12,6 +12,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -19,6 +20,7 @@ import { apiClient } from '@/lib/api'
 import { cn, errorMessage, formatPrice, resolveMediaUrl } from '@/lib/utils'
 import type {
   ComplianceScanResult,
+  DeliveryProduct,
   ListingDraft,
   PresetPublishResponse,
 } from '@/types/index'
@@ -81,6 +83,12 @@ export function ProductCardsPage() {
     Array<{ accountId: number; accountName: string; result?: PresetPublishResponse; error?: string }>
   >([])
 
+  // Per-Product Bargaining Floor & Low-Stock Threshold Quick Dialog
+  const [guardCard, setGuardCard] = useState<ListingDraft | null>(null)
+  const [guardProductId, setGuardProductId] = useState<string>('')
+  const [guardMinPrice, setGuardMinPrice] = useState<string>('0')
+  const [guardLowStock, setGuardLowStock] = useState<string>('5')
+
   const listingsQuery = useQuery({
     queryKey: ['listings'],
     queryFn: () => apiClient.listListings(),
@@ -97,9 +105,9 @@ export function ProductCardsPage() {
   const accounts = accountsQuery.data ?? []
   const products = productsQuery.data ?? []
 
-  const productNameMap = useMemo(() => {
-    const map = new Map<number, string>()
-    products.forEach((p) => map.set(p.id, p.name))
+  const productMap = useMemo(() => {
+    const map = new Map<number, DeliveryProduct>()
+    products.forEach((p) => map.set(p.id, p))
     return map
   }, [products])
 
@@ -131,6 +139,54 @@ export function ProductCardsPage() {
       toast.success('商品卡片已删除')
     },
     onError: (err) => toast.error(errorMessage(err, '删除商品卡片失败')),
+  })
+
+  const openGuardDialog = (card: ListingDraft) => {
+    const initialPid = card.product_id ?? products[0]?.id ?? null
+    const prod = initialPid ? productMap.get(initialPid) : undefined
+    setGuardCard(card)
+    setGuardProductId(initialPid ? String(initialPid) : '')
+    setGuardMinPrice(String(prod?.min_price_cny ?? 0))
+    setGuardLowStock(
+      String(prod?.low_stock_threshold ?? prod?.low_stock_alert ?? 5)
+    )
+  }
+
+  const handleGuardProductSelect = (val: string) => {
+    setGuardProductId(val)
+    const prod = productMap.get(Number(val))
+    if (prod) {
+      setGuardMinPrice(String(prod.min_price_cny ?? 0))
+      setGuardLowStock(
+        String(prod.low_stock_threshold ?? prod.low_stock_alert ?? 5)
+      )
+    }
+  }
+
+  const saveGuardMutation = useMutation({
+    mutationFn: async () => {
+      if (!guardCard || !guardProductId) {
+        throw new Error('请先选择关联的发货商品规则')
+      }
+      const pid = Number(guardProductId)
+      const minPrice = Math.max(0, Number(guardMinPrice) || 0)
+      const threshold = Math.max(0, Math.floor(Number(guardLowStock) || 0))
+      if (guardCard.product_id !== pid) {
+        await apiClient.patchListing(guardCard.id, { product_id: pid })
+      }
+      return apiClient.patchProduct(pid, {
+        min_price_cny: minPrice,
+        low_stock_threshold: threshold,
+        low_stock_alert: threshold,
+      })
+    },
+    onSuccess: () => {
+      setGuardCard(null)
+      void queryClient.invalidateQueries({ queryKey: ['products'] })
+      void queryClient.invalidateQueries({ queryKey: ['listings'] })
+      toast.success('商品议价底线与低库存预警阈值已更新')
+    },
+    onError: (err) => toast.error(errorMessage(err, '保存防线参数失败')),
   })
 
   const handleScanCard = async (card: ListingDraft) => {
@@ -283,8 +339,11 @@ export function ProductCardsPage() {
             const price = card.price_cny ?? card.price ?? 0
             const scan = complianceMap[card.id]
             const boundProduct = card.product_id
-              ? productNameMap.get(card.product_id)
+              ? productMap.get(card.product_id) ?? null
               : null
+            const floorPrice = boundProduct?.min_price_cny ?? 0
+            const lowStockThreshold =
+              boundProduct?.low_stock_threshold ?? boundProduct?.low_stock_alert ?? 5
 
             return (
               <Card key={card.id} className="flex flex-col overflow-hidden py-0 gap-0">
@@ -392,7 +451,17 @@ export function ProductCardsPage() {
                     )}
                     {boundProduct && (
                       <Badge variant="info" className="text-[11px]">
-                        规则：{boundProduct}
+                        规则：{boundProduct.name}
+                      </Badge>
+                    )}
+                    {boundProduct && floorPrice > 0 && (
+                      <Badge variant="outline" className="font-mono text-[11px]">
+                        底价 {formatPrice(floorPrice)}
+                      </Badge>
+                    )}
+                    {boundProduct && (
+                      <Badge variant="secondary" className="font-mono text-[10px]">
+                        预警 ≤{lowStockThreshold}
                       </Badge>
                     )}
                   </div>
@@ -406,6 +475,15 @@ export function ProductCardsPage() {
                   >
                     <Copy className="size-3.5" />
                     克隆多号上架
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="icon-sm"
+                    title="配置议价底线与低库存预警"
+                    disabled={products.length === 0}
+                    onClick={() => openGuardDialog(card)}
+                  >
+                    <SlidersHorizontal className="size-3.5" />
                   </Button>
                   <Button
                     variant="outline"
@@ -547,6 +625,90 @@ export function ProductCardsPage() {
               onClick={() => void runMultiAccountPublish(false)}
             >
               {publishBusy ? '发布中…' : `确认上架 (${selectedAccountIds.length})`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Per-Product Floor Price & Low-Stock Threshold Dialog */}
+      <Dialog
+        open={Boolean(guardCard)}
+        onOpenChange={(open) => !open && setGuardCard(null)}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <SlidersHorizontal className="size-4 text-primary" />
+              议价底线与低库存预警
+            </DialogTitle>
+            <DialogDescription>
+              为卡片「{guardCard?.title}」绑定的发货商品设置 AI 客服议价底线与实时库存推送阈值。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-1">
+            <div className="space-y-1.5">
+              <Label>关联发货商品规则 *</Label>
+              <Select
+                value={guardProductId}
+                onValueChange={handleGuardProductSelect}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="选择发货商品规则" />
+                </SelectTrigger>
+                <SelectContent>
+                  {products.map((p) => (
+                    <SelectItem key={p.id} value={String(p.id)}>
+                      {p.name} ({p.sku_code})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="card-min-price">议价底线 ¥ (min_price_cny)</Label>
+                <Input
+                  id="card-min-price"
+                  type="number"
+                  min="0"
+                  step="0.1"
+                  value={guardMinPrice}
+                  onChange={(e) => setGuardMinPrice(e.target.value)}
+                  placeholder="0 表示按全局折扣策略"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  AI 智能客服绝不会承诺低于此金额的成交价
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="card-low-stock">低库存预警阈值</Label>
+                <Input
+                  id="card-low-stock"
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={guardLowStock}
+                  onChange={(e) => setGuardLowStock(e.target.value)}
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  可用卡密 ≤ 阈值或归零时实时推送补货通知
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setGuardCard(null)}>
+              取消
+            </Button>
+            <Button
+              disabled={!guardProductId || saveGuardMutation.isPending}
+              onClick={() => saveGuardMutation.mutate()}
+            >
+              {saveGuardMutation.isPending ? '保存中…' : '保存参数'}
             </Button>
           </DialogFooter>
         </DialogContent>

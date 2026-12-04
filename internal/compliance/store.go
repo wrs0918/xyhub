@@ -81,7 +81,7 @@ func EnsureDefaultRules(ctx context.Context, store *db.Store) error {
 
 // LoadActiveRules returns all enabled rules and whitelists from DB.
 func LoadActiveRules(ctx context.Context, store *db.Store) ([]Rule, error) {
-	rows, err := store.DB.QueryContext(ctx, `
+	rows, err := store.Reader().QueryContext(ctx, `
 		SELECT id, term, mode, category, severity, penalty, replacement, reason, evidence_source, enabled
 		FROM compliance_rules
 		WHERE enabled = 1
@@ -108,8 +108,11 @@ func LoadActiveRules(ctx context.Context, store *db.Store) ([]Rule, error) {
 
 // ListRules lists compliance rules filtered by mode ("all"|""|"rule"|"whitelist").
 func ListRules(ctx context.Context, store *db.Store, mode string) ([]types.ComplianceRuleDTO, error) {
-	if err := EnsureDefaultRules(ctx, store); err != nil {
-		return nil, err
+	var cnt int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM compliance_rules`).Scan(&cnt); err == nil && cnt == 0 {
+		if err := EnsureDefaultRules(ctx, store); err != nil {
+			return nil, err
+		}
 	}
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	var (
@@ -117,14 +120,14 @@ func ListRules(ctx context.Context, store *db.Store, mode string) ([]types.Compl
 		err  error
 	)
 	if mode == ModeRule || mode == ModeWhitelist {
-		rows, err = store.DB.QueryContext(ctx, `
+		rows, err = store.Reader().QueryContext(ctx, `
 			SELECT id, term, mode, category, severity, penalty, replacement, reason, evidence_source, enabled, created_at, updated_at
 			FROM compliance_rules
 			WHERE mode = ?
 			ORDER BY id DESC
 		`, mode)
 	} else {
-		rows, err = store.DB.QueryContext(ctx, `
+		rows, err = store.Reader().QueryContext(ctx, `
 			SELECT id, term, mode, category, severity, penalty, replacement, reason, evidence_source, enabled, created_at, updated_at
 			FROM compliance_rules
 			ORDER BY CASE WHEN mode = 'whitelist' THEN 0 ELSE 1 END, id DESC
@@ -298,19 +301,16 @@ func HasRuleTerm(ctx context.Context, store *db.Store, term string) (bool, error
 		return false, nil
 	}
 	var cnt int
-	err := store.DB.QueryRowContext(ctx, `
+	err := store.Reader().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM compliance_rules
 		WHERE LOWER(term) = LOWER(?) AND mode = 'rule'
 	`, strings.TrimSpace(term)).Scan(&cnt)
 	return cnt > 0, err
 }
 
-func getRuleByID(ctx context.Context, store *db.Store, id int64) (types.ComplianceRuleDTO, error) {
+func scanRuleRow(row *sql.Row) (types.ComplianceRuleDTO, error) {
 	var item types.ComplianceRuleDTO
-	err := store.DB.QueryRowContext(ctx, `
-		SELECT id, term, mode, category, severity, penalty, replacement, reason, evidence_source, enabled, created_at, updated_at
-		FROM compliance_rules WHERE id = ?
-	`, id).Scan(
+	err := row.Scan(
 		&item.ID, &item.Term, &item.Mode, &item.Category, &item.Severity,
 		&item.Penalty, &item.Replacement, &item.Reason, &item.EvidenceSource,
 		&item.Enabled, &item.CreatedAt, &item.UpdatedAt,
@@ -318,17 +318,18 @@ func getRuleByID(ctx context.Context, store *db.Store, id int64) (types.Complian
 	return item, err
 }
 
+func getRuleByID(ctx context.Context, store *db.Store, id int64) (types.ComplianceRuleDTO, error) {
+	return scanRuleRow(store.Reader().QueryRowContext(ctx, `
+		SELECT id, term, mode, category, severity, penalty, replacement, reason, evidence_source, enabled, created_at, updated_at
+		FROM compliance_rules WHERE id = ?
+	`, id))
+}
+
 func getRuleByTerm(ctx context.Context, store *db.Store, term string) (types.ComplianceRuleDTO, error) {
-	var item types.ComplianceRuleDTO
-	err := store.DB.QueryRowContext(ctx, `
+	return scanRuleRow(store.Reader().QueryRowContext(ctx, `
 		SELECT id, term, mode, category, severity, penalty, replacement, reason, evidence_source, enabled, created_at, updated_at
 		FROM compliance_rules WHERE term = ?
-	`, term).Scan(
-		&item.ID, &item.Term, &item.Mode, &item.Category, &item.Severity,
-		&item.Penalty, &item.Replacement, &item.Reason, &item.EvidenceSource,
-		&item.Enabled, &item.CreatedAt, &item.UpdatedAt,
-	)
-	return item, err
+	`, term))
 }
 
 func boolToInt(b bool) int {
