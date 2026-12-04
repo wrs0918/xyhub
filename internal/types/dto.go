@@ -115,21 +115,82 @@ type SupplierAdapter interface {
 
 // ComplianceHit represents a single sensitive/banned keyword match in listing text.
 type ComplianceHit struct {
-	Term        string `json:"term"`
-	Category    string `json:"category"` // banned | brand_risk | platform_word
-	Severity    string `json:"severity"` // high | medium | low
-	Field       string `json:"field"`    // title | description | delivery_template
-	Suggestion  string `json:"suggestion,omitempty"`
-	Position    int    `json:"position"`
-	MatchedText string `json:"matched_text"`
+	Term           string `json:"term"`
+	Category       string `json:"category"` // redline | traffic_diversion | exaggeration | ai_search_blocked | custom
+	Severity       string `json:"severity"` // high | medium | low
+	Field          string `json:"field"`    // title | description | delivery_template
+	Replacement    string `json:"replacement"`
+	Reason         string `json:"reason,omitempty"`
+	EvidenceSource string `json:"evidence_source,omitempty"`
+	Suggestion     string `json:"suggestion,omitempty"`
+	Position       int    `json:"position"`
+	MatchedText    string `json:"matched_text"`
 }
 
 // ComplianceScanResult summarizes a listing compliance scan.
 type ComplianceScanResult struct {
-	Passed   bool            `json:"passed"`
-	Score    int             `json:"score"` // 0-100
-	Hits     []ComplianceHit `json:"hits"`
-	Warnings []string        `json:"warnings,omitempty"`
+	Passed               bool            `json:"passed"`
+	Score                int             `json:"score"` // 0-100
+	Hits                 []ComplianceHit `json:"hits"`
+	Warnings             []string        `json:"warnings,omitempty"`
+	SanitizedTitle       string          `json:"sanitized_title"`
+	SanitizedDescription string          `json:"sanitized_description"`
+}
+
+// ComplianceRuleDTO represents a DB-persisted compliance rule or whitelist entry.
+type ComplianceRuleDTO struct {
+	ID             int64  `json:"id"`
+	Term           string `json:"term"`
+	Mode           string `json:"mode"` // rule | whitelist
+	Category       string `json:"category"`
+	Severity       string `json:"severity"`
+	Penalty        int    `json:"penalty"`
+	Replacement    string `json:"replacement"`
+	Reason         string `json:"reason"`
+	EvidenceSource string `json:"evidence_source"` // official_rule | search_verified | audit_learned | custom
+	Enabled        bool   `json:"enabled"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+// KeywordProbeResult represents a live Goofish keyword search visibility probe result.
+type KeywordProbeResult struct {
+	Keyword        string   `json:"keyword"`
+	Verdict        string   `json:"verdict"` // visible | blocked | shadow_filtered
+	Count          int      `json:"count"`
+	BookNoiseCount int      `json:"book_noise_count"`
+	MedianPriceCNY *float64 `json:"median_price_cny"`
+	SampleTitles   []string `json:"sample_titles"`
+	AlreadyInRules bool     `json:"already_in_rules"`
+	Message        string   `json:"message"`
+}
+
+// AuditingItemDiagnosis summarizes compliance scan hits on an auditing or offline item.
+type AuditingItemDiagnosis struct {
+	ItemID    string          `json:"item_id"`
+	AccountID int64           `json:"account_id"`
+	Title     string          `json:"title"`
+	Status    string          `json:"status"`
+	Score     int             `json:"score"`
+	Verdict   string          `json:"verdict"`
+	Hits      []ComplianceHit `json:"hits"`
+}
+
+// AuditCandidateTerm represents a candidate term present in auditing items but absent from online items.
+type AuditCandidateTerm struct {
+	Term          string   `json:"term"`
+	AuditingCount int      `json:"auditing_count"`
+	OnlineCount   int      `json:"online_count"`
+	SampleTitles  []string `json:"sample_titles"`
+}
+
+// AuditInsightsResult aggregates in-store auditing vs online empirical diff.
+type AuditInsightsResult struct {
+	OnlineCount    int                     `json:"online_count"`
+	AuditingCount  int                     `json:"auditing_count"`
+	OfflineCount   int                     `json:"offline_count"`
+	DiagnosedItems []AuditingItemDiagnosis `json:"diagnosed_items"`
+	CandidateTerms []AuditCandidateTerm    `json:"candidate_terms"`
 }
 
 // EvidenceMessage is a chat message included in a dispute evidence pack.

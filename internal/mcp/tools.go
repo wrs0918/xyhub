@@ -709,7 +709,10 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 
 	// v2 Tools
 	case "scan_compliance":
-		res := compliance.ScanContent(argStr(args, "title"), argStr(args, "description"))
+		res, err := compliance.ScanContentWithStore(ctx, h.Store, argStr(args, "title"), argStr(args, "description"))
+		if err != nil {
+			res = compliance.ScanContent(argStr(args, "title"), argStr(args, "description"))
+		}
 		return res, nil
 
 	case "order_evidence_pack":

@@ -18,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/wrs0918/xyhub/internal/channels"
+	"github.com/wrs0918/xyhub/internal/compliance"
 	"github.com/wrs0918/xyhub/internal/config"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/fulfillment"
@@ -156,6 +157,11 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 			notifySvc.Send(ctx, event, title, markdown, false)
 			return nil
 		},
+	}
+
+	// Seed default compliance rules idempotently at server startup.
+	if store != nil {
+		_ = compliance.EnsureDefaultRules(context.Background(), store)
 	}
 
 	return s
@@ -318,6 +324,12 @@ func (s *Server) Router() http.Handler {
 			// v2 Multi-Channel Hub, Analytics, Compliance & Watchdog
 			priv.Get("/analytics/profit", s.handleProfitAnalytics)
 			priv.Post("/compliance/scan", s.handleComplianceScan)
+			priv.Get("/compliance/rules", s.handleListComplianceRules)
+			priv.Post("/compliance/rules", s.handleUpsertComplianceRule)
+			priv.Patch("/compliance/rules/{id}", s.handlePatchComplianceRule)
+			priv.Delete("/compliance/rules/{id}", s.handleDeleteComplianceRule)
+			priv.Post("/compliance/probe-keyword", s.handleComplianceProbeKeyword)
+			priv.Get("/compliance/audit-insights", s.handleComplianceAuditInsights)
 			priv.Post("/watchdog/run", s.handleWatchdogRun)
 			priv.Get("/watchdog/status", s.handleWatchdogStatus)
 			priv.Get("/channels", s.handleListChannels)

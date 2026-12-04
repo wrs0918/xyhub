@@ -4,6 +4,7 @@ import type {
   AccountVerifyResult,
   AiCopyResponse,
   AppSettings,
+  AuditInsightsResult,
   AuditLogEntry,
   AuthMeResponse,
   AutoReplyRule,
@@ -11,6 +12,8 @@ import type {
   ChannelConfig,
   ChannelConfigInput,
   ChatMessageRecord,
+  ComplianceRule,
+  ComplianceRuleUpsertInput,
   ComplianceScanResult,
   DashboardData,
   DeliveryProduct,
@@ -22,6 +25,7 @@ import type {
   ItemEditPayload,
   ItemEditResponse,
   ItemSyncResponse,
+  KeywordProbeResult,
   ListingDraft,
   ListingInputPayload,
   ListingPublishResponse,
@@ -501,6 +505,18 @@ export const apiClient = {
 
   scanCompliance: (body: { title?: string; description?: string; text?: string }) =>
     api<ComplianceScanResult>('/compliance/scan', { method: 'POST', body }),
+  listComplianceRules: (mode: 'all' | 'rule' | 'whitelist' = 'all') =>
+    api<ComplianceRule[]>(`/compliance/rules${buildQuery({ mode })}`),
+  upsertComplianceRule: (body: ComplianceRuleUpsertInput) =>
+    api<ComplianceRule>('/compliance/rules', { method: 'POST', body }),
+  patchComplianceRule: (id: number, body: Partial<ComplianceRuleUpsertInput>) =>
+    api<ComplianceRule>(`/compliance/rules/${id}`, { method: 'PATCH', body }),
+  deleteComplianceRule: (id: number) =>
+    api<{ ok: boolean; id: number }>(`/compliance/rules/${id}`, { method: 'DELETE' }),
+  probeComplianceKeyword: (body: { keyword: string; account_id?: number }) =>
+    api<KeywordProbeResult>('/compliance/probe-keyword', { method: 'POST', body }),
+  getComplianceAuditInsights: (account_id?: number) =>
+    api<AuditInsightsResult>(`/compliance/audit-insights${buildQuery({ account_id })}`),
 
   runWatchdog: (body: { dry_run?: boolean; product_id?: number } = {}) =>
     api<WatchdogStatus>('/watchdog/run', { method: 'POST', body }),

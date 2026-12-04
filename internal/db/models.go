@@ -355,3 +355,19 @@ type RedeemCode struct {
 	ExpiresAt        *time.Time `json:"expires_at"`
 	CreatedAt        time.Time  `json:"created_at"`
 }
+
+// ComplianceRule mirrors the `compliance_rules` table for DB-persisted sensitive rules and whitelists.
+type ComplianceRule struct {
+	ID             int64  `json:"id"`
+	Term           string `json:"term"`
+	Mode           string `json:"mode"`            // rule | whitelist
+	Category       string `json:"category"`        // redline | traffic_diversion | exaggeration | ai_search_blocked | custom
+	Severity       string `json:"severity"`        // high | medium | low
+	Penalty        int    `json:"penalty"`
+	Replacement    string `json:"replacement"`
+	Reason         string `json:"reason"`
+	EvidenceSource string `json:"evidence_source"` // official_rule | search_verified | audit_learned | custom
+	Enabled        bool   `json:"enabled"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+}

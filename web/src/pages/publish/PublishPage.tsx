@@ -4,15 +4,20 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowRight,
+  BookOpen,
   CheckCircle2,
   Film,
   ImagePlus,
   MapPin,
+  Plus,
+  Radar,
+  RefreshCw,
   Rocket,
   Save,
   Search,
   ShieldAlert,
   ShieldCheck,
+  ShieldPlus,
   Sparkles,
   Trash2,
   TrendingUp,
@@ -23,7 +28,9 @@ import { apiClient } from '@/lib/api'
 import { cn, errorMessage, formatPrice, resolveMediaUrl } from '@/lib/utils'
 import type {
   ComplianceHit,
+  ComplianceRule,
   ComplianceScanResult,
+  KeywordProbeResult,
   ListingInputPayload,
   ListingPublishResponse,
   MarketSearchResponse,
@@ -36,6 +43,14 @@ import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import { Switch } from '@/components/ui/switch'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import {
   Card,
   CardContent,
@@ -71,6 +86,22 @@ function getCategoryMeta(cat: string) {
       variant: 'warning' as const,
     }
   )
+}
+
+function getEvidenceMeta(source?: string): {
+  label: string
+  variant: 'destructive' | 'warning' | 'info' | 'secondary'
+} {
+  switch ((source || '').toLowerCase()) {
+    case 'official_rule':
+      return { label: '官方红线', variant: 'destructive' }
+    case 'search_verified':
+      return { label: '搜0条实证', variant: 'info' }
+    case 'audit_learned':
+      return { label: '卡审归纳', variant: 'warning' }
+    default:
+      return { label: '自定义', variant: 'secondary' }
+  }
 }
 
 export function PublishPage() {
@@ -115,6 +146,23 @@ export function PublishPage() {
   const [scanning, setScanning] = useState(false)
   const [compliance, setCompliance] = useState<ComplianceScanResult | null>(null)
 
+  // Live Keyword Visibility Probe
+  const [probeKeyword, setProbeKeyword] = useState('')
+  const [probing, setProbing] = useState(false)
+  const [probeResult, setProbeResult] = useState<KeywordProbeResult | null>(null)
+
+  // Compliance Rules & Audit Insights Dialog
+  const [insightsOpen, setInsightsOpen] = useState(false)
+  const [insightsTab, setInsightsTab] = useState<'audit' | 'rules'>('audit')
+  const [ruleSearch, setRuleSearch] = useState('')
+  const [ruleModeFilter, setRuleModeFilter] = useState<'all' | 'rule' | 'whitelist'>('all')
+  const [newRuleMode, setNewRuleMode] = useState<'rule' | 'whitelist'>('rule')
+  const [newRuleTerm, setNewRuleTerm] = useState('')
+  const [newRuleCategory, setNewRuleCategory] = useState('ai_search_blocked')
+  const [newRuleReplacement, setNewRuleReplacement] = useState('')
+  const [newRuleReason, setNewRuleReason] = useState('')
+  const [savingRule, setSavingRule] = useState(false)
+
   // Save & Publish
   const [saving, setSaving] = useState(false)
   const [publishPreview, setPublishPreview] = useState<ListingPublishResponse | null>(null)
@@ -144,6 +192,17 @@ export function PublishPage() {
     queryKey: ['listings'],
     queryFn: () => apiClient.listListings(),
     enabled: Boolean(editingCardId),
+  })
+  const complianceRulesQuery = useQuery({
+    queryKey: ['compliance-rules'],
+    queryFn: () => apiClient.listComplianceRules('all'),
+    enabled: insightsOpen,
+  })
+  const auditInsightsQuery = useQuery({
+    queryKey: ['compliance-audit-insights', accountId],
+    queryFn: () =>
+      apiClient.getComplianceAuditInsights(accountId ? Number(accountId) : undefined),
+    enabled: insightsOpen,
   })
 
   const accounts = accountsQuery.data ?? []
@@ -215,36 +274,175 @@ export function PublishPage() {
   }, [title, description, runComplianceScan])
 
   const applySingleReplacement = (hit: ComplianceHit) => {
-    if (!hit.word) return
-    const replacement = hit.suggestion ?? ''
-    setTitle((prev) => prev.split(hit.word).join(replacement))
-    setDescription((prev) => prev.split(hit.word).join(replacement))
+    const target = hit.matched_text || hit.word
+    if (!target) return
+    const replacement = hit.replacement ?? ''
+    setTitle((prev) => prev.split(target).join(replacement))
+    setDescription((prev) => prev.split(target).join(replacement))
     toast.success(
       replacement
-        ? `已将「${hit.word}」替换为「${replacement}」`
-        : `已移除敏感词「${hit.word}」`
+        ? `已将「${target}」替换为「${replacement}」`
+        : `已删除敏感词「${target}」`
     )
   }
 
   const applyAllSanitized = () => {
     if (!compliance) return
-    if (compliance.sanitized_title) setTitle(compliance.sanitized_title)
-    if (compliance.sanitized_description) setDescription(compliance.sanitized_description)
-    if (!compliance.sanitized_title && !compliance.sanitized_description) {
+    if (
+      compliance.sanitized_title !== undefined ||
+      compliance.sanitized_description !== undefined
+    ) {
+      if (compliance.sanitized_title !== undefined) setTitle(compliance.sanitized_title)
+      if (compliance.sanitized_description !== undefined)
+        setDescription(compliance.sanitized_description)
+    } else {
       let nextTitle = title
       let nextDesc = description
       for (const hit of compliance.hits) {
-        if (hit.word) {
-          const rep = hit.suggestion ?? ''
-          nextTitle = nextTitle.split(hit.word).join(rep)
-          nextDesc = nextDesc.split(hit.word).join(rep)
+        const target = hit.matched_text || hit.word
+        if (target) {
+          const rep = hit.replacement ?? ''
+          nextTitle = nextTitle.split(target).join(rep)
+          nextDesc = nextDesc.split(target).join(rep)
         }
       }
       setTitle(nextTitle)
       setDescription(nextDesc)
     }
-    toast.success('已一键应用全部安全替换建议')
+    toast.success('已一键应用全部安全替换')
   }
+
+  const handleWhitelistTerm = async (term: string, reason = '手动加白名单') => {
+    if (!term.trim()) return
+    try {
+      await apiClient.upsertComplianceRule({
+        term: term.trim(),
+        mode: 'whitelist',
+        reason,
+        evidence_source: 'custom',
+      })
+      toast.success(`已将「${term.trim()}」加入白名单`)
+      void queryClient.invalidateQueries({ queryKey: ['compliance-rules'] })
+      void queryClient.invalidateQueries({ queryKey: ['compliance-audit-insights'] })
+      void runComplianceScan(title, description, true)
+    } catch (err) {
+      toast.error(errorMessage(err, '加入白名单失败'))
+    }
+  }
+
+  const handleAddRuleTerm = async (
+    term: string,
+    opts: {
+      category?: string
+      replacement?: string
+      reason?: string
+      evidence_source?: string
+    } = {}
+  ) => {
+    if (!term.trim()) return
+    try {
+      await apiClient.upsertComplianceRule({
+        term: term.trim(),
+        mode: 'rule',
+        category: opts.category || 'ai_search_blocked',
+        replacement: opts.replacement ?? '',
+        reason: opts.reason || '自定义屏蔽词',
+        evidence_source: opts.evidence_source || 'custom',
+      })
+      toast.success(`已将「${term.trim()}」加入屏蔽词库`)
+      if (probeResult && probeResult.keyword.toLowerCase() === term.trim().toLowerCase()) {
+        setProbeResult({ ...probeResult, already_in_rules: true })
+      }
+      void queryClient.invalidateQueries({ queryKey: ['compliance-rules'] })
+      void queryClient.invalidateQueries({ queryKey: ['compliance-audit-insights'] })
+      void runComplianceScan(title, description, true)
+    } catch (err) {
+      toast.error(errorMessage(err, '加入屏蔽词库失败'))
+    }
+  }
+
+  const handleProbeKeyword = async () => {
+    const kw = probeKeyword.trim()
+    if (!kw) {
+      toast.warning('请输入要探针实测的关键词')
+      return
+    }
+    setProbing(true)
+    try {
+      const res = await apiClient.probeComplianceKeyword({
+        keyword: kw,
+        account_id: accountId ? Number(accountId) : undefined,
+      })
+      setProbeResult(res)
+    } catch (err) {
+      toast.error(errorMessage(err, '真机搜索探针失败'))
+    } finally {
+      setProbing(false)
+    }
+  }
+
+  const handleCreateCustomRule = async () => {
+    if (!newRuleTerm.trim()) {
+      toast.warning('请输入词条内容')
+      return
+    }
+    setSavingRule(true)
+    try {
+      await apiClient.upsertComplianceRule({
+        term: newRuleTerm.trim(),
+        mode: newRuleMode,
+        category: newRuleMode === 'whitelist' ? 'custom' : newRuleCategory,
+        replacement: newRuleMode === 'whitelist' ? '' : newRuleReplacement.trim(),
+        reason: newRuleReason.trim(),
+        evidence_source: 'custom',
+      })
+      toast.success(newRuleMode === 'whitelist' ? '已添加白名单' : '已添加屏蔽词规则')
+      setNewRuleTerm('')
+      setNewRuleReplacement('')
+      setNewRuleReason('')
+      void queryClient.invalidateQueries({ queryKey: ['compliance-rules'] })
+      void runComplianceScan(title, description, true)
+    } catch (err) {
+      toast.error(errorMessage(err, '保存规则失败'))
+    } finally {
+      setSavingRule(false)
+    }
+  }
+
+  const handleToggleRule = async (rule: ComplianceRule, enabled: boolean) => {
+    try {
+      await apiClient.patchComplianceRule(rule.id, { enabled })
+      void queryClient.invalidateQueries({ queryKey: ['compliance-rules'] })
+      void runComplianceScan(title, description, true)
+    } catch (err) {
+      toast.error(errorMessage(err, '更新规则状态失败'))
+    }
+  }
+
+  const handleDeleteRule = async (rule: ComplianceRule) => {
+    try {
+      await apiClient.deleteComplianceRule(rule.id)
+      toast.success(`已删除「${rule.term}」`)
+      void queryClient.invalidateQueries({ queryKey: ['compliance-rules'] })
+      void runComplianceScan(title, description, true)
+    } catch (err) {
+      toast.error(errorMessage(err, '删除规则失败'))
+    }
+  }
+
+  const filteredRules = useMemo(() => {
+    const all = complianceRulesQuery.data ?? []
+    const q = ruleSearch.trim().toLowerCase()
+    return all.filter((r) => {
+      if (ruleModeFilter !== 'all' && r.mode !== ruleModeFilter) return false
+      if (!q) return true
+      return (
+        r.term.toLowerCase().includes(q) ||
+        r.replacement.toLowerCase().includes(q) ||
+        r.reason.toLowerCase().includes(q)
+      )
+    })
+  }, [complianceRulesQuery.data, ruleSearch, ruleModeFilter])
 
   const handleMarketSearch = async () => {
     if (!marketKeyword.trim()) {
@@ -908,18 +1106,31 @@ export function PublishPage() {
                       )}
                       闲鱼实时合规扫描
                     </CardTitle>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      disabled={scanning}
-                      onClick={() => void runComplianceScan(title, description, false)}
-                    >
-                      {scanning ? '扫描中…' : '立即扫描'}
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => setInsightsOpen(true)}
+                      >
+                        <BookOpen className="size-3.5" />
+                        词库与卡审洞察
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        disabled={scanning}
+                        onClick={() => void runComplianceScan(title, description, false)}
+                      >
+                        {scanning ? '扫描中…' : '立即扫描'}
+                      </Button>
+                    </div>
                   </div>
                   <CardDescription>
-                    实时检测红线词、站外引流、极限夸大词及 AI/搜索屏蔽词
+                    实证合规引擎：ASCII 词边界 + DB 词库/白名单 + 真机搜索探针
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
@@ -950,38 +1161,61 @@ export function PublishPage() {
                         </Badge>
                       </div>
 
-                      <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
+                      <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
                         {compliance.hits.map((hit, idx) => {
                           const meta = getCategoryMeta(hit.category)
+                          const evMeta = getEvidenceMeta(hit.evidence_source)
+                          const displayWord = hit.matched_text || hit.word
                           return (
                             <div
                               key={`${hit.word}-${idx}`}
-                              className="rounded-lg border bg-card p-2.5 space-y-2"
+                              className="rounded-lg border bg-card p-2.5 space-y-1.5"
                             >
-                              <div className="flex items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
                                 <span className="font-mono text-xs font-semibold text-destructive">
-                                  「{hit.word}」
+                                  「{displayWord}」
                                 </span>
-                                <Badge variant={meta.variant} className="text-[11px]">
-                                  {meta.label}
-                                </Badge>
+                                <div className="flex items-center gap-1">
+                                  <Badge variant={evMeta.variant} className="text-[10px] px-1.5 py-0">
+                                    {evMeta.label}
+                                  </Badge>
+                                  <Badge variant={meta.variant} className="text-[10px] px-1.5 py-0">
+                                    {meta.label}
+                                  </Badge>
+                                </div>
                               </div>
-                              <div className="flex items-center justify-between gap-2 text-xs">
+                              {(hit.reason || hit.suggestion) && (
+                                <p className="text-[11px] leading-snug text-muted-foreground">
+                                  {hit.reason || hit.suggestion}
+                                </p>
+                              )}
+                              <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
                                 <span className="text-muted-foreground truncate">
-                                  建议：
+                                  替换为：
                                   <strong className="text-foreground">
-                                    {hit.suggestion || '直接移除'}
+                                    {hit.replacement ? `「${hit.replacement}」` : '直接删除'}
                                   </strong>
                                 </span>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="secondary"
-                                  className="h-6 px-2 text-[11px] shrink-0"
-                                  onClick={() => applySingleReplacement(hit)}
-                                >
-                                  一键替换
-                                </Button>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                                    onClick={() => void handleWhitelistTerm(hit.word)}
+                                  >
+                                    加白名单
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="secondary"
+                                    className="h-6 px-2 text-[11px]"
+                                    onClick={() => applySingleReplacement(hit)}
+                                  >
+                                    {hit.replacement ? '一键替换' : '直接删除'}
+                                  </Button>
+                                </div>
                               </div>
                             </div>
                           )
@@ -996,10 +1230,101 @@ export function PublishPage() {
                         onClick={applyAllSanitized}
                       >
                         <Sparkles className="size-3.5" />
-                        一键应用全部安全建议
+                        一键应用全部安全替换
                       </Button>
                     </div>
                   )}
+
+                  <Separator />
+
+                  {/* Live Goofish Keyword Search Visibility Probe */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs font-medium">
+                      <span className="flex items-center gap-1.5">
+                        <Radar className="size-3.5 text-primary" />
+                        真机搜索探针
+                      </span>
+                      <span className="text-[11px] font-normal text-muted-foreground">
+                        实测闲鱼搜索曝光/折叠
+                      </span>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <Input
+                        value={probeKeyword}
+                        onChange={(e) => setProbeKeyword(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && void handleProbeKeyword()}
+                        placeholder="输入关键词测是否被屏蔽…"
+                        className="h-8 text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-8 shrink-0 text-xs"
+                        disabled={probing}
+                        onClick={() => void handleProbeKeyword()}
+                      >
+                        {probing ? '探测中…' : '实测'}
+                      </Button>
+                    </div>
+
+                    {probeResult && (
+                      <div className="rounded-lg border bg-muted/30 p-2.5 space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold truncate">
+                            {probeResult.keyword}
+                          </span>
+                          <Badge
+                            variant={
+                              probeResult.verdict === 'blocked'
+                                ? 'destructive'
+                                : probeResult.verdict === 'shadow_filtered'
+                                  ? 'warning'
+                                  : 'success'
+                            }
+                            className="text-[10px]"
+                          >
+                            {probeResult.verdict === 'blocked'
+                              ? '0结果屏蔽'
+                              : probeResult.verdict === 'shadow_filtered'
+                                ? '仅剩实体书折叠'
+                                : '正常曝光'}
+                          </Badge>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">{probeResult.message}</p>
+                        {probeResult.sample_titles.length > 0 && (
+                          <ul className="space-y-0.5 text-[11px] text-muted-foreground list-disc pl-4">
+                            {probeResult.sample_titles.slice(0, 5).map((st, i) => (
+                              <li key={i} className="truncate">
+                                {st}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        {(probeResult.verdict === 'blocked' ||
+                          probeResult.verdict === 'shadow_filtered') && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={probeResult.already_in_rules ? 'ghost' : 'secondary'}
+                            className="h-7 w-full text-[11px]"
+                            disabled={probeResult.already_in_rules}
+                            onClick={() =>
+                              void handleAddRuleTerm(probeResult.keyword, {
+                                category: 'ai_search_blocked',
+                                replacement: '',
+                                reason: probeResult.message,
+                                evidence_source: 'search_verified',
+                              })
+                            }
+                          >
+                            <ShieldPlus className="size-3.5" />
+                            {probeResult.already_in_rules ? '已在屏蔽词库中' : '加入屏蔽词库'}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   <Separator />
 
@@ -1064,6 +1389,356 @@ export function PublishPage() {
           </div>
         </TabsContent>
       </Tabs>
+
+      <Dialog open={insightsOpen} onOpenChange={setInsightsOpen}>
+        <DialogContent className="max-w-3xl max-h-[85vh] overflow-hidden flex flex-col">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <BookOpen className="size-4 text-primary" />
+              合规词库与店内卡审洞察
+            </DialogTitle>
+            <DialogDescription>
+              基于本机商品在售 vs 审核中实证对比反推卡审词，并管理持久化屏蔽词库与白名单。
+            </DialogDescription>
+          </DialogHeader>
+
+          <Tabs
+            value={insightsTab}
+            onValueChange={(v) => setInsightsTab(v as 'audit' | 'rules')}
+            className="flex-1 min-h-0 flex flex-col space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <TabsList>
+                <TabsTrigger value="audit">店内卡审反推</TabsTrigger>
+                <TabsTrigger value="rules">
+                  规则与白名单 ({complianceRulesQuery.data?.length ?? 0})
+                </TabsTrigger>
+              </TabsList>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => {
+                  void auditInsightsQuery.refetch()
+                  void complianceRulesQuery.refetch()
+                }}
+              >
+                <RefreshCw className="size-3.5" />
+                刷新
+              </Button>
+            </div>
+
+            <TabsContent value="audit" className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1">
+              {auditInsightsQuery.isLoading ? (
+                <div className="py-10 text-center text-xs text-muted-foreground">
+                  正在分析店内在售与审核中商品…
+                </div>
+              ) : auditInsightsQuery.data ? (
+                <>
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="rounded-lg border bg-emerald-500/5 p-3">
+                      <div className="text-[11px] text-muted-foreground">在售商品 (online)</div>
+                      <div className="mt-1 text-xl font-bold text-emerald-600 tabular-nums">
+                        {auditInsightsQuery.data.online_count}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border bg-amber-500/5 p-3">
+                      <div className="text-[11px] text-muted-foreground">审核中 (auditing)</div>
+                      <div className="mt-1 text-xl font-bold text-amber-600 tabular-nums">
+                        {auditInsightsQuery.data.auditing_count}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border bg-muted/30 p-3">
+                      <div className="text-[11px] text-muted-foreground">已下架 (offline)</div>
+                      <div className="mt-1 text-xl font-bold tabular-nums">
+                        {auditInsightsQuery.data.offline_count}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Diagnosed Auditing/Offline Items */}
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold">
+                      审核中 / 命中规则商品诊断 ({auditInsightsQuery.data.diagnosed_items.length})
+                    </div>
+                    {auditInsightsQuery.data.diagnosed_items.length === 0 ? (
+                      <div className="rounded-lg border border-dashed py-4 text-center text-xs text-muted-foreground">
+                        当前无审核中或命中规则的商品
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {auditInsightsQuery.data.diagnosed_items.map((item) => (
+                          <div
+                            key={`${item.account_id}-${item.item_id}`}
+                            className="rounded-lg border p-2.5 space-y-1.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium truncate">{item.title}</span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <Badge
+                                  variant={item.status === 'auditing' ? 'warning' : 'secondary'}
+                                  className="text-[10px]"
+                                >
+                                  {item.status === 'auditing' ? '审核中' : '已下架'}
+                                </Badge>
+                                <Badge variant="outline" className="text-[10px] tabular-nums">
+                                  {item.score} 分
+                                </Badge>
+                              </div>
+                            </div>
+                            {item.hits.length > 0 ? (
+                              <div className="flex flex-wrap gap-1">
+                                {item.hits.map((h, i) => (
+                                  <Badge key={i} variant="destructive" className="text-[10px]">
+                                    {h.term || h.word} → {h.replacement || '删除'}
+                                  </Badge>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-muted-foreground">
+                                未命中现有词库，建议结合下方候选词排查。
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Candidate Auditing-Only Terms */}
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold">
+                      仅在「审核中」出现的新候选词（在售=0） (
+                      {auditInsightsQuery.data.candidate_terms.length})
+                    </div>
+                    {auditInsightsQuery.data.candidate_terms.length === 0 ? (
+                      <div className="rounded-lg border border-dashed py-4 text-center text-xs text-muted-foreground">
+                        暂无新增候选卡审词（请先同步商品列表获取审核中样本）
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {auditInsightsQuery.data.candidate_terms.map((cand) => (
+                          <div
+                            key={cand.term}
+                            className="flex flex-col gap-2 rounded-lg border p-2.5 sm:flex-row sm:items-center sm:justify-between"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-xs font-semibold">
+                                  {cand.term}
+                                </span>
+                                <Badge variant="warning" className="text-[10px]">
+                                  审核中 {cand.auditing_count} 次 · 在售 0
+                                </Badge>
+                              </div>
+                              {cand.sample_titles.length > 0 && (
+                                <div className="truncate text-[11px] text-muted-foreground">
+                                  样例：{cand.sample_titles.join(' / ')}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                className="h-7 px-2 text-[11px]"
+                                onClick={() =>
+                                  void handleAddRuleTerm(cand.term, {
+                                    category: 'exaggeration',
+                                    replacement: '',
+                                    reason: `店内卡审反推（审核中出现 ${cand.auditing_count} 次，在售 0 次）`,
+                                    evidence_source: 'audit_learned',
+                                  })
+                                }
+                              >
+                                加入词库
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 px-2 text-[11px]"
+                                onClick={() =>
+                                  void handleWhitelistTerm(cand.term, '卡审反推确认误报加白')
+                                }
+                              >
+                                加白名单
+                              </Button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : null}
+            </TabsContent>
+
+            <TabsContent value="rules" className="flex-1 min-h-0 flex flex-col space-y-3">
+              {/* Inline Add Form */}
+              <div className="rounded-lg border bg-muted/30 p-3 space-y-2">
+                <div className="grid gap-2 sm:grid-cols-4">
+                  <Select
+                    value={newRuleMode}
+                    onValueChange={(v) => setNewRuleMode(v as 'rule' | 'whitelist')}
+                  >
+                    <SelectTrigger className="h-8 text-xs bg-background">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="rule">屏蔽词规则</SelectItem>
+                      <SelectItem value="whitelist">白名单短语</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <Input
+                    value={newRuleTerm}
+                    onChange={(e) => setNewRuleTerm(e.target.value)}
+                    placeholder="词条（如 Perplexity / 成品号）"
+                    className="h-8 text-xs bg-background sm:col-span-2"
+                  />
+                  {newRuleMode === 'rule' ? (
+                    <Select value={newRuleCategory} onValueChange={setNewRuleCategory}>
+                      <SelectTrigger className="h-8 text-xs bg-background">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="ai_search_blocked">AI/搜索屏蔽词</SelectItem>
+                        <SelectItem value="exaggeration">极限/卡审词</SelectItem>
+                        <SelectItem value="traffic_diversion">站外引流</SelectItem>
+                        <SelectItem value="redline">红线违禁</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-8 text-xs"
+                      disabled={savingRule}
+                      onClick={() => void handleCreateCustomRule()}
+                    >
+                      <Plus className="size-3.5" />
+                      添加白名单
+                    </Button>
+                  )}
+                </div>
+                {newRuleMode === 'rule' && (
+                  <div className="grid gap-2 sm:grid-cols-4">
+                    <Input
+                      value={newRuleReplacement}
+                      onChange={(e) => setNewRuleReplacement(e.target.value)}
+                      placeholder="干净替换词（留空=直接删除）"
+                      className="h-8 text-xs bg-background"
+                    />
+                    <Input
+                      value={newRuleReason}
+                      onChange={(e) => setNewRuleReason(e.target.value)}
+                      placeholder="原因说明（可选）"
+                      className="h-8 text-xs bg-background sm:col-span-2"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-8 text-xs"
+                      disabled={savingRule}
+                      onClick={() => void handleCreateCustomRule()}
+                    >
+                      <Plus className="size-3.5" />
+                      添加规则
+                    </Button>
+                  </div>
+                )}
+              </div>
+
+              {/* Search & Filter */}
+              <div className="flex items-center gap-2">
+                <Input
+                  value={ruleSearch}
+                  onChange={(e) => setRuleSearch(e.target.value)}
+                  placeholder="搜索词条、替换词或原因…"
+                  className="h-8 text-xs flex-1"
+                />
+                <Select
+                  value={ruleModeFilter}
+                  onValueChange={(v) => setRuleModeFilter(v as 'all' | 'rule' | 'whitelist')}
+                >
+                  <SelectTrigger className="h-8 w-28 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">全部</SelectItem>
+                    <SelectItem value="rule">屏蔽词</SelectItem>
+                    <SelectItem value="whitelist">白名单</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {/* Rules List */}
+              <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1">
+                {filteredRules.map((rule) => {
+                  const evMeta = getEvidenceMeta(rule.evidence_source)
+                  const catMeta = getCategoryMeta(rule.category)
+                  return (
+                    <div
+                      key={rule.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono font-semibold">{rule.term}</span>
+                          {rule.mode === 'whitelist' ? (
+                            <Badge variant="success" className="text-[10px]">
+                              白名单
+                            </Badge>
+                          ) : (
+                            <>
+                              <Badge variant={evMeta.variant} className="text-[10px]">
+                                {evMeta.label}
+                              </Badge>
+                              <Badge variant={catMeta.variant} className="text-[10px]">
+                                {catMeta.label}
+                              </Badge>
+                              <span className="text-[11px] text-muted-foreground">
+                                → {rule.replacement || '直接删除'}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        {rule.reason && (
+                          <div className="truncate text-[11px] text-muted-foreground">
+                            {rule.reason}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <Switch
+                          checked={rule.enabled}
+                          onCheckedChange={(checked) => void handleToggleRule(rule, checked)}
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
+                          onClick={() => void handleDeleteRule(rule)}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                  )
+                })}
+                {filteredRules.length === 0 && (
+                  <div className="py-8 text-center text-xs text-muted-foreground">
+                    未找到匹配的规则或白名单
+                  </div>
+                )}
+              </div>
+            </TabsContent>
+          </Tabs>
+        </DialogContent>
+      </Dialog>
 
       <ImageLightbox
         open={lightbox.open}

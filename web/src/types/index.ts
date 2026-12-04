@@ -565,11 +565,23 @@ export interface RedeemResult {
 }
 
 export type ComplianceSeverity = 'block' | 'warn' | 'info' | string
+export type ComplianceEvidenceSource =
+  | 'official_rule'
+  | 'search_verified'
+  | 'audit_learned'
+  | 'custom'
+  | string
 
 export interface ComplianceHit {
   word: string
+  term?: string
+  matched_text?: string
+  replacement?: string
+  reason?: string
+  evidence_source?: ComplianceEvidenceSource
   category: string
   severity: ComplianceSeverity
+  field?: string
   suggestion?: string
   positions?: number[]
 }
@@ -577,12 +589,78 @@ export interface ComplianceHit {
 export interface ComplianceScanResult {
   ok: boolean
   safe: boolean
+  passed?: boolean
+  verdict?: string
   risk_level: 'low' | 'medium' | 'high' | string
   score: number
   hits: ComplianceHit[]
   sanitized_title?: string
   sanitized_description?: string
+  warnings?: string[]
   suggestions?: string[]
+}
+
+export interface ComplianceRule {
+  id: number
+  term: string
+  mode: 'rule' | 'whitelist' | string
+  category: string
+  severity: 'high' | 'medium' | 'low' | string
+  penalty: number
+  replacement: string
+  reason: string
+  evidence_source: ComplianceEvidenceSource
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface ComplianceRuleUpsertInput {
+  term: string
+  mode?: 'rule' | 'whitelist'
+  category?: string
+  severity?: 'high' | 'medium' | 'low'
+  penalty?: number
+  replacement?: string
+  reason?: string
+  evidence_source?: ComplianceEvidenceSource
+  enabled?: boolean
+}
+
+export interface KeywordProbeResult {
+  keyword: string
+  verdict: 'visible' | 'blocked' | 'shadow_filtered' | string
+  count: number
+  book_noise_count: number
+  median_price_cny: number | null
+  sample_titles: string[]
+  already_in_rules: boolean
+  message: string
+}
+
+export interface AuditingItemDiagnosis {
+  item_id: string
+  account_id: number
+  title: string
+  status: string
+  score: number
+  verdict: string
+  hits: ComplianceHit[]
+}
+
+export interface AuditCandidateTerm {
+  term: string
+  auditing_count: number
+  online_count: number
+  sample_titles: string[]
+}
+
+export interface AuditInsightsResult {
+  online_count: number
+  auditing_count: number
+  offline_count: number
+  diagnosed_items: AuditingItemDiagnosis[]
+  candidate_terms: AuditCandidateTerm[]
 }
 
 export interface EvidencePack {

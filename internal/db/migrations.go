@@ -326,6 +326,20 @@ var baseSchemaDDL = []string{
 		expires_at DATETIME,
 		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
+	`CREATE TABLE IF NOT EXISTS compliance_rules (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		term VARCHAR(120) NOT NULL UNIQUE,
+		mode VARCHAR(16) NOT NULL DEFAULT 'rule',
+		category VARCHAR(32) NOT NULL DEFAULT 'exaggeration',
+		severity VARCHAR(16) NOT NULL DEFAULT 'medium',
+		penalty INTEGER NOT NULL DEFAULT 15,
+		replacement TEXT NOT NULL DEFAULT '',
+		reason TEXT NOT NULL DEFAULT '',
+		evidence_source VARCHAR(32) NOT NULL DEFAULT 'official_rule',
+		enabled BOOLEAN NOT NULL DEFAULT 1,
+		created_at VARCHAR(40) NOT NULL,
+		updated_at VARCHAR(40) NOT NULL
+	)`,
 }
 
 var postMigrationIndexes = []string{
@@ -343,6 +357,7 @@ var postMigrationIndexes = []string{
 	`CREATE INDEX IF NOT EXISTS ix_inventory_items_content_hash ON inventory_items (content_hash)`,
 	`CREATE INDEX IF NOT EXISTS ix_redeem_codes_product_status ON redeem_codes (product_id, status)`,
 	`CREATE INDEX IF NOT EXISTS ix_redeem_codes_batch ON redeem_codes (batch_id)`,
+	`CREATE INDEX IF NOT EXISTS ix_compliance_rules_mode_enabled ON compliance_rules (mode, enabled)`,
 }
 
 type columnMigration struct {

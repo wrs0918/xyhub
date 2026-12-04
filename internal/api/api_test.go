@@ -348,3 +348,88 @@ func TestSellAuthWebhookE2E(t *testing.T) {
 		t.Fatalf("bad hmac = %d, want 401", badRec.Code)
 	}
 }
+
+func TestComplianceV21Endpoints(t *testing.T) {
+	_, router, cfg := setupTestServer(t)
+	authHdr := map[string]string{"Authorization": "Bearer " + cfg.APIToken}
+
+	// 1. Default 37 rules seeded
+	rec := doJSON(t, router, http.MethodGet, "/api/compliance/rules?mode=all", nil, authHdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list rules: %d %s", rec.Code, rec.Body.String())
+	}
+	var rules []map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &rules)
+	if len(rules) != 37 {
+		t.Fatalf("expected 37 seeded rules, got %d", len(rules))
+	}
+
+	// 2. Scan returns replacement, reason, evidence_source, sanitized_title
+	rec = doJSON(t, router, http.MethodPost, "/api/compliance/scan", map[string]any{
+		"title":       "ChatGPT 成品号 AVX512",
+		"description": "加V联系 官方直充",
+	}, authHdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scan: %d %s", rec.Code, rec.Body.String())
+	}
+	var scanResp struct {
+		SanitizedTitle       string `json:"sanitized_title"`
+		SanitizedDescription string `json:"sanitized_description"`
+		Hits                 []struct {
+			Word           string `json:"word"`
+			MatchedText    string `json:"matched_text"`
+			Replacement    string `json:"replacement"`
+			Reason         string `json:"reason"`
+			EvidenceSource string `json:"evidence_source"`
+		} `json:"hits"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &scanResp)
+	if scanResp.SanitizedTitle != "AI智能助手 个人独立版 AVX512" {
+		t.Fatalf("unexpected sanitized_title: %q", scanResp.SanitizedTitle)
+	}
+	if scanResp.SanitizedDescription != "站内私信联系 正规权益开通" {
+		t.Fatalf("unexpected sanitized_description: %q", scanResp.SanitizedDescription)
+	}
+	if len(scanResp.Hits) != 4 {
+		t.Fatalf("expected 4 hits, got %+v", scanResp.Hits)
+	}
+
+	// 3. Add whitelist and verify scan respects it
+	rec = doJSON(t, router, http.MethodPost, "/api/compliance/rules", map[string]any{
+		"term": "ChatGPT",
+		"mode": "whitelist",
+	}, authHdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upsert whitelist: %d %s", rec.Code, rec.Body.String())
+	}
+	var wlRule struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &wlRule)
+
+	rec = doJSON(t, router, http.MethodPost, "/api/compliance/scan", map[string]any{
+		"title": "ChatGPT 体验",
+	}, authHdr)
+	_ = json.Unmarshal(rec.Body.Bytes(), &scanResp)
+	if len(scanResp.Hits) != 0 {
+		t.Fatalf("expected 0 hits after whitelisting ChatGPT, got %+v", scanResp.Hits)
+	}
+
+	// 4. Patch & delete rule
+	rec = doJSON(t, router, http.MethodPatch, fmt.Sprintf("/api/compliance/rules/%d", wlRule.ID), map[string]any{
+		"enabled": false,
+	}, authHdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch rule: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, router, http.MethodDelete, fmt.Sprintf("/api/compliance/rules/%d", wlRule.ID), nil, authHdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete rule: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Audit insights endpoint
+	rec = doJSON(t, router, http.MethodGet, "/api/compliance/audit-insights", nil, authHdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("audit-insights: %d %s", rec.Code, rec.Body.String())
+	}
+}
