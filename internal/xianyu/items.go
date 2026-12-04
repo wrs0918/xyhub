@@ -59,7 +59,7 @@ type SellerItem struct {
 	Description string   `json:"description"`
 	PriceCNY    float64  `json:"price_cny"`
 	Quantity    int      `json:"quantity"`
-	Status      string   `json:"status"` // online | offline | sold | draft
+	Status      string   `json:"status"` // online | auditing | offline | sold | draft
 	CategoryID  string   `json:"category_id"`
 	ImageURLs   []string `json:"image_urls"`
 	VideoURL    string   `json:"video_url"`
@@ -118,6 +118,7 @@ type ItemSyncResult struct {
 	Updated        int    `json:"updated"`
 	Pages          int    `json:"pages"`
 	Online         int    `json:"online"`
+	Auditing       int    `json:"auditing"`
 	Offline        int    `json:"offline"`
 	Sold           int    `json:"sold"`
 	Draft          int    `json:"draft"`
@@ -225,9 +226,9 @@ func ParsePriceCNY(card map[string]any) float64 {
 	return 0
 }
 
-// ParseItemStatus classifies a Xianyu item card into online | offline | sold | draft.
-// CRITICAL INVARIANT: Audit/review/violation/rejected items and itemStatus=1/2 without soldPrice
-// MUST classify as "offline", NEVER "sold" (prevents accidental auto_relist).
+// ParseItemStatus classifies a Xianyu item card into online | auditing | offline | sold | draft.
+// NOTE: Goofish MTOP always populates soldPrice / detailParams.soldPrice with the item's asking
+// price (even on online/auditing items), so soldPrice MUST NEVER be treated as a sold indicator.
 func ParseItemStatus(card map[string]any, defaultStatus, source string) string {
 	if defaultStatus == "" {
 		defaultStatus = "online"
@@ -242,75 +243,94 @@ func ParseItemStatus(card map[string]any, defaultStatus, source string) string {
 	statusStr := strings.ToLower(strings.TrimSpace(asString(rawStatus)))
 
 	var descParts []string
-	for _, k := range []string{"itemStatusDesc", "headTitle", "statusText", "subStatusDesc", "auditDesc"} {
-		if s := strings.TrimSpace(asString(card[k])); s != "" {
+	appendDesc := func(v any) {
+		if s := strings.TrimSpace(asString(v)); s != "" {
 			descParts = append(descParts, s)
 		}
 	}
-	if fishTags := asMap(card["fishTags"]); fishTags != nil {
-		for _, tg := range fishTags {
+	for _, k := range []string{
+		"itemStatusDesc", "headTitle", "statusText", "subStatusDesc",
+		"auditDesc", "downShelfReason", "rejectReason", "violationReason", "remindText",
+	} {
+		appendDesc(card[k])
+	}
+	collectTagGroups := func(groups map[string]any) {
+		for _, tg := range groups {
 			if tgm := asMap(tg); tgm != nil {
 				for _, tag := range asSlice(tgm["tagList"]) {
 					if tm := asMap(tag); tm != nil {
 						if dm := asMap(tm["data"]); dm != nil {
-							if c := strings.TrimSpace(asString(dm["content"])); c != "" {
-								descParts = append(descParts, c)
-							}
+							appendDesc(dm["content"])
 						}
 					}
 				}
 			}
 		}
 	}
-	statusDesc := strings.Join(descParts, " ")
-	detailParams := asMap(card["detailParams"])
-	soldPriceStr := strings.TrimSpace(asString(card["soldPrice"]))
-	if soldPriceStr == "" && detailParams != nil {
-		soldPriceStr = strings.TrimSpace(asString(detailParams["soldPrice"]))
+	if fishTags := asMap(card["fishTags"]); fishTags != nil {
+		collectTagGroups(fishTags)
 	}
-	hasSoldPrice := soldPriceStr != ""
+	if labelVO := asMap(card["itemLabelDataVO"]); labelVO != nil {
+		if labelData := asMap(labelVO["labelData"]); labelData != nil {
+			collectTagGroups(labelData)
+		}
+	}
+	for _, nestedKey := range []string{"statusBar", "tipInfo", "auditInfo"} {
+		if nm := asMap(card[nestedKey]); nm != nil {
+			for _, field := range []string{"text", "content", "title", "desc"} {
+				appendDesc(nm[field])
+			}
+		}
+	}
+	statusDesc := strings.Join(descParts, " ")
 
+	// 1. Draft
 	if statusStr == "draft" || strings.Contains(statusStr, "草稿") || strings.Contains(statusDesc, "草稿") {
 		return "draft"
 	}
-	auditKeywords := []string{"审核", "检测", "违规", "驳回", "处罚", "屏蔽", "待处理"}
-	if containsAny(statusStr, auditKeywords) || containsAny(statusDesc, auditKeywords) {
+	// 2. Violation / rejected / downshelf
+	offlineKeywords := []string{"违规", "驳回", "未通过", "处罚", "屏蔽", "下架"}
+	if containsAny(statusStr, offlineKeywords) || containsAny(statusDesc, offlineKeywords) ||
+		statusStr == "offline" || statusStr == "downshelf" || statusStr == "down_shelf" ||
+		statusStr == "-1" || statusStr == "-2" {
 		return "offline"
 	}
+	// 3. Auditing keywords
+	auditingKeywords := []string{"审核", "检测", "待处理"}
+	if containsAny(statusStr, auditingKeywords) || containsAny(statusDesc, auditingKeywords) {
+		return "auditing"
+	}
+	// 4. Explicit sold flags/text
 	if statusStr == "sold" || statusStr == "sold_out" || statusStr == "soldout" ||
 		strings.Contains(statusStr, "售出") || strings.Contains(statusStr, "卖掉") ||
 		strings.Contains(statusDesc, "售出") || strings.Contains(statusDesc, "卖掉") ||
 		asBool(card["sold"]) || asBool(card["soldOut"]) || asBool(card["isSold"]) {
 		return "sold"
 	}
+	// 5. Numeric status 2 -> auditing
 	if statusStr == "2" {
-		if hasSoldPrice {
-			return "sold"
-		}
-		return "offline"
+		return "auditing"
 	}
-	if strings.Contains(statusStr, "下架") || strings.Contains(statusDesc, "下架") ||
-		statusStr == "offline" || statusStr == "downshelf" || statusStr == "down_shelf" ||
-		statusStr == "-1" || statusStr == "-2" {
-		return "offline"
-	}
+	// 6. Numeric status 1 -> source-aware classification
 	if statusStr == "1" {
-		if source == "publish_items" || source == "pulloff" || defaultStatus == "offline" {
-			if hasSoldPrice {
-				return "sold"
-			}
+		if source == "publish_items" || source == "pulloff" {
+			return "auditing"
+		}
+		if defaultStatus == "offline" {
 			return "offline"
 		}
 		return "sold"
 	}
+	// 7. Online / status 0
 	if statusStr == "online" || statusStr == "onsale" || statusStr == "on_sale" || statusStr == "up_shelf" || statusStr == "0" {
+		if source == "pulloff" || defaultStatus == "offline" {
+			return "offline"
+		}
 		return "online"
 	}
-	if hasSoldPrice && defaultStatus != "offline" && defaultStatus != "draft" {
-		return "sold"
-	}
+	// 8. Fallback to defaultStatus
 	switch defaultStatus {
-	case "online", "offline", "sold", "draft":
+	case "online", "auditing", "offline", "sold", "draft":
 		return defaultStatus
 	default:
 		return "online"
@@ -505,7 +525,7 @@ func mergeSellerItem(existing, incoming SellerItem) SellerItem {
 	if incoming.Quantity > merged.Quantity {
 		merged.Quantity = incoming.Quantity
 	}
-	// Priority: sold > offline > online > draft
+	// Priority: sold > auditing > offline > online > draft
 	merged.Status = mergeStatusPriority(merged.Status, incoming.Status)
 	if incoming.CategoryID != "" && merged.CategoryID == "" {
 		merged.CategoryID = incoming.CategoryID
@@ -538,7 +558,7 @@ func mergeSellerItem(existing, incoming SellerItem) SellerItem {
 }
 
 func mergeStatusPriority(a, b string) string {
-	for _, s := range []string{"sold", "offline", "online", "draft"} {
+	for _, s := range []string{"sold", "auditing", "offline", "online", "draft"} {
 		if a == s || b == s {
 			return s
 		}
@@ -714,7 +734,7 @@ func FetchAllSellerItems(ctx context.Context, cookie, status string, maxPages in
 				}
 			}
 			cards := extractRawItemCards(dnode)
-			added := absorb(cards, defSt, "")
+			added := absorb(cards, defSt, "xyh")
 			if dnode != nil {
 				nextPageModel = dnode["nextPageModel"]
 				nextPageNum = dnode["nextPageNum"]
@@ -759,7 +779,7 @@ func FetchAllSellerItems(ctx context.Context, cookie, status string, maxPages in
 	}
 
 	// 2. user.publish.items v9.3
-	if normStatus == "all" || normStatus == "online" {
+	if normStatus == "all" || normStatus == "online" || normStatus == "auditing" {
 		for pno := 1; pno <= maxPages; pno++ {
 			o := *callOpts
 			o.Version = UserPublishItemsVersion
@@ -791,7 +811,7 @@ func FetchAllSellerItems(ctx context.Context, cookie, status string, maxPages in
 	}
 
 	// 3. user.pulloff.items v4.0
-	if normStatus == "all" || normStatus == "offline" || normStatus == "sold" {
+	if normStatus == "all" || normStatus == "offline" || normStatus == "sold" || normStatus == "auditing" {
 		for pno := 1; pno <= maxPages; pno++ {
 			o := *callOpts
 			o.Version = UserPulloffItemsVersion
@@ -848,7 +868,7 @@ func FetchAllSellerItems(ctx context.Context, cookie, status string, maxPages in
 
 	allItems := collectItems()
 	var items []SellerItem
-	if normStatus == "online" || normStatus == "offline" || normStatus == "sold" || normStatus == "draft" {
+	if normStatus == "online" || normStatus == "auditing" || normStatus == "offline" || normStatus == "sold" || normStatus == "draft" {
 		for _, it := range allItems {
 			if it.Status == normStatus {
 				items = append(items, it)
@@ -858,7 +878,7 @@ func FetchAllSellerItems(ctx context.Context, cookie, status string, maxPages in
 		items = allItems
 	}
 
-	counts := map[string]int{"online": 0, "offline": 0, "sold": 0, "draft": 0}
+	counts := map[string]int{"online": 0, "auditing": 0, "offline": 0, "sold": 0, "draft": 0}
 	for _, it := range items {
 		counts[it.Status]++
 	}
@@ -1281,6 +1301,8 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 		switch entry.Status {
 		case "online":
 			out.Online++
+		case "auditing":
+			out.Auditing++
 		case "offline":
 			out.Offline++
 		case "sold":
@@ -1292,11 +1314,11 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 		}
 	}
 
-	// Only mark missing local online/offline items as "deleted" when status=="all" and Complete==true.
+	// Only mark missing local online/auditing/offline items as "deleted" when status=="all" and Complete==true.
 	if normStatus == "all" && res.Complete {
 		rows, err := store.DB.QueryContext(ctx, `
 			SELECT id, item_id FROM platform_items
-			WHERE account_id = ? AND status IN ('online', 'offline')
+			WHERE account_id = ? AND status IN ('online', 'auditing', 'offline')
 		`, accountDBID)
 		if err != nil {
 			return nil, err
@@ -1318,9 +1340,9 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 	}
 
 	acctLabel := firstNonEmpty(nickname, acctID)
-	_ = store.LogAudit(ctx, "admin", "items.sync", fmt.Sprintf("account=%s synced=%d online=%d offline=%d sold=%d draft=%d deleted=%d pages=%d",
-		acctLabel, out.Synced, out.Online, out.Offline, out.Sold, out.Draft, out.Deleted, out.Pages))
-	out.Message = fmt.Sprintf("已同步 %d 件商品（在售 %d / 已下架 %d / 已售出 %d）", out.Synced, out.Online, out.Offline, out.Sold)
+	_ = store.LogAudit(ctx, "admin", "items.sync", fmt.Sprintf("account=%s synced=%d online=%d auditing=%d offline=%d sold=%d draft=%d deleted=%d pages=%d",
+		acctLabel, out.Synced, out.Online, out.Auditing, out.Offline, out.Sold, out.Draft, out.Deleted, out.Pages))
+	out.Message = fmt.Sprintf("已同步 %d 件商品（在售 %d / 审核中 %d / 已下架 %d / 已售出 %d）", out.Synced, out.Online, out.Auditing, out.Offline, out.Sold)
 	return out, nil
 }
 

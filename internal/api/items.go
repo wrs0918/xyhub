@@ -66,6 +66,7 @@ func (s *Server) handleItemsSummary(w http.ResponseWriter, r *http.Request) {
 	summary := map[string]int{
 		"all":            0,
 		"online":         0,
+		"auditing":       0,
 		"offline":        0,
 		"sold":           0,
 		"draft":          0,
@@ -209,11 +210,13 @@ func (s *Server) handleSyncAccountItems(w http.ResponseWriter, r *http.Request) 
 	}
 	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "items.sync", fmt.Sprintf("账号 #%d 同步商品 %d 条", id, res.Synced))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      res.OK,
-		"synced":  res.Synced,
-		"online":  res.Online,
-		"offline": res.Offline,
-		"message": res.Message,
+		"ok":       res.OK,
+		"synced":   res.Synced,
+		"online":   res.Online,
+		"auditing": res.Auditing,
+		"offline":  res.Offline,
+		"sold":     res.Sold,
+		"message":  res.Message,
 	})
 }
 

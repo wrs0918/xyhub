@@ -237,6 +237,7 @@ export interface HistorySyncCounts {
   items_total?: number
   items_synced?: number
   items_online?: number
+  items_auditing?: number
   items_offline?: number
   items_sold?: number
   items_draft?: number
@@ -311,7 +312,7 @@ export const apiClient = {
   // Online/Offline Items
   listItems: (filters: { account_id?: number; status?: string; keyword?: string } = {}) =>
     api<XianyuItem[]>(`/items${buildQuery(filters)}`),
-  syncAccountItems: (accountId: number, status: 'all' | 'online' | 'offline' = 'all') =>
+  syncAccountItems: (accountId: number, status: 'all' | 'online' | 'auditing' | 'offline' = 'all') =>
     api<ItemSyncResponse>(`/accounts/${accountId}/items/sync`, {
       method: 'POST',
       body: { status },

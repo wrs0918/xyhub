@@ -89,13 +89,14 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Skeleton } from '@/components/ui/skeleton'
 
-type StatusFilter = 'all' | 'online' | 'offline' | 'sold'
+type StatusFilter = 'all' | 'online' | 'auditing' | 'offline' | 'sold'
 
 const STATUS_BADGE: Record<
   string,
-  { label: string; variant: 'success' | 'secondary' | 'info' | 'outline' }
+  { label: string; variant: 'success' | 'warning' | 'secondary' | 'info' | 'outline' }
 > = {
   online: { label: '在售', variant: 'success' },
+  auditing: { label: '审核中', variant: 'warning' },
   offline: { label: '已下架', variant: 'secondary' },
   sold: { label: '已售出', variant: 'info' },
 }
@@ -170,9 +171,10 @@ export function ItemsPage() {
   }, [products])
 
   const statusCounts = useMemo(() => {
-    const counts = { all: allItems.length, online: 0, offline: 0, sold: 0 }
+    const counts = { all: allItems.length, online: 0, auditing: 0, offline: 0, sold: 0 }
     for (const item of allItems) {
       if (item.status === 'online') counts.online++
+      else if (item.status === 'auditing') counts.auditing++
       else if (item.status === 'offline') counts.offline++
       else if (item.status === 'sold') counts.sold++
     }
@@ -477,6 +479,7 @@ export function ItemsPage() {
         cell: ({ row }) => {
           const item = row.original
           const isOnline = item.status === 'online'
+          const isAuditing = item.status === 'auditing'
           return (
             <div className="flex items-center justify-end gap-1">
               <Button
@@ -518,16 +521,18 @@ export function ItemsPage() {
                       <ArrowDownToLine className="size-4" />
                       下架商品
                     </DropdownMenuItem>
-                  ) : (
+                  ) : !isAuditing ? (
                     <DropdownMenuItem onClick={() => shelveMutation.mutate(item)}>
                       <ArrowUpFromLine className="size-4" />
                       重新上架
                     </DropdownMenuItem>
+                  ) : null}
+                  {isOnline && (
+                    <DropdownMenuItem onClick={() => polishMutation.mutate(item)}>
+                      <Sparkles className="size-4" />
+                      立即擦亮
+                    </DropdownMenuItem>
                   )}
-                  <DropdownMenuItem onClick={() => polishMutation.mutate(item)}>
-                    <Sparkles className="size-4" />
-                    立即擦亮
-                  </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
                     variant="destructive"
@@ -591,6 +596,7 @@ export function ItemsPage() {
           <TabsList>
             <TabsTrigger value="all">全部 ({statusCounts.all})</TabsTrigger>
             <TabsTrigger value="online">在售 ({statusCounts.online})</TabsTrigger>
+            <TabsTrigger value="auditing">审核中 ({statusCounts.auditing})</TabsTrigger>
             <TabsTrigger value="offline">下架 ({statusCounts.offline})</TabsTrigger>
             <TabsTrigger value="sold">已售 ({statusCounts.sold})</TabsTrigger>
           </TabsList>

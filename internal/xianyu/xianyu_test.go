@@ -161,7 +161,7 @@ func TestIMLoginTokenPayloadContainsAppKeyAndDeviceID(t *testing.T) {
 }
 
 func TestItemStatusClassificationAndSyncDeleteGuard(t *testing.T) {
-	// Audit/violation items MUST classify as offline, NEVER sold
+	// Auditing/violation items MUST NEVER classify as sold even when soldPrice is present
 	cases := []struct {
 		name   string
 		card   map[string]any
@@ -169,13 +169,27 @@ func TestItemStatusClassificationAndSyncDeleteGuard(t *testing.T) {
 		source string
 		want   string
 	}{
-		{"audit desc", map[string]any{"itemStatus": 1, "itemStatusDesc": "审核中"}, "online", "publish_items", "offline"},
+		{"audit desc", map[string]any{"itemStatus": 1, "itemStatusDesc": "审核中"}, "online", "publish_items", "auditing"},
 		{"violation", map[string]any{"itemStatus": 2, "auditDesc": "违规下架"}, "offline", "pulloff", "offline"},
-		{"status 2 no soldPrice", map[string]any{"itemStatus": 2}, "online", "", "offline"},
-		{"status 2 with soldPrice", map[string]any{"itemStatus": 2, "soldPrice": "99.00"}, "online", "", "sold"},
-		{"status 1 publish_items no soldPrice", map[string]any{"itemStatus": 1}, "online", "publish_items", "offline"},
-		{"status 1 xyh sold", map[string]any{"itemStatus": 1}, "online", "", "sold"},
-		{"normal online", map[string]any{"itemStatus": 0}, "online", "", "online"},
+		{"publish_items status 1 with soldPrice", map[string]any{"itemStatus": 1, "soldPrice": "39.90"}, "online", "publish_items", "auditing"},
+		{"pulloff status 2 with soldPrice", map[string]any{"itemStatus": 2, "soldPrice": "39.90"}, "offline", "pulloff", "auditing"},
+		{"labelDataVO auditing tag", map[string]any{
+			"itemStatus": 0,
+			"soldPrice":  "39.90",
+			"itemLabelDataVO": map[string]any{
+				"labelData": map[string]any{
+					"r2": map[string]any{
+						"tagList": []any{
+							map[string]any{"data": map[string]any{"content": "审核中"}},
+						},
+					},
+				},
+			},
+		}, "online", "publish_items", "auditing"},
+		{"pulloff status -1 with soldPrice", map[string]any{"itemStatus": -1, "soldPrice": "2180.16"}, "offline", "pulloff", "offline"},
+		{"pulloff itemStatusDesc offline", map[string]any{"itemStatus": 1, "soldPrice": "2180.16", "itemStatusDesc": "已下架"}, "offline", "pulloff", "offline"},
+		{"xyh status 1 sold", map[string]any{"itemStatus": 1, "detailParams": map[string]any{"soldPrice": "70"}}, "online", "xyh", "sold"},
+		{"normal online with soldPrice", map[string]any{"itemStatus": 0, "soldPrice": "29.90"}, "online", "xyh", "online"},
 	}
 	for _, tc := range cases {
 		if got := ParseItemStatus(tc.card, tc.defSt, tc.source); got != tc.want {

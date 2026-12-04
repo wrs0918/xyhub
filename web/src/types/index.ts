@@ -66,6 +66,7 @@ export interface DashboardData {
   accounts: number
   online_accounts: number
   items_online: number
+  items_auditing?: number
   items_offline: number
   drafts: number
   orders_total: number
@@ -168,7 +169,7 @@ export interface XianyuItem {
   description: string
   price_cny: number
   quantity: number
-  status: 'online' | 'offline' | 'sold' | string
+  status: 'online' | 'auditing' | 'offline' | 'sold' | string
   category_id?: string
   image_urls?: string[]
   video_url?: string | null
@@ -182,7 +183,9 @@ export interface ItemSyncResponse {
   ok: boolean
   synced: number
   online: number
+  auditing?: number
   offline: number
+  sold?: number
   message: string
 }
 

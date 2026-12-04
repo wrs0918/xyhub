@@ -39,14 +39,15 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		WHERE seller_type != 'channel'
 	`).Scan(&accountsTotal, &onlineAccounts)
 
-	var itemsOnline, itemsOffline int
+	var itemsOnline, itemsAuditing, itemsOffline int
 	_ = s.Store.DB.QueryRowContext(ctx, `
 		SELECT
 			COALESCE(SUM(CASE WHEN status = 'online' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'auditing' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'offline' THEN 1 ELSE 0 END), 0)
 		FROM platform_items
 		WHERE status != 'deleted'
-	`).Scan(&itemsOnline, &itemsOffline)
+	`).Scan(&itemsOnline, &itemsAuditing, &itemsOffline)
 
 	var drafts int
 	_ = s.Store.DB.QueryRowContext(ctx, `
@@ -176,6 +177,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"accounts":           accountsTotal,
 		"online_accounts":    onlineAccounts,
 		"items_online":       itemsOnline,
+		"items_auditing":     itemsAuditing,
 		"items_offline":      itemsOffline,
 		"drafts":             drafts,
 		"orders_total":       ordersTotal,

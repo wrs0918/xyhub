@@ -62,13 +62,13 @@ var toolDefs = []ToolDef{
 	},
 	{
 		Name:        "list_items",
-		Description: "查询闲鱼在售/下架商品列表。",
+		Description: "查询闲鱼在售/审核中/下架商品列表。",
 		Annotations: map[string]any{"readOnlyHint": true},
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"account_id": map[string]any{"type": "integer"},
-				"status":     map[string]any{"type": "string"},
+				"status":     map[string]any{"type": "string", "enum": []string{"all", "online", "auditing", "offline", "sold", "draft"}},
 				"keyword":    map[string]any{"type": "string"},
 			},
 		},
@@ -360,15 +360,16 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 	switch name {
 	case "system_status":
 		autoEnabled, _ := h.Store.IsAutomationEnabled(ctx, h.Cfg.AutomationEnabled)
-		var accTotal, accOnline, itemsOn, itemsOff, ordersTotal int
+		var accTotal, accOnline, itemsOn, itemsAudit, itemsOff, ordersTotal int
 		_ = h.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN ws_connected = 1 THEN 1 ELSE 0 END), 0) FROM accounts WHERE seller_type != 'channel'`).Scan(&accTotal, &accOnline)
-		_ = h.Store.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status='online' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='offline' THEN 1 ELSE 0 END),0) FROM platform_items WHERE status != 'deleted'`).Scan(&itemsOn, &itemsOff)
+		_ = h.Store.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status='online' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='auditing' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='offline' THEN 1 ELSE 0 END),0) FROM platform_items WHERE status != 'deleted'`).Scan(&itemsOn, &itemsAudit, &itemsOff)
 		_ = h.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders`).Scan(&ordersTotal)
 		return map[string]any{
 			"automation_enabled": autoEnabled,
 			"accounts":           accTotal,
 			"online_accounts":    accOnline,
 			"items_online":       itemsOn,
+			"items_auditing":     itemsAudit,
 			"items_offline":      itemsOff,
 			"orders_total":       ordersTotal,
 		}, nil
@@ -422,7 +423,22 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 		}
 
 	case "list_items":
-		rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, item_id, account_id, title, price_cny, status FROM platform_items WHERE status != 'deleted' ORDER BY id DESC LIMIT 100`)
+		conds := []string{"status != 'deleted'"}
+		qArgs := []any{}
+		if accID := argInt64(args, "account_id", 0); accID > 0 {
+			conds = append(conds, "account_id = ?")
+			qArgs = append(qArgs, accID)
+		}
+		if st := strings.ToLower(argStr(args, "status")); st != "" && st != "all" {
+			conds = append(conds, "status = ?")
+			qArgs = append(qArgs, st)
+		}
+		if kw := argStr(args, "keyword"); kw != "" {
+			like := "%" + kw + "%"
+			conds = append(conds, "(title LIKE ? OR item_id LIKE ?)")
+			qArgs = append(qArgs, like, like)
+		}
+		rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, item_id, account_id, title, price_cny, status FROM platform_items WHERE `+strings.Join(conds, " AND ")+` ORDER BY id DESC LIMIT 100`, qArgs...)
 		if err != nil {
 			return nil, err
 		}
