@@ -1,0 +1,493 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/suppliers"
+)
+
+type productDTO struct {
+	ID                   int64             `json:"id"`
+	SKUCode              string            `json:"sku_code"`
+	Name                 string            `json:"name"`
+	DefaultPriceCNY      float64           `json:"default_price_cny"`
+	DeliveryMode         string            `json:"delivery_mode"`
+	DeliveryTemplate     string            `json:"delivery_template"`
+	TitleKeywords        []string          `json:"title_keywords"`
+	WebhookURL           string            `json:"webhook_url"`
+	WebhookMethod        string            `json:"webhook_method"`
+	WebhookHeaders       map[string]string `json:"webhook_headers"`
+	WebhookBodyTemplate  string            `json:"webhook_body_template"`
+	WebhookResponseField string            `json:"webhook_response_field"`
+	WebhookTimeoutSec    int               `json:"webhook_timeout_sec"`
+	LowStockAlert        int               `json:"low_stock_alert"`
+	AutoRelist           bool              `json:"auto_relist"`
+	Active               bool              `json:"active"`
+	StockAvailable       int               `json:"stock_available"`
+	StockUsed            int               `json:"stock_used"`
+	SupplierID           *int64            `json:"supplier_id"`
+	UpstreamSKU          string            `json:"upstream_sku"`
+	SupplierParams       map[string]any    `json:"supplier_params"`
+	MarginGuard          bool              `json:"margin_guard"`
+	MinProfitCNY         float64           `json:"min_profit_cny"`
+	MaxCostCNY           *float64          `json:"max_cost_cny"`
+	SupplierName         *string           `json:"supplier_name"`
+	SupplierAdapter      *string           `json:"supplier_adapter"`
+	WarrantyType         string            `json:"warranty_type"`
+	AutoDownshelfOnOOS   bool              `json:"auto_downshelf_on_oos"`
+	UpstreamStock        *int              `json:"upstream_stock"`
+	UpstreamCostCNY      *float64          `json:"upstream_cost_cny"`
+	UpstreamCheckedAt    *string           `json:"upstream_checked_at"`
+}
+
+func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productDTO, error) {
+	where := ""
+	args := []any{}
+	if singleID != nil {
+		where = "WHERE p.id = ?"
+		args = append(args, *singleID)
+	}
+	rows, err := s.Store.DB.QueryContext(ctx, `
+		SELECT p.id, p.sku_code, p.name, p.default_price_cny, p.delivery_mode, p.delivery_template,
+		       p.title_keywords_json, p.webhook_url, p.webhook_method, p.webhook_headers_json,
+		       p.webhook_body_template, p.webhook_response_field, p.webhook_timeout_sec,
+		       p.low_stock_alert, p.auto_relist, p.active,
+		       p.supplier_id, p.upstream_sku, p.supplier_params_json,
+		       p.margin_guard, p.min_profit_cny, p.max_cost_cny,
+		       s.name, s.adapter, p.warranty_type, p.auto_downshelf_on_oos,
+		       p.upstream_stock, p.upstream_cost_cny, p.upstream_checked_at,
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL THEN 1 ELSE 0 END), 0) AS stock_avail,
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS stock_used
+		FROM products p
+		LEFT JOIN suppliers s ON s.id = p.supplier_id
+		LEFT JOIN inventory_items i ON i.product_id = p.id
+		`+where+`
+		GROUP BY p.id
+		ORDER BY p.id DESC
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []productDTO{}
+	for rows.Next() {
+		var (
+			d             productDTO
+			kwJSON        string
+			whHeadersJSON string
+			supID         sql.NullInt64
+			supParamsJSON string
+			maxCost       sql.NullFloat64
+			supName       sql.NullString
+			supAdapter    sql.NullString
+			upStock       sql.NullInt64
+			upCost        sql.NullFloat64
+			upChecked     sql.NullString
+		)
+		if err := rows.Scan(
+			&d.ID, &d.SKUCode, &d.Name, &d.DefaultPriceCNY, &d.DeliveryMode, &d.DeliveryTemplate,
+			&kwJSON, &d.WebhookURL, &d.WebhookMethod, &whHeadersJSON,
+			&d.WebhookBodyTemplate, &d.WebhookResponseField, &d.WebhookTimeoutSec,
+			&d.LowStockAlert, &d.AutoRelist, &d.Active,
+			&supID, &d.UpstreamSKU, &supParamsJSON,
+			&d.MarginGuard, &d.MinProfitCNY, &maxCost,
+			&supName, &supAdapter, &d.WarrantyType, &d.AutoDownshelfOnOOS,
+			&upStock, &upCost, &upChecked,
+			&d.StockAvailable, &d.StockUsed,
+		); err != nil {
+			continue
+		}
+		d.TitleKeywords = []string{}
+		_ = json.Unmarshal([]byte(kwJSON), &d.TitleKeywords)
+		d.WebhookHeaders = map[string]string{}
+		_ = json.Unmarshal([]byte(whHeadersJSON), &d.WebhookHeaders)
+		d.SupplierParams = map[string]any{}
+		_ = json.Unmarshal([]byte(supParamsJSON), &d.SupplierParams)
+		if supID.Valid {
+			v := supID.Int64
+			d.SupplierID = &v
+		}
+		if maxCost.Valid {
+			v := maxCost.Float64
+			d.MaxCostCNY = &v
+		}
+		if supName.Valid && supName.String != "" {
+			v := supName.String
+			d.SupplierName = &v
+		}
+		if supAdapter.Valid && supAdapter.String != "" {
+			v := supAdapter.String
+			d.SupplierAdapter = &v
+		}
+		if upStock.Valid {
+			v := int(upStock.Int64)
+			d.UpstreamStock = &v
+		}
+		if upCost.Valid {
+			v := upCost.Float64
+			d.UpstreamCostCNY = &v
+		}
+		d.UpstreamCheckedAt = nullStrPtr(upChecked.String)
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func (s *Server) handleListProducts(w http.ResponseWriter, r *http.Request) {
+	list, err := s.queryProducts(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SKUCode              string            `json:"sku_code"`
+		Name                 string            `json:"name"`
+		Description          string            `json:"description"`
+		DefaultPriceCNY      float64           `json:"default_price_cny"`
+		DeliveryMode         string            `json:"delivery_mode"`
+		DeliveryTemplate     string            `json:"delivery_template"`
+		TitleKeywords        []string          `json:"title_keywords"`
+		WebhookURL           string            `json:"webhook_url"`
+		WebhookMethod        string            `json:"webhook_method"`
+		WebhookHeaders       map[string]string `json:"webhook_headers"`
+		WebhookBodyTemplate  string            `json:"webhook_body_template"`
+		WebhookResponseField string            `json:"webhook_response_field"`
+		WebhookTimeoutSec    int               `json:"webhook_timeout_sec"`
+		LowStockAlert        int               `json:"low_stock_alert"`
+		AutoRelist           bool              `json:"auto_relist"`
+		Active               *bool             `json:"active"`
+		SupplierID           *int64            `json:"supplier_id"`
+		UpstreamSKU          string            `json:"upstream_sku"`
+		SupplierParams       map[string]any    `json:"supplier_params"`
+		MarginGuard          *bool             `json:"margin_guard"`
+		MinProfitCNY         float64           `json:"min_profit_cny"`
+		MaxCostCNY           *float64          `json:"max_cost_cny"`
+		WarrantyType         string            `json:"warranty_type"`
+		AutoDownshelfOnOOS   *bool             `json:"auto_downshelf_on_oos"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(body.SKUCode) == "" || strings.TrimSpace(body.Name) == "" {
+		writeError(w, http.StatusBadRequest, "sku_code 和 name 不能为空")
+		return
+	}
+	if body.DeliveryMode == "" {
+		body.DeliveryMode = "stock"
+	}
+	if body.WebhookMethod == "" {
+		body.WebhookMethod = "POST"
+	}
+	if body.WebhookResponseField == "" {
+		body.WebhookResponseField = "content"
+	}
+	if body.WebhookTimeoutSec <= 0 {
+		body.WebhookTimeoutSec = 15
+	}
+	if body.WarrantyType == "" {
+		body.WarrantyType = "first_login"
+	}
+	active := true
+	if body.Active != nil {
+		active = *body.Active
+	}
+	marginGuard := true
+	if body.MarginGuard != nil {
+		marginGuard = *body.MarginGuard
+	}
+	autoDownshelf := true
+	if body.AutoDownshelfOnOOS != nil {
+		autoDownshelf = *body.AutoDownshelfOnOOS
+	}
+	kwJSON, _ := json.Marshal(body.TitleKeywords)
+	if body.TitleKeywords == nil {
+		kwJSON = []byte("[]")
+	}
+	whHeadersJSON, _ := json.Marshal(body.WebhookHeaders)
+	if body.WebhookHeaders == nil {
+		whHeadersJSON = []byte("{}")
+	}
+	supParamsJSON, _ := json.Marshal(body.SupplierParams)
+	if body.SupplierParams == nil {
+		supParamsJSON = []byte("{}")
+	}
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	res, err := s.Store.DB.ExecContext(r.Context(), `
+		INSERT INTO products (
+			sku_code, name, description, default_price_cny, delivery_mode, delivery_template,
+			title_keywords_json, image_paths, webhook_url, webhook_method, webhook_headers_json,
+			webhook_body_template, webhook_response_field, webhook_timeout_sec,
+			supplier_id, upstream_sku, supplier_params_json, margin_guard, min_profit_cny, max_cost_cny,
+			low_stock_alert, auto_relist, active, warranty_type, auto_downshelf_on_oos, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, strings.TrimSpace(body.SKUCode), strings.TrimSpace(body.Name), body.Description, body.DefaultPriceCNY,
+		body.DeliveryMode, body.DeliveryTemplate, string(kwJSON), body.WebhookURL, body.WebhookMethod, string(whHeadersJSON),
+		body.WebhookBodyTemplate, body.WebhookResponseField, body.WebhookTimeoutSec,
+		body.SupplierID, body.UpstreamSKU, string(supParamsJSON), boolToInt(marginGuard), body.MinProfitCNY, body.MaxCostCNY,
+		body.LowStockAlert, boolToInt(body.AutoRelist), boolToInt(active), body.WarrantyType, boolToInt(autoDownshelf), nowStr, nowStr,
+	)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("创建商品失败: %v", err))
+		return
+	}
+	id, _ := res.LastInsertId()
+	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "product.create", fmt.Sprintf("创建商品 %s", body.SKUCode))
+	list, _ := s.queryProducts(r.Context(), &id)
+	if len(list) == 0 {
+		writeError(w, http.StatusInternalServerError, "查询商品失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, list[0])
+}
+
+func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的商品 ID")
+		return
+	}
+	var raw map[string]any
+	if err := decodeJSON(r, &raw); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	sets := []string{"updated_at = ?"}
+	args := []any{db.FormatUTCTime(db.NowUTC())}
+	strFields := map[string]string{
+		"sku_code":               "sku_code",
+		"name":                   "name",
+		"description":            "description",
+		"delivery_mode":          "delivery_mode",
+		"delivery_template":      "delivery_template",
+		"webhook_url":            "webhook_url",
+		"webhook_method":         "webhook_method",
+		"webhook_body_template":  "webhook_body_template",
+		"webhook_response_field": "webhook_response_field",
+		"upstream_sku":           "upstream_sku",
+		"warranty_type":          "warranty_type",
+	}
+	for k, col := range strFields {
+		if v, ok := raw[k]; ok && v != nil {
+			sets = append(sets, col+" = ?")
+			args = append(args, fmt.Sprint(v))
+		}
+	}
+	for _, k := range []string{"default_price_cny", "min_profit_cny"} {
+		if v, ok := raw[k]; ok && v != nil {
+			if f, ok := suppliers.ToFloat(v); ok {
+				sets = append(sets, k+" = ?")
+				args = append(args, f)
+			}
+		}
+	}
+	if v, ok := raw["max_cost_cny"]; ok {
+		if v == nil {
+			sets = append(sets, "max_cost_cny = NULL")
+		} else if f, ok := suppliers.ToFloat(v); ok {
+			sets = append(sets, "max_cost_cny = ?")
+			args = append(args, f)
+		}
+	}
+	if v, ok := raw["supplier_id"]; ok {
+		if v == nil {
+			sets = append(sets, "supplier_id = NULL")
+		} else if f, ok := suppliers.ToFloat(v); ok {
+			sets = append(sets, "supplier_id = ?")
+			args = append(args, int64(f))
+		}
+	}
+	for _, k := range []string{"webhook_timeout_sec", "low_stock_alert"} {
+		if v, ok := raw[k]; ok && v != nil {
+			if f, ok := suppliers.ToFloat(v); ok {
+				sets = append(sets, k+" = ?")
+				args = append(args, int(f))
+			}
+		}
+	}
+	for _, k := range []string{"auto_relist", "active", "margin_guard", "auto_downshelf_on_oos"} {
+		if v, ok := raw[k]; ok {
+			if b, ok := v.(bool); ok {
+				sets = append(sets, k+" = ?")
+				args = append(args, boolToInt(b))
+			}
+		}
+	}
+	jsonFields := map[string]string{
+		"title_keywords":  "title_keywords_json",
+		"webhook_headers": "webhook_headers_json",
+		"supplier_params": "supplier_params_json",
+	}
+	for k, col := range jsonFields {
+		if v, ok := raw[k]; ok && v != nil {
+			b, _ := json.Marshal(v)
+			sets = append(sets, col+" = ?")
+			args = append(args, string(b))
+		}
+	}
+
+	args = append(args, id)
+	res, err := s.Store.DB.ExecContext(r.Context(), "UPDATE products SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeError(w, http.StatusNotFound, "商品不存在")
+		return
+	}
+	list, _ := s.queryProducts(r.Context(), &id)
+	writeJSON(w, http.StatusOK, list[0])
+}
+
+func (s *Server) handleDeleteProduct(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的商品 ID")
+		return
+	}
+	res, err := s.Store.DB.ExecContext(r.Context(), `DELETE FROM products WHERE id = ?`, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeError(w, http.StatusNotFound, "商品不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) loadProductRow(ctx context.Context, id int64) (*db.Product, error) {
+	var (
+		p          db.Product
+		supplierID sql.NullInt64
+		maxCost    sql.NullFloat64
+	)
+	err := s.Store.DB.QueryRowContext(ctx, `
+		SELECT id, sku_code, name, description, default_price_cny, delivery_mode, delivery_template,
+		       webhook_url, webhook_method, webhook_headers_json, webhook_body_template,
+		       webhook_response_field, webhook_timeout_sec, supplier_id, upstream_sku,
+		       supplier_params_json, margin_guard, min_profit_cny, max_cost_cny, active, warranty_type
+		FROM products WHERE id = ?
+	`, id).Scan(
+		&p.ID, &p.SKUCode, &p.Name, &p.Description, &p.DefaultPriceCNY, &p.DeliveryMode, &p.DeliveryTemplate,
+		&p.WebhookURL, &p.WebhookMethod, &p.WebhookHeadersJSON, &p.WebhookBodyTemplate,
+		&p.WebhookResponseField, &p.WebhookTimeoutSec, &supplierID, &p.UpstreamSKU,
+		&p.SupplierParamsJSON, &p.MarginGuard, &p.MinProfitCNY, &maxCost, &p.Active, &p.WarrantyType,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if supplierID.Valid {
+		v := supplierID.Int64
+		p.SupplierID = &v
+	}
+	if maxCost.Valid {
+		v := maxCost.Float64
+		p.MaxCostCNY = &v
+	}
+	return &p, nil
+}
+
+func (s *Server) handleTestProductWebhook(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的商品 ID")
+		return
+	}
+	prod, err := s.loadProductRow(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "商品不存在")
+		return
+	}
+	res, err := suppliers.CallWebhookSupplier(r.Context(), prod, suppliers.WebhookRequest{
+		OrderNo:   "dryrun-test-order",
+		AccountID: "dryrun",
+		BuyerID:   "dryrun-buyer",
+		ItemID:    prod.SKUCode,
+		Quantity:  1,
+		AmountCNY: prod.DefaultPriceCNY,
+		DryRun:    true,
+	}, s.SupplierOpts...)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      false,
+			"dry_run": true,
+			"error":   err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"dry_run":        true,
+		"status_code":    res.StatusCode,
+		"sample_content": res.Content,
+	})
+}
+
+func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的商品 ID")
+		return
+	}
+	var body struct {
+		AmountCNY *float64 `json:"amount_cny"`
+	}
+	_ = decodeJSON(r, &body)
+	prod, err := s.loadProductRow(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "商品不存在")
+		return
+	}
+	amount := prod.DefaultPriceCNY
+	if body.AmountCNY != nil && *body.AmountCNY > 0 {
+		amount = *body.AmountCNY
+	}
+
+	switch strings.ToLower(prod.DeliveryMode) {
+	case "supplier":
+		var sup *db.Supplier
+		if prod.SupplierID != nil {
+			sup, _ = s.loadSupplierRow(r.Context(), *prod.SupplierID)
+		}
+		res := suppliers.DryRunDelivery(r.Context(), sup, prod, amount, s.SupplierOpts...)
+		writeJSON(w, http.StatusOK, res)
+	case "webhook":
+		s.handleTestProductWebhook(w, r)
+	case "stock":
+		var avail int
+		_ = s.Store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM inventory_items WHERE product_id = ? AND consumed_at IS NULL`, prod.ID).Scan(&avail)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        avail > 0,
+			"mode":      "stock",
+			"dry_run":   true,
+			"spent":     false,
+			"available": avail,
+			"message":   fmt.Sprintf("本地库存试运行：当前可用卡密 %d 条（未消耗）", avail),
+		})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      strings.TrimSpace(prod.DeliveryTemplate) != "",
+			"mode":    "text",
+			"dry_run": true,
+			"spent":   false,
+			"preview": prod.DeliveryTemplate,
+			"message": "固定话术模式预览成功",
+		})
+	}
+}

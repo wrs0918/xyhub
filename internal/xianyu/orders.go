@@ -1,0 +1,1212 @@
+package xianyu
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wrs0918/xyhub/internal/db"
+)
+
+const (
+	OrderDetailAPI          = "mtop.idle.web.trade.order.detail"
+	OrderListAPI            = "mtop.taobao.idle.trade.merchant.sold.get"
+	ConsignDummyAPI         = "mtop.taobao.idle.logistic.consign.dummy"
+	MerchantConsignDummyAPI = "mtop.taobao.idle.logistics.merchant.consign.dummy"
+	RatePublishAPI          = "mtop.taobao.idle.merchant.rate.create"
+	PersonalRateAPI         = "mtop.taobao.idle.rate.create"
+)
+
+var (
+	shipAllowedMarkers = []string{
+		"等待卖家发货", "买家已付款", "已付款", "待发货", "NOT_SHIP", "WAIT_SELLER_SEND_GOODS",
+	}
+	shipBlockedMarkers = []string{
+		"已关闭", "交易关闭", "TRADE_CLOSED", "退款中", "已退款", "退货", "REFUND",
+		"等待买家付款", "待付款", "未付款", "NOT_PAY",
+		"卖家已发货", "已发货", "待收货", "SHIPPED", "等待买家确认收货",
+		"交易成功", "TRADE_SUCCESS", "TRADE_FINISHED",
+	}
+	completedMarkers = []string{
+		"交易成功", "已完成", "买家已确认收货", "TRADE_SUCCESS", "TRADE_FINISHED",
+	}
+	orderIDPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?:bizOrderId|orderId|tradeId|tid)[=":\s]+(\d{10,25})`),
+		regexp.MustCompile(`order_detail\?(?:[^"'&\s]*&)*id=(\d{10,25})`),
+	}
+)
+
+// OrderNode represents a normalized Xianyu order from merchant.sold.get or order.detail.
+type OrderNode struct {
+	OrderNo        string  `json:"order_no"`
+	BuyerID        string  `json:"buyer_id"`
+	BuyerNick      string  `json:"buyer_nick"`
+	ConversationID string  `json:"conversation_id"`
+	ItemID         string  `json:"item_id"`
+	ItemTitle      string  `json:"item_title"`
+	ItemImage      string  `json:"item_image"`
+	AmountCNY      float64 `json:"amount_cny"`
+	Quantity       int     `json:"quantity"`
+	StatusText     string  `json:"status_text"`
+	CanShip        bool    `json:"can_ship"`
+	IsCompleted    bool    `json:"is_completed"`
+	IsSeller       bool    `json:"is_seller"`
+	CreateTime     string  `json:"create_time"`
+	PaidTime       string  `json:"paid_time"`
+	ShippedTime    string  `json:"shipped_time"`
+	CompletedTime  string  `json:"completed_time"`
+	ClosedTime     string  `json:"closed_time"`
+	RefundTime     string  `json:"refund_time"`
+}
+
+// OrderDetailResult is returned by FetchOrderDetail.
+type OrderDetailResult struct {
+	Success bool `json:"success"`
+	OrderNode
+	Message string      `json:"message"`
+	Raw     *MTOPResult `json:"-"`
+}
+
+// MerchantSoldPageResult is returned by FetchMerchantSoldPage.
+type MerchantSoldPageResult struct {
+	Success        bool        `json:"success"`
+	Orders         []OrderNode `json:"orders"`
+	HasMore        bool        `json:"has_more"`
+	TotalCount     int         `json:"total_count"`
+	RiskControl    bool        `json:"risk_control"`
+	RGV587         bool        `json:"rgv587"`
+	SessionExpired bool        `json:"session_expired"`
+	Message        string      `json:"message"`
+	Raw            *MTOPResult `json:"-"`
+}
+
+// HydrateOrdersResult is returned by HydrateOrdersByIDs.
+type HydrateOrdersResult struct {
+	Success         bool        `json:"success"`
+	Orders          []OrderNode `json:"orders"`
+	HydratedNos     []string    `json:"hydrated_nos"`
+	SkippedBuyerNos []string    `json:"skipped_buyer_nos"`
+	RiskControl     bool        `json:"risk_control"`
+	RGV587          bool        `json:"rgv587"`
+	SessionExpired  bool        `json:"session_expired"`
+	Message         string      `json:"message"`
+}
+
+// OrderActionResult is returned by ConfirmVirtualShipment and RateOrder.
+type OrderActionResult struct {
+	Success bool        `json:"success"`
+	Message string      `json:"message"`
+	Raw     *MTOPResult `json:"-"`
+}
+
+// ShouldTriggerAutoFulfill enforces the history sync redline:
+// Orders imported via history sync (IsHistory=true or Source="history") MUST NEVER trigger auto-fulfillment.
+func ShouldTriggerAutoFulfill(order *db.Order) bool {
+	if order == nil {
+		return false
+	}
+	if order.IsHistory {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(order.Source), "history") {
+		return false
+	}
+	return order.Status == "paid"
+}
+
+// NormalizeOrderNode extracts normalized order fields from MTOP order.detail or merchant.sold.get data.
+// Ignores future uncompleted stepper nodes (`completed: false`) and marks `IsSeller: false` for buyer orders.
+func NormalizeOrderNode(data map[string]any, fallbackOrderNo string) OrderNode {
+	if data == nil {
+		data = map[string]any{}
+	}
+	commonData := asMap(data["commonData"])
+	commonInfo := asMap(data["commonInfo"])
+	itemVO := asMap(data["itemVO"])
+	itemInfo := asMap(data["itemInfo"])
+	buyerVO := asMap(data["buyerInfoVO"])
+	buyerInfo := asMap(data["buyerInfo"])
+	priceVO := asMap(data["priceVO"])
+	utArgs := asMap(data["utArgs"])
+
+	walkTarget := any(data)
+	if comp, ok := data["components"]; ok {
+		walkTarget = comp
+	}
+	walked := walkOrderComponents(walkTarget)
+
+	orderNo := firstNonEmpty(
+		mapStr(commonData, "orderId"),
+		asString(data["orderId"]),
+		asString(data["bizOrderId"]),
+		asString(data["tid"]),
+		mapStr(utArgs, "orderId"),
+		asString(data["id"]),
+		fallbackOrderNo,
+	)
+	buyerID := firstNonEmpty(
+		mapStr(buyerVO, "buyerId"),
+		asString(data["peerUserId"]),
+		asString(data["buyerId"]),
+		asString(data["buyerUserId"]),
+		mapStr(utArgs, "peerUserId"),
+		mapStr(utArgs, "buyerId"),
+		mapStr(buyerInfo, "userId"),
+		walked.buyerID,
+	)
+	buyerNick := firstNonEmpty(
+		mapStr(buyerVO, "userNick"),
+		mapStr(buyerVO, "buyerNick"),
+		mapStr(buyerInfo, "userNick"),
+		mapStr(buyerInfo, "nick"),
+		asString(data["buyerNick"]),
+		mapStr(utArgs, "peerUserNick"),
+		walked.buyerNick,
+	)
+	convID := strings.SplitN(firstNonEmpty(
+		mapStr(commonData, "sessionId"),
+		asString(data["sessionId"]),
+		asString(data["cid"]),
+		asString(data["chatId"]),
+		mapStr(utArgs, "sessionId"),
+		walked.conversationID,
+	), "@", 2)[0]
+	itemID := firstNonEmpty(
+		mapStr(commonData, "itemId"),
+		asString(data["itemId"]),
+		mapStr(utArgs, "itemId"),
+		mapStr(itemInfo, "itemId"),
+		mapStr(itemInfo, "id"),
+		walked.itemID,
+	)
+	itemTitle := firstNonEmpty(
+		mapStr(itemVO, "title"),
+		asString(data["itemTitle"]),
+		mapStr(itemInfo, "title"),
+		walked.itemTitle,
+	)
+	itemImage := firstNonEmpty(
+		mapStr(itemVO, "itemPicUrl"),
+		mapStr(itemVO, "picUrl"),
+		mapStr(itemInfo, "itemMainPictCdnUrl"),
+		mapStr(itemInfo, "picUrl"),
+		walked.itemImage,
+	)
+
+	amountCNY := firstPositiveMoney(
+		parseMoney(priceVO["totalPrice"], false),
+		parseMoney(priceVO["actualPayFee"], false),
+		parseMoney(priceVO["auctionPrice"], false),
+		parseMoney(data["amount"], false),
+		parseMoney(data["actualPayFee"], false),
+		parseMoney(data["actualPayFeeInCent"], true),
+		parseMoney(data["price"], false),
+		parseMoney(itemInfo["price"], false),
+		walked.amountCNY,
+	)
+	qty := asInt(firstNonNil(priceVO["buyNum"], data["quantity"], data["buyAmount"], itemInfo["quantity"], itemInfo["buyAmount"]))
+	if qty <= 0 {
+		qty = walked.quantity
+	}
+	if qty <= 0 {
+		qty = 1
+	}
+
+	rawStatusField := strings.TrimSpace(asString(data["status"]))
+	nonNumericStatus := ""
+	if rawStatusField != "" && !isSignedDigits(rawStatusField) {
+		nonNumericStatus = rawStatusField
+	}
+	explicitStatus := firstNonEmpty(
+		mapStr(commonData, "orderStatus"),
+		mapStr(commonData, "orderStatusText"),
+		asString(data["statusText"]),
+		asString(data["orderStatusText"]),
+		mapStr(utArgs, "orderMainTitle"),
+		mapStr(utArgs, "orderStatusName"),
+		mapStr(utArgs, "OrderStatusName"),
+		walked.primaryStatus,
+		nonNumericStatus,
+	)
+
+	inRefund := asBool(commonData["inRefund"]) || asBool(data["inRefund"])
+	var statusParts []string
+	if explicitStatus != "" {
+		statusParts = append(statusParts, explicitStatus)
+	}
+	if utStatus := firstNonEmpty(mapStr(utArgs, "orderStatusName"), mapStr(utArgs, "OrderStatusName")); utStatus != "" {
+		statusParts = append(statusParts, utStatus)
+	}
+	if inRefund {
+		statusParts = append(statusParts, "退款中")
+	}
+	statusParts = append(statusParts, walked.titles...)
+
+	combinedTitles := strings.TrimSpace(strings.Join(statusParts, " "))
+	statusText := explicitStatus
+	if statusText == "" && len(walked.titles) > 0 {
+		statusText = walked.titles[0]
+	}
+	if inRefund && !strings.Contains(statusText, "退款") {
+		statusText = "退款中"
+	}
+	if itemTitle == "" && len(walked.titles) > 1 {
+		for _, cand := range walked.titles {
+			if cand != statusText {
+				itemTitle = cand
+				break
+			}
+		}
+	}
+
+	isSeller := true
+	if v, ok := data["seller"]; ok && v == false {
+		isSeller = false
+	}
+	if v, ok := commonData["seller"]; ok && v == false {
+		isSeller = false
+	}
+	if strings.EqualFold(mapStr(utArgs, "seller"), "false") {
+		isSeller = false
+	}
+
+	canShip, isCompleted := evaluateOrderFlags(combinedTitles)
+	if !isSeller {
+		canShip = false
+	}
+
+	return OrderNode{
+		OrderNo:        orderNo,
+		BuyerID:        buyerID,
+		BuyerNick:      buyerNick,
+		ConversationID: convID,
+		ItemID:         itemID,
+		ItemTitle:      itemTitle,
+		ItemImage:      itemImage,
+		AmountCNY:      amountCNY,
+		Quantity:       qty,
+		StatusText:     firstNonEmpty(statusText, combinedTitles),
+		CanShip:        canShip,
+		IsCompleted:    isCompleted,
+		IsSeller:       isSeller,
+		CreateTime:     firstNonEmpty(mapStr(commonData, "createTime"), mapStr(commonInfo, "createTime"), walked.createTime),
+		PaidTime:       firstNonEmpty(mapStr(commonData, "paySuccessTime"), walked.paidTime),
+		ShippedTime:    firstNonEmpty(mapStr(commonData, "consignTime"), walked.shippedTime),
+		CompletedTime:  firstNonEmpty(mapStr(commonData, "finishTime"), mapStr(commonData, "endTime"), walked.completedTime),
+		ClosedTime:     firstNonEmpty(mapStr(commonData, "closeTime"), walked.closedTime),
+		RefundTime:     firstNonEmpty(mapStr(commonData, "refundTime"), walked.refundTime),
+	}
+}
+
+// FetchOrderDetail queries mtop.idle.web.trade.order.detail with tid=orderNo.
+func FetchOrderDetail(ctx context.Context, cookie, orderNo string, opts *MTOPOptions) *OrderDetailResult {
+	clean := strings.TrimSpace(orderNo)
+	if clean == "" {
+		return &OrderDetailResult{Success: false, Message: "订单号不能为空"}
+	}
+	o := cloneMTOPOptions(opts, nil)
+	o.Version = "1.0"
+	res := MTOPCall(ctx, cookie, OrderDetailAPI, map[string]any{"tid": clean}, o)
+	if !res.Success {
+		return &OrderDetailResult{
+			Success:   false,
+			OrderNode: OrderNode{OrderNo: clean, Quantity: 1},
+			Message:   firstNonEmpty(res.Error, "订单详情查询失败"),
+			Raw:       res,
+		}
+	}
+	parsed := NormalizeOrderNode(res.InnerData(), clean)
+	return &OrderDetailResult{
+		Success:   true,
+		OrderNode: parsed,
+		Message:   "ok",
+		Raw:       res,
+	}
+}
+
+// CheckCanShip verifies on platform MTOP that an order is genuinely paid and pending shipment.
+func CheckCanShip(ctx context.Context, cookie, orderNo string, opts *MTOPOptions) (bool, string) {
+	det := FetchOrderDetail(ctx, cookie, orderNo, opts)
+	if !det.Success {
+		return false, firstNonEmpty(det.Message, "订单查询失败")
+	}
+	if det.CanShip {
+		return true, firstNonEmpty(det.StatusText, "等待卖家发货")
+	}
+	return false, fmt.Sprintf("平台订单不是已付款待发货状态（当前：%s）", firstNonEmpty(det.StatusText, "未知状态"))
+}
+
+// FetchMerchantSoldPage fetches one page (or explicit comma-separated orderIds batch) from
+// mtop.taobao.idle.trade.merchant.sold.get v1.0, filtering out seller:false buyer orders.
+func FetchMerchantSoldPage(ctx context.Context, cookie, queryCode string, page, pageSize int, orderIDs []string, opts *MTOPOptions) *MerchantSoldPageResult {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 50 {
+		pageSize = 50
+	}
+	if queryCode == "" {
+		queryCode = "ALL"
+	}
+	payload := map[string]any{
+		"queryCode":   queryCode,
+		"pageNumber":  page,
+		"currentPage": page,
+		"rowsPerPage": pageSize,
+		"pageSize":    pageSize,
+	}
+	if len(orderIDs) > 0 {
+		var clean []string
+		for _, id := range orderIDs {
+			if s := strings.TrimSpace(id); s != "" {
+				clean = append(clean, s)
+			}
+		}
+		if len(clean) > 0 {
+			payload["orderIds"] = strings.Join(clean, ",")
+			payload["rowsPerPage"] = len(clean)
+		}
+	} else {
+		payload["tabCode"] = strings.ToLower(queryCode)
+	}
+
+	o := cloneMTOPOptions(opts, nil)
+	o.Version = "1.0"
+	res := MTOPCall(ctx, cookie, OrderListAPI, payload, o)
+	isRisk := res.RGV587 || res.RiskBlocked || res.RiskControl
+	if !res.Success {
+		return &MerchantSoldPageResult{
+			Success:        false,
+			RiskControl:    isRisk,
+			RGV587:         res.RGV587,
+			SessionExpired: res.SessionExpired,
+			Message:        firstNonEmpty(res.Error, "查询卖家订单列表失败"),
+			Raw:            res,
+		}
+	}
+
+	dnode := res.InnerData()
+	modNode := asMap(dnode["module"])
+	if modNode == nil {
+		modNode = dnode
+	}
+	rawEntries := extractRawOrderEntries(dnode)
+	var orders []OrderNode
+	seen := make(map[string]bool)
+	for _, entry := range rawEntries {
+		em := asMap(entry)
+		if em == nil {
+			continue
+		}
+		card := asMap(em["cardData"])
+		if card == nil {
+			card = em
+		}
+		parsed := NormalizeOrderNode(card, "")
+		if !parsed.IsSeller {
+			continue
+		}
+		if parsed.OrderNo != "" && !seen[parsed.OrderNo] {
+			seen[parsed.OrderNo] = true
+			orders = append(orders, parsed)
+		}
+	}
+
+	hasMore := (asBool(modNode["nextPage"]) || asBool(modNode["hasMore"])) && len(orders) > 0
+	total := asInt(modNode["totalCount"])
+	if total < len(orders) {
+		total = len(orders)
+	}
+	return &MerchantSoldPageResult{
+		Success:    true,
+		Orders:     orders,
+		HasMore:    hasMore,
+		TotalCount: total,
+		Message:    "ok",
+		Raw:        res,
+	}
+}
+
+// DiscoverPersonalSellerOrdersViaIM scans recent seller IM sessions + messages to discover
+// `{orderNo: conversationID}` for C2C personal sellers whose merchant.sold.get returns empty without orderIds.
+func DiscoverPersonalSellerOrdersViaIM(ctx context.Context, cookie, sellerUID string, maxSessions int, opts *MTOPOptions) map[string]string {
+	out := make(map[string]string)
+	if strings.TrimSpace(sellerUID) == "" {
+		return out
+	}
+	if maxSessions <= 0 {
+		maxSessions = 12
+	}
+	currentCookie := cookie
+	callOpts := cloneMTOPOptions(opts, func(ctx context.Context, nc string) error {
+		currentCookie = nc
+		if opts != nil && opts.OnCookieUpdate != nil {
+			return opts.OnCookieUpdate(ctx, nc)
+		}
+		return nil
+	})
+
+	so := *callOpts
+	so.Version = "3.0"
+	sessRes := MTOPCall(ctx, currentCookie, IMSessionSyncAPI, map[string]any{
+		"sessionTypes": "[1]",
+		"fetchNum":     30,
+	}, &so)
+	if !sessRes.Success {
+		return out
+	}
+
+	var sellerSessionIDs []string
+	for _, rawEntry := range asSlice(sessRes.InnerData()["sessions"]) {
+		em := asMap(rawEntry)
+		if em == nil {
+			continue
+		}
+		sObj := asMap(em["session"])
+		if sObj == nil {
+			sObj = em
+		}
+		sid := strings.TrimSpace(asString(sObj["sessionId"]))
+		if sid == "" || !isAllDigits(sid) {
+			continue
+		}
+		ownerUID := mapStr(asMap(sObj["ownerInfo"]), "userId")
+		itemSellerUID := mapStr(asMap(asMap(sObj["itemInfo"])["sellerInfo"]), "userId")
+		if ownerUID == sellerUID || itemSellerUID == sellerUID {
+			sellerSessionIDs = append(sellerSessionIDs, sid)
+		}
+		if len(sellerSessionIDs) >= maxSessions {
+			break
+		}
+	}
+
+	for _, sid := range sellerSessionIDs {
+		sidInt, _ := strconv.ParseInt(sid, 10, 64)
+		reqBytes, _ := marshalCompactJSON(map[string]any{
+			"type":              1,
+			"fetchs":            25,
+			"sessionId":         sidInt,
+			"start":             0,
+			"includeRequestMsg": true,
+		})
+		mo := *callOpts
+		mo.Version = "1.0"
+		msgRes := MTOPCall(ctx, currentCookie, IMMessageSyncAPI, map[string]any{"req": string(reqBytes)}, &mo)
+		if !msgRes.Success {
+			continue
+		}
+		msgs := asSlice(msgRes.InnerData()["messages"])
+		var blobs []string
+		if rawJSON, err := json.Marshal(msgs); err == nil {
+			blobs = append(blobs, string(rawJSON))
+		}
+		for _, mItem := range msgs {
+			mm := asMap(mItem)
+			if mm == nil {
+				continue
+			}
+			if ev := ExtractChatEvent(map[string]any{"body": map[string]any{"syncPushPackage": map[string]any{"data": []any{mm}}}}); ev != nil && ev.OrderID != "" {
+				if _, exists := out[ev.OrderID]; !exists {
+					out[ev.OrderID] = sid
+				}
+			}
+			if rawB64 := asString(mm["data"]); len(rawB64) >= 16 {
+				if dec, err := DecryptMsgPack(rawB64); err == nil && dec != "" {
+					blobs = append(blobs, dec)
+				}
+			}
+		}
+		combined := strings.Join(blobs, "\n")
+		for _, pat := range orderIDPatterns {
+			for _, m := range pat.FindAllStringSubmatch(combined, -1) {
+				if len(m) >= 2 && m[1] != "" {
+					if _, exists := out[m[1]]; !exists {
+						out[m[1]] = sid
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// HydrateOrdersByIDs batch-hydrates candidate order IDs via merchant.sold.get(orderIds=...)
+// and order.detail timeline hydration, filtering out seller:false buyer orders.
+func HydrateOrdersByIDs(ctx context.Context, cookie string, orderNos []string, convMap map[string]string, hydrateDetail bool, opts *MTOPOptions) *HydrateOrdersResult {
+	currentCookie := cookie
+	callOpts := cloneMTOPOptions(opts, func(ctx context.Context, nc string) error {
+		currentCookie = nc
+		if opts != nil && opts.OnCookieUpdate != nil {
+			return opts.OnCookieUpdate(ctx, nc)
+		}
+		return nil
+	})
+
+	var orderedIDs []string
+	seen := make(map[string]bool)
+	for _, raw := range orderNos {
+		c := strings.TrimSpace(raw)
+		if c != "" && !seen[c] {
+			seen[c] = true
+			orderedIDs = append(orderedIDs, c)
+		}
+	}
+	if len(orderedIDs) == 0 {
+		return &HydrateOrdersResult{Success: true, Message: "ok"}
+	}
+
+	byNo := make(map[string]OrderNode)
+	var skippedBuyer []string
+
+	for off := 0; off < len(orderedIDs); off += 20 {
+		end := off + 20
+		if end > len(orderedIDs) {
+			end = len(orderedIDs)
+		}
+		batch := orderedIDs[off:end]
+		bRes := FetchMerchantSoldPage(ctx, currentCookie, "ALL", 1, len(batch), batch, callOpts)
+		if !bRes.Success {
+			if bRes.RiskControl || bRes.SessionExpired {
+				return &HydrateOrdersResult{
+					Success:         false,
+					SkippedBuyerNos: skippedBuyer,
+					RiskControl:     bRes.RiskControl,
+					RGV587:          bRes.RGV587,
+					SessionExpired:  bRes.SessionExpired,
+					Message:         bRes.Message,
+				}
+			}
+			continue
+		}
+		for _, ord := range bRes.Orders {
+			if ord.OrderNo != "" {
+				byNo[ord.OrderNo] = ord
+			}
+		}
+	}
+
+	if hydrateDetail {
+		for _, ono := range orderedIDs {
+			cur, exists := byNo[ono]
+			needsDetail := !exists || cur.StatusText == "" || cur.CreateTime == "" || cur.BuyerID == "" || cur.ItemTitle == "" || cur.CanShip
+			if !needsDetail {
+				continue
+			}
+			det := FetchOrderDetail(ctx, currentCookie, ono, callOpts)
+			if !det.Success {
+				if det.Raw != nil && (det.Raw.RGV587 || det.Raw.RiskBlocked || det.Raw.SessionExpired) {
+					return &HydrateOrdersResult{
+						Success:         false,
+						SkippedBuyerNos: skippedBuyer,
+						RiskControl:     det.Raw.RGV587 || det.Raw.RiskBlocked,
+						RGV587:          det.Raw.RGV587,
+						SessionExpired:  det.Raw.SessionExpired,
+						Message:         firstNonEmpty(det.Message, "获取订单详情触发风控或会话过期"),
+					}
+				}
+				continue
+			}
+			if !det.IsSeller {
+				skippedBuyer = append(skippedBuyer, ono)
+				delete(byNo, ono)
+				continue
+			}
+			if exists {
+				byNo[ono] = mergeOrderNodes(cur, det.OrderNode)
+			} else {
+				byNo[ono] = det.OrderNode
+			}
+		}
+	}
+
+	var finalOrders []OrderNode
+	var hydratedNos []string
+	for _, ono := range orderedIDs {
+		entry, ok := byNo[ono]
+		if !ok || !entry.IsSeller {
+			continue
+		}
+		if entry.ConversationID == "" && convMap != nil {
+			entry.ConversationID = convMap[ono]
+		}
+		finalOrders = append(finalOrders, entry)
+		hydratedNos = append(hydratedNos, ono)
+	}
+
+	return &HydrateOrdersResult{
+		Success:         true,
+		Orders:          finalOrders,
+		HydratedNos:     hydratedNos,
+		SkippedBuyerNos: skippedBuyer,
+		Message:         "ok",
+	}
+}
+
+// ListSellerOrders lists seller orders via merchant.sold.get, falling back to C2C IM discovery
+// plus knownOrderNos batch hydration when personal sellers get an empty list.
+func ListSellerOrders(ctx context.Context, cookie string, page, pageSize int, knownOrderNos []string, opts *MTOPOptions) *MerchantSoldPageResult {
+	res := FetchMerchantSoldPage(ctx, cookie, "ALL", page, pageSize, nil, opts)
+	if !res.Success || len(res.Orders) > 0 || page > 1 {
+		return res
+	}
+	sellerUID := ExtractAccountID(cookie)
+	convMap := DiscoverPersonalSellerOrdersViaIM(ctx, cookie, sellerUID, 12, opts)
+
+	var candidates []string
+	seen := make(map[string]bool)
+	for oid := range convMap {
+		if !seen[oid] {
+			seen[oid] = true
+			candidates = append(candidates, oid)
+		}
+	}
+	for _, k := range knownOrderNos {
+		c := strings.TrimSpace(k)
+		if c != "" && !seen[c] {
+			seen[c] = true
+			candidates = append(candidates, c)
+		}
+	}
+	if len(candidates) == 0 {
+		return res
+	}
+
+	hydrated := HydrateOrdersByIDs(ctx, cookie, candidates, convMap, false, opts)
+	res.Orders = hydrated.Orders
+	res.TotalCount = len(hydrated.Orders)
+	return res
+}
+
+// UpsertSyncedOrder persists a hydrated OrderNode to the orders table and returns (order, shouldAutoFulfill, error).
+// CRITICAL INVARIANT: When isHistory is true or source == "history", is_history is recorded as 1 and
+// shouldAutoFulfill is ALWAYS false!
+func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, node OrderNode, source string, isHistory bool) (*db.Order, bool, error) {
+	if store == nil || store.DB == nil || node.OrderNo == "" {
+		return nil, false, fmt.Errorf("invalid store or order_no")
+	}
+	if source == "" {
+		source = "poll"
+	}
+	if strings.EqualFold(source, "history") {
+		isHistory = true
+	}
+
+	status := mapOrderStatusText(node)
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	isHistInt := 0
+	if isHistory {
+		isHistInt = 1
+	}
+
+	var existingID int64
+	err := store.DB.QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ?`, node.OrderNo).Scan(&existingID)
+	if err == sql.ErrNoRows {
+		res, err := store.DB.ExecContext(ctx, `
+			INSERT INTO orders
+			(account_id, order_no, item_id, item_title, item_image, buyer_id, buyer_nick, conversation_id,
+			 amount, quantity, status, source, channel, is_history, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xianyu', ?, ?, ?)
+		`, accountDBID, node.OrderNo, node.ItemID, node.ItemTitle, node.ItemImage, node.BuyerID, node.BuyerNick, node.ConversationID,
+			node.AmountCNY, node.Quantity, status, source, isHistInt, nowStr, nowStr)
+		if err != nil {
+			return nil, false, err
+		}
+		existingID, _ = res.LastInsertId()
+	} else if err == nil {
+		_, err = store.DB.ExecContext(ctx, `
+			UPDATE orders
+			SET item_id = CASE WHEN ? != '' THEN ? ELSE item_id END,
+			    item_title = CASE WHEN ? != '' THEN ? ELSE item_title END,
+			    item_image = CASE WHEN ? != '' THEN ? ELSE item_image END,
+			    buyer_id = CASE WHEN ? != '' THEN ? ELSE buyer_id END,
+			    buyer_nick = CASE WHEN ? != '' THEN ? ELSE buyer_nick END,
+			    conversation_id = CASE WHEN ? != '' THEN ? ELSE conversation_id END,
+			    amount = CASE WHEN ? > 0 THEN ? ELSE amount END,
+			    status = ?,
+			    updated_at = ?
+			WHERE id = ?
+		`, node.ItemID, node.ItemID, node.ItemTitle, node.ItemTitle, node.ItemImage, node.ItemImage,
+			node.BuyerID, node.BuyerID, node.BuyerNick, node.BuyerNick, node.ConversationID, node.ConversationID,
+			node.AmountCNY, node.AmountCNY, status, nowStr, existingID)
+		if err != nil {
+			return nil, false, err
+		}
+	} else {
+		return nil, false, err
+	}
+
+	ord := &db.Order{
+		ID:             existingID,
+		AccountID:      accountDBID,
+		OrderNo:        node.OrderNo,
+		ItemID:         node.ItemID,
+		ItemTitle:      node.ItemTitle,
+		ItemImage:      node.ItemImage,
+		BuyerID:        node.BuyerID,
+		BuyerNick:      node.BuyerNick,
+		ConversationID: node.ConversationID,
+		Amount:         node.AmountCNY,
+		Quantity:       node.Quantity,
+		Status:         status,
+		Source:         source,
+		Channel:        "xianyu",
+		IsHistory:      isHistory,
+	}
+	return ord, ShouldTriggerAutoFulfill(ord), nil
+}
+
+// ConfirmVirtualShipment confirms virtual/no-logistics shipment via mtop.taobao.idle.logistic.consign.dummy.
+func ConfirmVirtualShipment(ctx context.Context, cookie, orderNo string, opts *MTOPOptions) *OrderActionResult {
+	clean := strings.TrimSpace(orderNo)
+	if clean == "" {
+		return &OrderActionResult{Success: false, Message: "订单号不能为空"}
+	}
+	currentCookie := cookie
+	callOpts := cloneMTOPOptions(opts, func(ctx context.Context, nc string) error {
+		currentCookie = nc
+		if opts != nil && opts.OnCookieUpdate != nil {
+			return opts.OnCookieUpdate(ctx, nc)
+		}
+		return nil
+	})
+
+	o := *callOpts
+	o.Version = "1.0"
+	res := MTOPCall(ctx, currentCookie, ConsignDummyAPI, map[string]any{
+		"orderId":      clean,
+		"tradeText":    "",
+		"picList":      []any{},
+		"newUnconsign": true,
+	}, &o)
+	if !res.Success && !res.SessionExpired && !res.RGV587 {
+		mRes := MTOPCall(ctx, currentCookie, MerchantConsignDummyAPI, map[string]any{
+			"orderId":      clean,
+			"tradeText":    "",
+			"picList":      "[]",
+			"newUnconsign": true,
+		}, &o)
+		if mRes.Success {
+			res = mRes
+		}
+	}
+	if res.Success {
+		return &OrderActionResult{Success: true, Message: "免物流确认发货成功", Raw: res}
+	}
+	return &OrderActionResult{Success: false, Message: "确认发货失败：" + firstNonEmpty(res.Error, "未知错误"), Raw: res}
+}
+
+// RateOrder submits seller rating for a completed order:
+// tries mtop.taobao.idle.merchant.rate.create v1.0, falls back to mtop.taobao.idle.rate.create v4.0.
+func RateOrder(ctx context.Context, cookie, orderNo, content string, score int, opts *MTOPOptions) *OrderActionResult {
+	clean := strings.TrimSpace(orderNo)
+	if clean == "" {
+		return &OrderActionResult{Success: false, Message: "订单号不能为空"}
+	}
+	if strings.TrimSpace(content) == "" {
+		content = "感谢购买，祝您使用愉快！"
+	}
+	if score == 0 {
+		score = 1
+	}
+	currentCookie := cookie
+	callOpts := cloneMTOPOptions(opts, func(ctx context.Context, nc string) error {
+		currentCookie = nc
+		if opts != nil && opts.OnCookieUpdate != nil {
+			return opts.OnCookieUpdate(ctx, nc)
+		}
+		return nil
+	})
+
+	o1 := *callOpts
+	o1.Version = "1.0"
+	res := MTOPCall(ctx, currentCookie, RatePublishAPI, map[string]any{
+		"bizOrderId": clean,
+		"orderId":    clean,
+		"feedback":   content,
+		"rateType":   score,
+		"raterType":  1,
+	}, &o1)
+	if !res.Success && !res.SessionExpired && !res.RGV587 {
+		o4 := *callOpts
+		o4.Version = "4.0"
+		c2cRes := MTOPCall(ctx, currentCookie, PersonalRateAPI, map[string]any{
+			"tradeId":    clean,
+			"orderId":    clean,
+			"bizOrderId": clean,
+			"feedback":   content,
+			"rate":       score,
+			"rateType":   score,
+			"raterType":  1,
+		}, &o4)
+		if c2cRes.Success {
+			res = c2cRes
+		}
+	}
+	if res.Success {
+		return &OrderActionResult{Success: true, Message: "订单评价成功", Raw: res}
+	}
+	return &OrderActionResult{Success: false, Message: "订单评价失败：" + firstNonEmpty(res.Error, "未知错误"), Raw: res}
+}
+
+// --- internal helpers ---
+
+type walkedOrder struct {
+	primaryStatus  string
+	titles         []string
+	itemID         string
+	itemTitle      string
+	itemImage      string
+	buyerID        string
+	buyerNick      string
+	conversationID string
+	amountCNY      float64
+	quantity       int
+	createTime     string
+	paidTime       string
+	shippedTime    string
+	completedTime  string
+	closedTime     string
+	refundTime     string
+}
+
+func walkOrderComponents(root any) walkedOrder {
+	var acc walkedOrder
+	var visit func(any)
+	visit = func(node any) {
+		switch x := node.(type) {
+		case map[string]any:
+			// CRITICAL: Skip uncompleted future timeline stepper nodes
+			if v, ok := x["completed"]; ok && v == false {
+				return
+			}
+			renderType := strings.TrimSpace(asString(x["render"]))
+			if renderType == "userGuideVO" || renderType == "bannerVO" {
+				return
+			}
+			if statusInfo := asMap(x["orderStatusInfo"]); statusInfo != nil {
+				if st := mapStr(statusInfo, "title"); st != "" {
+					if acc.primaryStatus == "" {
+						acc.primaryStatus = st
+					}
+					acc.titles = append(acc.titles, st)
+				}
+			}
+			for _, rawStep := range asSlice(x["orderStatusNodeList"]) {
+				step := asMap(rawStep)
+				if step == nil || step["completed"] != true {
+					continue
+				}
+				sTitle := mapStr(step, "title")
+				sTime := mapStr(step, "time")
+				if sTime == "" {
+					continue
+				}
+				switch {
+				case (strings.Contains(sTitle, "拍下") || strings.Contains(sTitle, "创建")) && acc.createTime == "":
+					acc.createTime = sTime
+				case strings.Contains(sTitle, "付款") && acc.paidTime == "":
+					acc.paidTime = sTime
+				case strings.Contains(sTitle, "发货") && acc.shippedTime == "":
+					acc.shippedTime = sTime
+				case (strings.Contains(sTitle, "交易成功") || strings.Contains(sTitle, "确认收货") || strings.Contains(sTitle, "完成")) && acc.completedTime == "":
+					acc.completedTime = sTime
+				case (strings.Contains(sTitle, "关闭") || strings.Contains(sTitle, "取消")) && acc.closedTime == "":
+					acc.closedTime = sTime
+				case strings.Contains(sTitle, "退款") && acc.refundTime == "":
+					acc.refundTime = sTime
+				}
+			}
+			nestedItem := asMap(x["itemInfo"])
+			if nestedItem == nil {
+				nestedItem = asMap(x["itemVO"])
+			}
+			if nestedItem != nil {
+				if t := mapStr(nestedItem, "title"); t != "" && acc.itemTitle == "" {
+					acc.itemTitle = t
+				}
+				if acc.itemImage == "" {
+					acc.itemImage = firstNonEmpty(
+						mapStr(nestedItem, "itemMainPictCdnUrl"),
+						mapStr(nestedItem, "itemPicUrl"),
+						mapStr(nestedItem, "picUrl"),
+					)
+				}
+				if acc.amountCNY <= 0 {
+					acc.amountCNY = parseMoney(nestedItem["price"], false)
+				}
+				if acc.quantity <= 0 && nestedItem["buyAmount"] != nil {
+					if q := asInt(nestedItem["buyAmount"]); q > 0 {
+						acc.quantity = q
+					}
+				}
+				if acc.itemID == "" {
+					acc.itemID = extractItemIDFromJumpURL(mapStr(nestedItem, "jumpUrl"))
+				}
+			}
+			for _, rawRow := range asSlice(x["orderInfoList"]) {
+				row := asMap(rawRow)
+				if row == nil {
+					continue
+				}
+				label := mapStr(row, "title")
+				val := mapStr(row, "value")
+				if val == "" {
+					continue
+				}
+				switch label {
+				case "创建时间", "下单时间":
+					if acc.createTime == "" {
+						acc.createTime = val
+					}
+				case "付款时间":
+					if acc.paidTime == "" {
+						acc.paidTime = val
+					}
+				case "发货时间":
+					if acc.shippedTime == "" {
+						acc.shippedTime = val
+					}
+				case "成交时间", "确认时间", "完成时间":
+					if acc.completedTime == "" {
+						acc.completedTime = val
+					}
+				case "关闭时间":
+					if acc.closedTime == "" {
+						acc.closedTime = val
+					}
+				case "退款时间":
+					if acc.refundTime == "" {
+						acc.refundTime = val
+					}
+				case "实付款", "总价":
+					if acc.amountCNY <= 0 {
+						acc.amountCNY = parseMoney(val, false)
+					}
+				}
+			}
+			for k, v := range x {
+				if k == "orderInfoList" || k == "orderStatusNodeList" || k == "appBarVO" || k == "bottomBarVO" {
+					continue
+				}
+				kl := strings.ToLower(k)
+				if (kl == "title" || kl == "statustext" || kl == "orderstatustext" || kl == "headtitle" || kl == "maintitle") {
+					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" && strings.TrimSpace(s) != acc.itemTitle {
+						acc.titles = append(acc.titles, strings.TrimSpace(s))
+					}
+				}
+				switch kl {
+				case "itemid", "item_id", "idleitemid":
+					if acc.itemID == "" {
+						acc.itemID = strings.TrimSpace(asString(v))
+					}
+				case "itemtitle", "goodstitle":
+					if acc.itemTitle == "" {
+						acc.itemTitle = strings.TrimSpace(asString(v))
+					}
+				case "itemmainpictcdnurl", "itempicurl":
+					if acc.itemImage == "" {
+						acc.itemImage = strings.TrimSpace(asString(v))
+					}
+				case "peeruserid", "buyerid", "buyeruserid":
+					if acc.buyerID == "" {
+						acc.buyerID = strings.TrimSpace(asString(v))
+					}
+				case "peerusernick", "buyernick":
+					if acc.buyerNick == "" {
+						acc.buyerNick = strings.TrimSpace(asString(v))
+					}
+				case "sessionid", "cid", "chatid":
+					if acc.conversationID == "" {
+						acc.conversationID = strings.SplitN(strings.TrimSpace(asString(v)), "@", 2)[0]
+					}
+				case "actualpayfeeincent", "payfeeincent", "totalfeeincent", "priceincent":
+					if acc.amountCNY <= 0 {
+						acc.amountCNY = parseMoney(v, true)
+					}
+				case "actualpayfee", "payfee", "amount", "totalprice", "price":
+					if acc.amountCNY <= 0 {
+						acc.amountCNY = parseMoney(v, false)
+					}
+				case "buyamount", "buynum", "quantity":
+					if acc.quantity <= 0 {
+						if q := asInt(v); q > 0 {
+							acc.quantity = q
+						}
+					}
+				}
+				visit(v)
+			}
+		case []any:
+			for _, item := range x {
+				visit(item)
+			}
+		}
+	}
+	visit(root)
+	return acc
+}
+
+func evaluateOrderFlags(statusText string) (canShip, isCompleted bool) {
+	hasBlocked := containsAny(statusText, shipBlockedMarkers)
+	canShip = !hasBlocked && containsAny(statusText, shipAllowedMarkers)
+	badForComplete := []string{"已关闭", "交易关闭", "TRADE_CLOSED", "已退款", "退款中", "REFUND"}
+	isCompleted = containsAny(statusText, completedMarkers) && !containsAny(statusText, badForComplete)
+	return canShip, isCompleted
+}
+
+func extractRawOrderEntries(dataNode map[string]any) []any {
+	if dataNode == nil {
+		return nil
+	}
+	if mod := asMap(dataNode["module"]); mod != nil {
+		if items := asSlice(mod["items"]); len(items) > 0 {
+			return items
+		}
+	}
+	for _, k := range []string{"items", "orderList", "cardList", "dataList"} {
+		if s := asSlice(dataNode[k]); len(s) > 0 {
+			return s
+		}
+	}
+	return nil
+}
+
+func mergeOrderNodes(base, extra OrderNode) OrderNode {
+	m := base
+	if m.BuyerID == "" {
+		m.BuyerID = extra.BuyerID
+	}
+	if m.BuyerNick == "" {
+		m.BuyerNick = extra.BuyerNick
+	}
+	if m.ConversationID == "" {
+		m.ConversationID = extra.ConversationID
+	}
+	if m.ItemID == "" {
+		m.ItemID = extra.ItemID
+	}
+	if m.ItemTitle == "" {
+		m.ItemTitle = extra.ItemTitle
+	}
+	if m.ItemImage == "" {
+		m.ItemImage = extra.ItemImage
+	}
+	if m.CreateTime == "" {
+		m.CreateTime = extra.CreateTime
+	}
+	if m.PaidTime == "" {
+		m.PaidTime = extra.PaidTime
+	}
+	if m.ShippedTime == "" {
+		m.ShippedTime = extra.ShippedTime
+	}
+	if m.CompletedTime == "" {
+		m.CompletedTime = extra.CompletedTime
+	}
+	if m.ClosedTime == "" {
+		m.ClosedTime = extra.ClosedTime
+	}
+	if m.RefundTime == "" {
+		m.RefundTime = extra.RefundTime
+	}
+	if m.AmountCNY <= 0 && extra.AmountCNY > 0 {
+		m.AmountCNY = extra.AmountCNY
+	}
+	if extra.Quantity > m.Quantity {
+		m.Quantity = extra.Quantity
+	}
+	if !extra.IsSeller {
+		m.IsSeller = false
+		m.CanShip = false
+	} else if extra.StatusText != "" {
+		m.StatusText = extra.StatusText
+		m.CanShip = extra.CanShip
+		m.IsCompleted = extra.IsCompleted
+	}
+	return m
+}
+
+func mapOrderStatusText(n OrderNode) string {
+	st := n.StatusText
+	switch {
+	case containsAny(st, []string{"退款", "退货", "REFUND"}):
+		return "refunded"
+	case containsAny(st, []string{"已关闭", "交易关闭", "TRADE_CLOSED"}):
+		return "closed"
+	case n.IsCompleted:
+		return "completed"
+	case containsAny(st, []string{"已发货", "待收货", "SHIPPED", "等待买家确认收货"}):
+		return "shipped"
+	case n.CanShip:
+		return "paid"
+	case containsAny(st, []string{"等待买家付款", "待付款", "未付款", "NOT_PAY"}):
+		return "pending_pay"
+	default:
+		return "pending_pay"
+	}
+}
+
+func parseMoney(v any, inCent bool) float64 {
+	amt, ok := parseEventAmount(v, inCent)
+	if !ok {
+		return 0
+	}
+	return math.Round(amt*100) / 100
+}
+
+func firstPositiveMoney(vals ...float64) float64 {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func extractItemIDFromJumpURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	for _, k := range []string{"itemId", "id", "item_id", "idleItemId"} {
+		if v := strings.TrimSpace(q.Get(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isSignedDigits(s string) bool {
+	s = strings.TrimPrefix(s, "-")
+	return isAllDigits(s)
+}
+
+// ParseOrderTime tries parsing common Xianyu order timestamp strings into UTC *time.Time.
+func ParseOrderTime(raw string) *time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if t, err := db.ParseUTCTime(s); err == nil {
+		return &t
+	}
+	if t, err := time.ParseInLocation("2006-01-02 15:04:05", s, time.FixedZone("CST", 8*3600)); err == nil {
+		utc := t.UTC()
+		return &utc
+	}
+	return nil
+}

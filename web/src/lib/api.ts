@@ -1,0 +1,535 @@
+import type {
+  Account,
+  AccountPatchPayload,
+  AccountVerifyResult,
+  AiCopyResponse,
+  AppSettings,
+  AuditLogEntry,
+  AuthMeResponse,
+  AutoReplyRule,
+  AutoReplyRuleInput,
+  ChannelConfig,
+  ChannelConfigInput,
+  ChatMessageRecord,
+  ComplianceScanResult,
+  DashboardData,
+  DeliveryProduct,
+  DeliveryProductInput,
+  EvidencePack,
+  HealthStatus,
+  InventoryImportResponse,
+  InventoryListResponse,
+  ItemEditPayload,
+  ItemEditResponse,
+  ItemSyncResponse,
+  ListingDraft,
+  ListingInputPayload,
+  ListingPublishResponse,
+  MarketSearchResponse,
+  MediaUploadResponse,
+  OrderActionResponse,
+  OrderRecord,
+  OrderSyncResponse,
+  PresetPublishResponse,
+  ProfitAnalytics,
+  QrPollResponse,
+  QrStartResponse,
+  RedeemCode,
+  RedeemCodeBatchInput,
+  RedeemResult,
+  SettingsPatchPayload,
+  SupplierInput,
+  SupplierRecord,
+  WatchdogStatus,
+  WebhookTestResponse,
+  XianyuAddress,
+  XianyuCategory,
+  XianyuItem,
+} from '@/types/index'
+
+let csrfToken = ''
+
+export function setCsrf(value: string) {
+  csrfToken = value || ''
+}
+
+export function getCsrf() {
+  return csrfToken
+}
+
+export type RequestOptions = Omit<RequestInit, 'body'> & {
+  body?: unknown
+}
+
+function formatErrorPayload(payload: unknown, status: number): string {
+  if (payload && typeof payload === 'object') {
+    const record = payload as Record<string, unknown>
+    if (typeof record.detail === 'string' && record.detail.trim()) {
+      return record.detail
+    }
+    if (Array.isArray(record.detail) && record.detail.length > 0) {
+      return record.detail
+        .map((item) => {
+          if (item && typeof item === 'object') {
+            const entry = item as Record<string, unknown>
+            const loc = Array.isArray(entry.loc) ? entry.loc.slice(1).join('.') : ''
+            const msg = typeof entry.msg === 'string' ? entry.msg : JSON.stringify(item)
+            return loc ? `${loc}: ${msg}` : msg
+          }
+          return String(item)
+        })
+        .join('；')
+    }
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return record.message
+    }
+    if (typeof record.error === 'string' && record.error.trim()) {
+      return record.error
+    }
+  }
+  return `请求失败（HTTP ${status}）`
+}
+
+export function buildQuery(
+  params: Record<string, string | number | boolean | null | undefined>
+): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      search.set(key, String(value))
+    }
+  }
+  const str = search.toString()
+  return str ? `?${str}` : ''
+}
+
+export async function api<T = unknown>(
+  path: string,
+  options: RequestOptions = {},
+  retriedCsrf = false
+): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase()
+  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData
+  const headers: Record<string, string> = {
+    ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+  }
+  if (!isFormData && options.body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+  }
+  if (options.headers) {
+    const extra = new Headers(options.headers)
+    extra.forEach((value, key) => {
+      headers[key] = value
+    })
+  }
+
+  const response = await fetch(`/api${path}`, {
+    ...options,
+    method,
+    credentials: 'same-origin',
+    headers,
+    body:
+      options.body === undefined
+        ? undefined
+        : isFormData
+          ? (options.body as FormData)
+          : JSON.stringify(options.body),
+  })
+
+  if (!response.ok) {
+    const isPublicPath = path.startsWith('/public/')
+    if (
+      response.status === 401 &&
+      !isPublicPath &&
+      path !== '/auth/login' &&
+      path !== '/auth/me'
+    ) {
+      window.dispatchEvent(new Event('unauthorized'))
+    }
+    // Refresh CSRF token once via /auth/me on 403 for mutating requests
+    if (
+      response.status === 403 &&
+      !retriedCsrf &&
+      !isPublicPath &&
+      method !== 'GET' &&
+      method !== 'HEAD' &&
+      path !== '/auth/login' &&
+      path !== '/auth/me'
+    ) {
+      try {
+        const meRes = await fetch('/api/auth/me', { credentials: 'same-origin' })
+        if (meRes.status === 401) {
+          window.dispatchEvent(new Event('unauthorized'))
+        } else if (meRes.ok) {
+          const meData = (await meRes.json()) as Partial<AuthMeResponse>
+          if (meData.csrf_token && meData.csrf_token !== csrfToken) {
+            setCsrf(meData.csrf_token)
+            return api<T>(path, options, true)
+          }
+        }
+      } catch {
+        // Fall through to error handling
+      }
+    }
+    const errPayload = await response.json().catch(() => null)
+    throw new Error(formatErrorPayload(errPayload, response.status))
+  }
+
+  const isDryRunCall =
+    path.endsWith('/test-delivery') ||
+    path.endsWith('/test-webhook') ||
+    (method === 'POST' &&
+      options.body !== null &&
+      typeof options.body === 'object' &&
+      !isFormData &&
+      (options.body as Record<string, unknown>).dry_run === true)
+
+  if (isDryRunCall) {
+    try {
+      localStorage.setItem('xy_onboarding_dryrun_done', '1')
+      window.dispatchEvent(new Event('onboarding-changed'))
+    } catch {
+      // Storage unavailable
+    }
+  } else if (
+    method === 'POST' &&
+    ((path.startsWith('/chat/') &&
+      (path.endsWith('/read') || path.startsWith('/chat/read-all') || path.endsWith('/reply'))) ||
+      (path.startsWith('/orders/') && (path.endsWith('/fulfill') || path.endsWith('/ship'))))
+  ) {
+    try {
+      window.dispatchEvent(new Event('onboarding-changed'))
+    } catch {
+      // Event dispatch unavailable
+    }
+  }
+
+  if (response.status === 204) {
+    return undefined as T
+  }
+  return response.json() as Promise<T>
+}
+
+export interface ChatSyncState {
+  account_id: number
+  status: 'idle' | 'running' | 'done' | 'error' | 'paused_risk' | 'cancelled' | string
+  mode?: string
+  phase?: string
+  conversations_total?: number
+  conversations_done?: number
+  messages_imported?: number
+  messages_skipped?: number
+  percent?: number
+  started_at?: string | null
+  finished_at?: string | null
+  last_success_at?: string | null
+  last_incremental_at?: string | null
+  error?: string
+  risk_paused_until?: string | null
+}
+
+export interface HistorySyncCounts {
+  total?: number
+  fetched?: number
+  inserted?: number
+  updated?: number
+  pages?: number
+  items_total?: number
+  items_synced?: number
+  items_online?: number
+  items_offline?: number
+  items_sold?: number
+  items_draft?: number
+}
+
+export interface HistorySyncState {
+  account_id: number
+  running: boolean
+  status: 'idle' | 'running' | 'success' | 'failed' | 'paused_risk' | string
+  scope?: 'all' | 'items' | 'orders' | string
+  mode?: 'full' | 'incremental' | string
+  phase?: 'idle' | 'items' | 'orders_discover' | 'orders_hydrate' | 'done' | string
+  percent?: number
+  counts?: HistorySyncCounts
+  started_at?: string | null
+  finished_at?: string | null
+  last_sync_at?: string | null
+  last_full_sync_at?: string | null
+  risk_paused_until?: string | null
+  error?: string
+  message?: string
+}
+
+export const apiClient = {
+  // Auth
+  me: () => api<AuthMeResponse>('/auth/me'),
+  login: (username: string, password: string) =>
+    api<{ ok?: boolean; username: string; csrf_token: string }>('/auth/login', {
+      method: 'POST',
+      body: { username, password },
+    }),
+  logout: () => api<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
+  changePassword: (current_password: string, new_password: string) =>
+    api<{ ok: boolean; message?: string }>('/auth/password', {
+      method: 'POST',
+      body: { current_password, new_password },
+    }),
+
+  // Dashboard & Settings
+  health: () => api<HealthStatus>('/health'),
+  dashboard: () => api<DashboardData>('/dashboard'),
+  touchSync: () => api<{ ok: boolean; triggered: number[] }>('/sync/touch', { method: 'POST' }),
+  getSettings: () => api<AppSettings>('/settings'),
+  patchSettings: (body: SettingsPatchPayload) =>
+    api<AppSettings>('/settings', { method: 'PATCH', body }),
+  testNotify: (message?: string) =>
+    api<{ ok: boolean; detail: string }>('/settings/test-notify', {
+      method: 'POST',
+      body: message ? { message } : {},
+    }),
+  auditLogs: (limit = 100) => api<AuditLogEntry[]>(`/audit-logs${buildQuery({ limit })}`),
+
+  // Accounts
+  listAccounts: () => api<Account[]>('/accounts'),
+  createAccount: (nickname: string, cookie: string) =>
+    api<Account>('/accounts', { method: 'POST', body: { nickname, cookie } }),
+  patchAccount: (id: number, body: AccountPatchPayload) =>
+    api<Account>(`/accounts/${id}`, { method: 'PATCH', body }),
+  replaceCookie: (id: number, cookie: string, nickname?: string) =>
+    api<Account>(`/accounts/${id}/cookie`, {
+      method: 'PUT',
+      body: nickname !== undefined ? { cookie, nickname } : { cookie },
+    }),
+  deleteAccount: (id: number) =>
+    api<{ ok: boolean }>(`/accounts/${id}`, { method: 'DELETE' }),
+  verifyAccount: (id: number) =>
+    api<AccountVerifyResult>(`/accounts/${id}/verify`, { method: 'POST' }),
+  startQrLogin: () => api<QrStartResponse>('/accounts/qr/start', { method: 'POST' }),
+  pollQrLogin: (sessionId: string) =>
+    api<QrPollResponse>(`/accounts/qr/${encodeURIComponent(sessionId)}/poll`),
+
+  // Online/Offline Items
+  listItems: (filters: { account_id?: number; status?: string; keyword?: string } = {}) =>
+    api<XianyuItem[]>(`/items${buildQuery(filters)}`),
+  syncAccountItems: (accountId: number, status: 'all' | 'online' | 'offline' = 'all') =>
+    api<ItemSyncResponse>(`/accounts/${accountId}/items/sync`, {
+      method: 'POST',
+      body: { status },
+    }),
+  shelveItem: (itemId: string, account_id?: number) =>
+    api<{ ok: boolean; status: string; message: string }>(
+      `/items/${encodeURIComponent(itemId)}/shelve`,
+      { method: 'POST', body: account_id ? { account_id } : {} }
+    ),
+  unshelveItem: (itemId: string, account_id?: number) =>
+    api<{ ok: boolean; status: string; message: string }>(
+      `/items/${encodeURIComponent(itemId)}/unshelve`,
+      { method: 'POST', body: account_id ? { account_id } : {} }
+    ),
+  editItem: (itemId: string, body: ItemEditPayload) =>
+    api<ItemEditResponse>(`/items/${encodeURIComponent(itemId)}`, {
+      method: 'PATCH',
+      body,
+    }),
+  polishItem: (itemId: string, account_id?: number) =>
+    api<{ ok: boolean; message: string }>(
+      `/items/${encodeURIComponent(itemId)}/polish`,
+      { method: 'POST', body: account_id ? { account_id } : {} }
+    ),
+  deleteItem: (itemId: string, account_id?: number) =>
+    api<{ ok: boolean; message: string }>(
+      `/items/${encodeURIComponent(itemId)}${buildQuery({ account_id })}`,
+      { method: 'DELETE' }
+    ),
+  bindItemProduct: (itemId: string, product_id: number | null, account_id?: number) =>
+    api<{ ok: boolean; item_id: string; product_id: number | null }>(
+      `/items/${encodeURIComponent(itemId)}/bind`,
+      { method: 'POST', body: { product_id, ...(account_id ? { account_id } : {}) } }
+    ),
+
+  // Publishing, Media, AI Copy & Market Search
+  uploadMedia: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return api<MediaUploadResponse>('/media/upload', { method: 'POST', body: form })
+  },
+  listCategories: () => api<XianyuCategory[]>('/xianyu/categories'),
+  searchAddresses: (keywords: string, account_id?: number) =>
+    api<XianyuAddress[]>(`/xianyu/addresses${buildQuery({ keywords, account_id })}`),
+  generateAiCopy: (body: { keyword: string; notes?: string; price_cny?: number }) =>
+    api<AiCopyResponse>('/ai/generate', { method: 'POST', body }),
+  searchMarket: (keyword: string, account_id?: number) =>
+    api<MarketSearchResponse>(`/market/search${buildQuery({ account_id })}`, {
+      method: 'POST',
+      body: { keyword },
+    }),
+  listListings: () => api<ListingDraft[]>('/listings'),
+  createListing: (body: ListingInputPayload) =>
+    api<ListingDraft>('/listings', { method: 'POST', body }),
+  patchListing: (id: number, body: Partial<ListingInputPayload>) =>
+    api<ListingDraft>(`/listings/${id}`, { method: 'PATCH', body }),
+  deleteListing: (id: number) =>
+    api<{ ok: boolean }>(`/listings/${id}`, { method: 'DELETE' }),
+  approveListing: (id: number) =>
+    api<ListingDraft>(`/listings/${id}/approve`, { method: 'POST' }),
+  publishListing: (id: number, dry_run = false) =>
+    api<ListingPublishResponse>(`/listings/${id}/publish`, {
+      method: 'POST',
+      body: { dry_run },
+    }),
+  publishPreset: (
+    id: number,
+    body: { dry_run: boolean; account_id?: number; allow_duplicate?: boolean }
+  ) =>
+    api<PresetPublishResponse>(`/listings/${id}/publish`, {
+      method: 'POST',
+      body,
+    }),
+
+  // Suppliers, Delivery Products & Card Stock
+  listSupplierAdapters: () => api<Record<string, unknown>[]>('/supplier-adapters'),
+  listSuppliers: () => api<SupplierRecord[]>('/suppliers'),
+  createSupplier: (body: SupplierInput) =>
+    api<SupplierRecord>('/suppliers', { method: 'POST', body }),
+  patchSupplier: (id: number, body: SupplierInput) =>
+    api<SupplierRecord>(`/suppliers/${id}`, { method: 'PATCH', body }),
+  deleteSupplier: (id: number, force = false) =>
+    api<{ ok: boolean }>(`/suppliers/${id}${buildQuery({ force: force ? 'true' : undefined })}`, {
+      method: 'DELETE',
+    }),
+  testSupplier: (id: number) =>
+    api<Record<string, unknown>>(`/suppliers/${id}/test`, { method: 'POST' }),
+  listProducts: () => api<DeliveryProduct[]>('/products'),
+  createProduct: (body: DeliveryProductInput) =>
+    api<DeliveryProduct>('/products', { method: 'POST', body }),
+  patchProduct: (id: number, body: Partial<DeliveryProductInput>) =>
+    api<DeliveryProduct>(`/products/${id}`, { method: 'PATCH', body }),
+  deleteProduct: (id: number) =>
+    api<{ ok: boolean }>(`/products/${id}`, { method: 'DELETE' }),
+  testProductWebhook: (id: number) =>
+    api<WebhookTestResponse>(`/products/${id}/test-webhook`, { method: 'POST' }),
+  testProductDelivery: (id: number, amount_cny?: number) =>
+    api<Record<string, unknown>>(`/products/${id}/test-delivery`, {
+      method: 'POST',
+      body: amount_cny !== undefined ? { amount_cny } : {},
+    }),
+  listInventory: (filters: { product_id?: number; consumed?: boolean } = {}) =>
+    api<InventoryListResponse>(`/inventory${buildQuery(filters)}`),
+  importInventory: (product_id: number, lines: string[]) =>
+    api<InventoryImportResponse>('/inventory', {
+      method: 'POST',
+      body: { product_id, lines },
+    }),
+  deleteInventoryItem: (id: number) =>
+    api<{ ok: boolean }>(`/inventory/${id}`, { method: 'DELETE' }),
+
+  // Orders, Messages & Auto-Reply Rules
+  listOrders: (filters: {
+    account_id?: number
+    status?: string
+    channel?: string
+    q?: string
+    limit?: number
+  } = {}) => api<OrderRecord[]>(`/orders${buildQuery({ limit: 100, ...filters })}`),
+  syncOrders: (account_id?: number) =>
+    api<OrderSyncResponse>('/orders/sync', {
+      method: 'POST',
+      body: account_id ? { account_id } : {},
+    }),
+  fulfillOrder: (id: number, options: { dry_run?: boolean; force_retry?: boolean } = {}) =>
+    api<OrderActionResponse>(`/orders/${id}/fulfill`, {
+      method: 'POST',
+      body: options,
+    }),
+  shipOrder: (id: number, dry_run = false) =>
+    api<OrderActionResponse>(`/orders/${id}/ship`, {
+      method: 'POST',
+      body: { dry_run },
+    }),
+  getOrderEvidencePack: (id: number) =>
+    api<EvidencePack>(`/orders/${id}/evidence-pack`),
+  listMessages: (filters: { account_id?: number; conversation_id?: string; limit?: number } = {}) =>
+    api<ChatMessageRecord[]>(`/messages${buildQuery({ limit: 200, ...filters })}`),
+  sendMessage: (body: {
+    account_id: number
+    conversation_id: string
+    receiver_id: string
+    content: string
+    dry_run?: boolean
+  }) =>
+    api<{ ok: boolean; dry_run: boolean; message: string }>('/messages/send', {
+      method: 'POST',
+      body,
+    }),
+  listRules: () => api<AutoReplyRule[]>('/rules'),
+  createRule: (body: AutoReplyRuleInput) =>
+    api<AutoReplyRule>('/rules', { method: 'POST', body }),
+  patchRule: (id: number, body: Partial<AutoReplyRuleInput>) =>
+    api<AutoReplyRule>(`/rules/${id}`, { method: 'PATCH', body }),
+  deleteRule: (id: number) =>
+    api<{ ok: boolean }>(`/rules/${id}`, { method: 'DELETE' }),
+
+  // Chat & History Sync
+  startChatSync: (account_id: number | null, mode: 'history' | 'incremental' = 'history') =>
+    api<{ ok: boolean; started: number[]; already_running: number[]; states: ChatSyncState[] }>(
+      '/chat/sync',
+      { method: 'POST', body: { account_id, mode } }
+    ),
+  chatSyncStatus: (account_id?: number) =>
+    api<{ items: ChatSyncState[] }>(`/chat/sync/status${buildQuery({ account_id })}`),
+  cancelChatSync: (account_id: number) =>
+    api<{ ok: boolean }>('/chat/sync/cancel', { method: 'POST', body: { account_id } }),
+  startHistorySync: (
+    accountId: number,
+    body: { scope?: 'all' | 'items' | 'orders'; mode?: 'full' | 'incremental'; force?: boolean } = {}
+  ) =>
+    api<HistorySyncState>(`/accounts/${accountId}/sync`, {
+      method: 'POST',
+      body: { scope: 'all', mode: 'full', ...body },
+    }),
+  accountHistorySyncStatus: (accountId: number) =>
+    api<HistorySyncState>(`/accounts/${accountId}/sync/status`),
+  historySyncStatusAll: (account_id?: number) =>
+    api<{ items: HistorySyncState[]; running?: boolean }>(`/sync/status${buildQuery({ account_id })}`),
+
+  // -------------------------------------------------------------------------
+  // xyhub v2 Multi-Channel Hub, Analytics, Compliance & Watchdog Endpoints
+  // -------------------------------------------------------------------------
+  getProfitAnalytics: (params: { days?: number; channel?: string; from?: string; to?: string } = {}) =>
+    api<ProfitAnalytics>(`/analytics/profit${buildQuery(params)}`),
+
+  scanCompliance: (body: { title?: string; description?: string; text?: string }) =>
+    api<ComplianceScanResult>('/compliance/scan', { method: 'POST', body }),
+
+  runWatchdog: (body: { dry_run?: boolean; product_id?: number } = {}) =>
+    api<WatchdogStatus>('/watchdog/run', { method: 'POST', body }),
+  getWatchdogStatus: () => api<WatchdogStatus>('/watchdog/status'),
+
+  listChannels: () => api<ChannelConfig[]>('/channels'),
+  createChannel: (body: ChannelConfigInput) =>
+    api<ChannelConfig>('/channels', { method: 'POST', body }),
+  patchChannel: (id: number, body: Partial<ChannelConfigInput>) =>
+    api<ChannelConfig>(`/channels/${id}`, { method: 'PATCH', body }),
+  deleteChannel: (id: number) =>
+    api<{ ok: boolean }>(`/channels/${id}`, { method: 'DELETE' }),
+
+  listRedeemCodes: (filters: {
+    product_id?: number
+    batch_id?: string
+    channel?: string
+    status?: string
+    limit?: number
+  } = {}) => api<RedeemCode[]>(`/redeem-codes${buildQuery(filters)}`),
+  createRedeemCodes: (body: RedeemCodeBatchInput) =>
+    api<{ ok: boolean; batch_id: string; count: number; codes: RedeemCode[] }>('/redeem-codes', {
+      method: 'POST',
+      body,
+    }),
+  revokeRedeemCode: (id: number) =>
+    api<{ ok: boolean }>(`/redeem-codes/${id}`, { method: 'DELETE' }),
+
+  redeemPublicCode: (body: { code: string; contact?: string; email?: string }) =>
+    api<RedeemResult>('/public/redeem', { method: 'POST', body }),
+}
+
+export const client = apiClient

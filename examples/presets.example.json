@@ -1,0 +1,108 @@
+{
+  "address": {
+    "id": "DEMO_POI_0001",
+    "name": "示例商圈（请替换为实际发货地）",
+    "district": "示例省示例市示例区",
+    "adcode": "110105",
+    "location": "116.407396,39.904200",
+    "prov": "示例省",
+    "city": "示例市",
+    "area": "示例区",
+    "expected_text": "示例省示例市示例区"
+  },
+  "items": [
+    {
+      "key": "demo_cloud_notes",
+      "sku_code": "demo_cloud_notes_1m",
+      "name": "CloudNotes Pro 1个月个人订阅",
+      "upstream_sku": "demo-upstream-notes-1m",
+      "default_price_cny": 19.9,
+      "min_profit_cny": 5.0,
+      "quantity": 10,
+      "category_id": "50023904",
+      "category_name": "办公软件 / 效率工具",
+      "warranty_type": "first_login",
+      "title_keywords": [
+        "cloudnotes",
+        "笔记会员"
+      ],
+      "active": true,
+      "title": "CloudNotes Pro 效率笔记会员 1个月个人独立版",
+      "description": "【CloudNotes Pro 效率笔记会员 1个月｜个人独立权益】\n- 解锁无限云端同步、全平台客户端与 PDF 高清导出\n- 独立个人空间，支持手机与电脑同步使用\n- 拍下后自动发货，附完整中文上手指南\n\n【服务与售后】\n仅保首次登录激活：请在收到后 24 小时内完成首次登录，如遇初始登录异常凭截图联系换新；首次登录成功即视为交付完成。",
+      "delivery_template": "【CloudNotes Pro 1个月个人会员】\n\n交付信息：\n{content}\n\n使用步骤：\n1. 下载并打开 CloudNotes 官方客户端。\n2. 使用上方凭证完成登录即可生效。\n\n售后说明：仅保首次登录，收到后 24 小时内首登异常包换。",
+      "cover": {
+        "style": "vibrant",
+        "theme": "demo_blue",
+        "name": "CloudNotes Pro",
+        "badge_top": "官方权益 · 个人独立版",
+        "headline": "CloudNotes Pro",
+        "duration_big": "1个月",
+        "delivery_tag": "自动极速发货",
+        "subtitle": "无限云同步 · 全平台可用",
+        "warranty_type": "first_login"
+      }
+    },
+    {
+      "key": "demo_design_kit",
+      "sku_code": "demo_design_kit_1y",
+      "name": "DesignKit Team 1年兑换码",
+      "upstream_sku": "demo-upstream-design-1y",
+      "default_price_cny": 69.0,
+      "min_profit_cny": 15.0,
+      "quantity": 5,
+      "category_id": "50023904",
+      "category_name": "办公软件 / 设计工具",
+      "warranty_type": "full_period",
+      "title_keywords": [
+        "designkit",
+        "设计工具"
+      ],
+      "active": true,
+      "title": "DesignKit 专业设计套件 1年官方兑换码 自动发卡",
+      "description": "【DesignKit 专业设计套件 1年｜官方兑换码】\n- 绑定至个人自有账号，安全稳定\n- 解锁全部矢量素材库与协作项目空间\n- 拍下自动发送兑换码与激活教程\n\n【服务与售后】\n兑换码一经核销不支持退换，激活期间遇官方异常可协助处理。",
+      "delivery_template": "【DesignKit 1年兑换码】\n\n您的兑换码：\n{content}\n\n激活方式：\n1. 登录 DesignKit 官网个人中心。\n2. 在“兑换码”页面输入上方代码即可激活 1 年权益。",
+      "cover": {
+        "style": "vibrant",
+        "theme": "demo_purple",
+        "name": "DesignKit",
+        "badge_top": "官方兑换码 · 绑定自有账号",
+        "headline": "DesignKit",
+        "duration_big": "1年",
+        "delivery_tag": "24H 自动发卡",
+        "subtitle": "全量素材库 · 团队协作解锁",
+        "warranty_type": "full_period"
+      }
+    },
+    {
+      "key": "demo_stream_music",
+      "sku_code": "demo_stream_music_3m",
+      "name": "StreamMusic Hi-Fi 季卡",
+      "upstream_sku": "demo-upstream-music-3m",
+      "default_price_cny": 29.9,
+      "min_profit_cny": 6.0,
+      "quantity": 20,
+      "category_id": "50023904",
+      "category_name": "影视会员 / 音乐阅读",
+      "warranty_type": "first_login",
+      "title_keywords": [
+        "streammusic",
+        "音乐季卡"
+      ],
+      "active": true,
+      "title": "StreamMusic Hi-Fi 无损音乐会员 3个月季卡",
+      "description": "【StreamMusic Hi-Fi 无损音乐会员 3个月】\n- 无广告高解析度无损音质，支持离线缓存\n- 支持手机、平板、桌面端多端收听\n- 下单后自动发货，即时可用\n\n【服务与售后】\n仅保首次登录激活，请收到后 24 小时内验证登录，勿修改账户绑定信息。",
+      "delivery_template": "【StreamMusic Hi-Fi 3个月会员】\n\n登录凭证：\n{content}\n\n注意事项：\n- 建议固定常用设备收听，请勿修改绑定邮箱与密码。\n- 仅保首次登录，收到后 24 小时内首登异常可联系补发。",
+      "cover": {
+        "style": "vibrant",
+        "theme": "demo_green",
+        "name": "StreamMusic",
+        "badge_top": "无损音质 · 无广告畅听",
+        "headline": "StreamMusic",
+        "duration_big": "3个月",
+        "delivery_tag": "即拍即发",
+        "subtitle": "Hi-Fi 无损 · 支持离线下载",
+        "warranty_type": "first_login"
+      }
+    }
+  ]
+}

@@ -1,0 +1,274 @@
+package xianyu
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wrs0918/xyhub/internal/db"
+)
+
+// RiskKeywords are scanned ONLY on error fields and raw.ret (never on successful item titles/descriptions).
+var RiskKeywords = []string{"RGV587", "FAIL_SYS_USER_VALIDATE", "USER_VALIDATE", "小二", "滑块", "风控"}
+
+// ExpiredKeywords indicate an expired Xianyu login session.
+var ExpiredKeywords = []string{"SESSION_EXPIRED", "FAIL_SYS_SESSION_EXPIRED", "TOKEN_EMPTY", "未登录", "登录已过期"}
+
+// DefaultCircuitCooldown is the 15-minute per-account circuit breaker duration on RGV587.
+const DefaultCircuitCooldown = 15 * time.Minute
+
+// RiskControlError is returned when an account is paused by RGV587 / session risk control.
+type RiskControlError struct {
+	AccountDBID int64
+	Remaining   time.Duration
+	Message     string
+}
+
+func (e *RiskControlError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("账号触发风控熔断保护，冷却剩余 %d 秒，请先在闲鱼 App 检查账号状态", int(e.Remaining.Seconds()))
+}
+
+// RiskAlertFunc is an optional callback invoked when risk control or session expiry is detected.
+type RiskAlertFunc func(ctx context.Context, event, title, markdown string)
+
+// RiskGuard manages per-account mutation rate limiting and 15-minute RGV587 circuit breaking.
+type RiskGuard struct {
+	mu               sync.Mutex
+	accountLocks     map[int64]*sync.Mutex
+	lastMutation     map[int64]time.Time
+	circuitOpenUntil map[int64]time.Time
+	defaultInterval  time.Duration
+	cooldown         time.Duration
+	nowFn            func() time.Time
+	onAlert          RiskAlertFunc
+}
+
+// NewRiskGuard creates a RiskGuard with default 2s mutation interval and 15m circuit breaker.
+func NewRiskGuard(defaultInterval time.Duration, onAlert RiskAlertFunc) *RiskGuard {
+	if defaultInterval <= 0 {
+		defaultInterval = 2 * time.Second
+	}
+	return &RiskGuard{
+		accountLocks:     make(map[int64]*sync.Mutex),
+		lastMutation:     make(map[int64]time.Time),
+		circuitOpenUntil: make(map[int64]time.Time),
+		defaultInterval:  defaultInterval,
+		cooldown:         DefaultCircuitCooldown,
+		nowFn:            time.Now,
+		onAlert:          onAlert,
+	}
+}
+
+// Reset clears all rate-limit timestamps and circuit breaker windows.
+func (g *RiskGuard) Reset() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.lastMutation = make(map[int64]time.Time)
+	g.circuitOpenUntil = make(map[int64]time.Time)
+}
+
+// IsCircuitOpen returns true and remaining duration if the account is currently in risk cooldown.
+func (g *RiskGuard) IsCircuitOpen(accountDBID int64) (bool, time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	until := g.circuitOpenUntil[accountDBID]
+	now := g.nowFn()
+	if until.After(now) {
+		return true, until.Sub(now)
+	}
+	return false, 0
+}
+
+// OpenCircuit opens the per-account circuit breaker for the configured cooldown (default 15m).
+func (g *RiskGuard) OpenCircuit(accountDBID int64) time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	until := g.nowFn().Add(g.cooldown)
+	g.circuitOpenUntil[accountDBID] = until
+	return until
+}
+
+// EnforceAccountRateLimit checks the per-account circuit breaker and serializes mutations
+// with at least minInterval between consecutive calls.
+func (g *RiskGuard) EnforceAccountRateLimit(ctx context.Context, accountDBID int64, minInterval time.Duration) error {
+	if open, remain := g.IsCircuitOpen(accountDBID); open {
+		return &RiskControlError{
+			AccountDBID: accountDBID,
+			Remaining:   remain,
+		}
+	}
+	interval := minInterval
+	if interval <= 0 {
+		interval = g.defaultInterval
+	}
+
+	g.mu.Lock()
+	acctMu, ok := g.accountLocks[accountDBID]
+	if !ok {
+		acctMu = &sync.Mutex{}
+		g.accountLocks[accountDBID] = acctMu
+	}
+	g.mu.Unlock()
+
+	acctMu.Lock()
+	defer acctMu.Unlock()
+
+	g.mu.Lock()
+	prev := g.lastMutation[accountDBID]
+	g.mu.Unlock()
+
+	now := g.nowFn()
+	if !prev.IsZero() {
+		elapsed := now.Sub(prev)
+		if elapsed < interval {
+			wait := interval - elapsed
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+
+	g.mu.Lock()
+	g.lastMutation[accountDBID] = g.nowFn()
+	g.mu.Unlock()
+	return nil
+}
+
+// MakeCookieUpdater returns an MTOP OnCookieUpdate callback that persists cookies to SQLite.
+func MakeCookieUpdater(store *db.Store, accountDBID int64) func(ctx context.Context, newCookie string) error {
+	return func(ctx context.Context, newCookie string) error {
+		return UpdateAccountCookiesByDBID(ctx, store, accountDBID, newCookie)
+	}
+}
+
+// InspectPlatformResultForRisk inspects a platform result map for RGV587 or session expiry.
+// CRITICAL INVARIANT: It ONLY scans error fields (message, error, ret, status, code) + raw.ret.
+// It NEVER scans successful item titles or descriptions (which might legitimately contain "风控").
+func (g *RiskGuard) InspectPlatformResultForRisk(ctx context.Context, store *db.Store, accountDBID int64, result map[string]any) (status string) {
+	if result == nil {
+		return ""
+	}
+	explicitRisk := asBool(result["risk_control"]) || asBool(result["rgv587"]) || asBool(result["risk_blocked"])
+	explicitExpired := asBool(result["account_invalid"]) || asBool(result["session_expired"])
+
+	if (result["success"] == true || result["ok"] == true) && !explicitRisk && !explicitExpired {
+		if store != nil && store.DB != nil && accountDBID > 0 {
+			nowStr := db.FormatUTCTime(db.NowUTC())
+			_, _ = store.DB.ExecContext(ctx, `
+				UPDATE accounts SET cookie_status = 'valid', last_seen_at = ?, updated_at = ? WHERE id = ?
+			`, nowStr, nowStr, accountDBID)
+		}
+		return "valid"
+	}
+
+	rawRet := ""
+	if rawMap := asMap(result["raw"]); rawMap != nil {
+		rawRet = formatRetField(rawMap["ret"])
+	}
+	var parts []string
+	for _, k := range []string{"message", "error", "ret", "status", "code"} {
+		if v, exists := result[k]; exists && v != nil {
+			parts = append(parts, formatRetField(v))
+		}
+	}
+	if rawRet != "" {
+		parts = append(parts, rawRet)
+	}
+	blob := strings.Join(parts, " ")
+
+	isRisk := explicitRisk || containsAny(blob, RiskKeywords)
+	isExpired := explicitExpired || containsAny(blob, ExpiredKeywords)
+	if !isRisk && !isExpired {
+		return ""
+	}
+
+	newCookieStatus := "expired"
+	if isRisk {
+		newCookieStatus = "risk_control"
+		g.OpenCircuit(accountDBID)
+	}
+
+	reason := strings.TrimSpace(asString(result["message"]))
+	if reason == "" {
+		reason = strings.TrimSpace(asString(result["error"]))
+	}
+	if reason == "" {
+		reason = truncateRunes(blob, 200)
+	}
+
+	nickname := fmt.Sprintf("%d", accountDBID)
+	if store != nil && store.DB != nil && accountDBID > 0 {
+		var nick, acctID sql.NullString
+		err := store.DB.QueryRowContext(ctx, `SELECT nickname, account_id FROM accounts WHERE id = ?`, accountDBID).Scan(&nick, &acctID)
+		if err == nil {
+			if strings.TrimSpace(nick.String) != "" {
+				nickname = nick.String
+			} else if strings.TrimSpace(acctID.String) != "" {
+				nickname = acctID.String
+			}
+		}
+		nowStr := db.FormatUTCTime(db.NowUTC())
+		_, _ = store.DB.ExecContext(ctx, `
+			UPDATE accounts SET cookie_status = ?, last_error = ?, updated_at = ? WHERE id = ?
+		`, newCookieStatus, truncateRunes(reason, 1000), nowStr, accountDBID)
+		_ = store.LogAudit(ctx, "system", "account."+newCookieStatus, fmt.Sprintf("%s: %s", nickname, truncateRunes(reason, 300)))
+	}
+
+	if g.onAlert != nil {
+		md := fmt.Sprintf("**【闲鱼账号告警】**\n> 账号：%s\n> 状态：%s\n> 详情：%s", nickname, newCookieStatus, truncateRunes(reason, 300))
+		g.onAlert(ctx, "account_risk", "闲鱼账号风控/登录态告警", md)
+	}
+	return newCookieStatus
+}
+
+// InspectMTOPResult is a convenience wrapper around InspectPlatformResultForRisk for *MTOPResult.
+func (g *RiskGuard) InspectMTOPResult(ctx context.Context, store *db.Store, accountDBID int64, res *MTOPResult) string {
+	if res == nil {
+		return ""
+	}
+	return g.InspectPlatformResultForRisk(ctx, store, accountDBID, map[string]any{
+		"success":         res.Success,
+		"error":           res.Error,
+		"ret":             res.Ret,
+		"status":          res.Status,
+		"risk_control":    res.RiskControl,
+		"rgv587":          res.RGV587,
+		"risk_blocked":    res.RiskBlocked,
+		"account_invalid": res.AccountInvalid,
+		"session_expired": res.SessionExpired,
+		"raw":             res.Data,
+	})
+}
+
+func formatRetField(v any) string {
+	switch x := v.(type) {
+	case []string:
+		return strings.Join(x, " ")
+	case []any:
+		parts := make([]string, 0, len(x))
+		for _, item := range x {
+			parts = append(parts, asString(item))
+		}
+		return strings.Join(parts, " ")
+	default:
+		return asString(v)
+	}
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}

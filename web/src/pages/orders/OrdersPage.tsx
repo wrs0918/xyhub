@@ -1,0 +1,553 @@
+import { useMemo, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { flexRender } from '@tanstack/react-table'
+import {
+  getCoreRowModel,
+  getPaginationRowModel,
+  getSortedRowModel,
+  useLegacyTable,
+  type LegacyColumnDef,
+} from '@tanstack/react-table/legacy'
+import {
+  ChevronLeft,
+  ChevronRight,
+  ClipboardList,
+  Eye,
+  History,
+  RefreshCw,
+  Scale,
+  Search,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import { apiClient } from '@/lib/api'
+import {
+  cn,
+  errorMessage,
+  formatDateTime,
+  formatPrice,
+} from '@/lib/utils'
+import type { OrderRecord } from '@/types/index'
+import { PageHeader } from '@/components/common/PageHeader'
+import { EmptyState } from '@/components/common/EmptyState'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
+import { Skeleton } from '@/components/ui/skeleton'
+import { OrderDrawer } from './OrderDrawer'
+import { EvidencePackDialog } from './EvidencePackDialog'
+
+type OrderTab = 'all' | 'pending_ship' | 'refund' | 'completed' | 'closed'
+
+const CHANNEL_META: Record<
+  string,
+  { label: string; variant: 'warning' | 'info' | 'default' | 'success' | 'secondary' }
+> = {
+  xianyu: { label: '闲鱼', variant: 'warning' },
+  ggsel: { label: 'GGSel', variant: 'info' },
+  digiseller: { label: 'GGSel', variant: 'info' },
+  sellauth: { label: 'SellAuth', variant: 'default' },
+  redeem: { label: '提卡页', variant: 'success' },
+  inbound: { label: 'Webhook', variant: 'secondary' },
+  webhook: { label: 'Webhook', variant: 'secondary' },
+}
+
+function classifyOrderTab(status: string): OrderTab {
+  const s = (status || '').toLowerCase()
+  if (/refund|dispute|after_sale|aftersale/.test(s)) return 'refund'
+  if (['paid', 'pending_ship', 'wait_ship', 'to_ship', 'wait_seller_send'].includes(s))
+    return 'pending_ship'
+  if (['completed', 'success', 'finished', 'trade_success', 'done'].includes(s))
+    return 'completed'
+  if (['closed', 'cancelled', 'canceled', 'trade_closed', 'timeout'].includes(s))
+    return 'closed'
+  return 'pending_ship'
+}
+
+export interface OrdersPageProps {
+  accounts?: unknown[]
+  notify?: (type: 'success' | 'error' | 'info', text: string) => void
+  onNavigate?: unknown
+  initialStatus?: string
+  initialKeyword?: string
+  onOpenChat?: (accountId: number, conversationId: string) => void
+}
+
+export function OrdersPage(props: OrdersPageProps = {}) {
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const [searchParams] = useSearchParams()
+
+  const initialTab = (searchParams.get('status') ||
+    props.initialStatus ||
+    'all') as OrderTab
+  const [statusTab, setStatusTab] = useState<OrderTab>(
+    ['all', 'pending_ship', 'refund', 'completed', 'closed'].includes(initialTab)
+      ? initialTab
+      : 'all'
+  )
+  const [channelFilter, setChannelFilter] = useState<string>('all')
+  const [accountFilter, setAccountFilter] = useState<string>('all')
+  const [searchText, setSearchText] = useState<string>(
+    searchParams.get('q') || props.initialKeyword || ''
+  )
+  const [syncing, setSyncing] = useState(false)
+  const [historySyncing, setHistorySyncing] = useState(false)
+
+  // Selected order for slide-over drawer
+  const [drawerOrder, setDrawerOrder] = useState<OrderRecord | null>(null)
+  // Quick evidence pack dialog
+  const [evidenceOrder, setEvidenceOrder] = useState<OrderRecord | null>(null)
+
+  const accountsQuery = useQuery({
+    queryKey: ['accounts'],
+    queryFn: () => apiClient.listAccounts(),
+  })
+  const ordersQuery = useQuery({
+    queryKey: ['orders', accountFilter, channelFilter],
+    queryFn: () =>
+      apiClient.listOrders({
+        account_id: accountFilter !== 'all' ? Number(accountFilter) : undefined,
+        channel: channelFilter !== 'all' ? channelFilter : undefined,
+        limit: 200,
+      }),
+  })
+
+  const accounts = accountsQuery.data ?? []
+  const allOrders = ordersQuery.data ?? []
+
+  const counts = useMemo(() => {
+    const c = { all: allOrders.length, pending_ship: 0, refund: 0, completed: 0, closed: 0 }
+    for (const o of allOrders) {
+      const tab = classifyOrderTab(o.status)
+      if (tab in c) c[tab]++
+    }
+    return c
+  }, [allOrders])
+
+  const filteredOrders = useMemo(() => {
+    const kw = searchText.trim().toLowerCase()
+    return allOrders.filter((o) => {
+      if (statusTab !== 'all' && classifyOrderTab(o.status) !== statusTab) return false
+      if (kw) {
+        const hay = `${o.order_no} ${o.item_title} ${o.buyer_id}`.toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
+      return true
+    })
+  }, [allOrders, statusTab, searchText])
+
+  const handleSyncOrders = async () => {
+    setSyncing(true)
+    try {
+      const res = await apiClient.syncOrders(
+        accountFilter !== 'all' ? Number(accountFilter) : undefined
+      )
+      void queryClient.invalidateQueries({ queryKey: ['orders'] })
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+      toast.success(
+        res.message || `已同步 ${res.synced} 笔订单，自动履约 ${res.auto_fulfilled} 笔`
+      )
+    } catch (err) {
+      toast.error(errorMessage(err, '同步最新订单失败'))
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  const handleHistorySync = async () => {
+    const targetId =
+      accountFilter !== 'all'
+        ? Number(accountFilter)
+        : accounts.find((a) => a.enabled)?.id
+    if (!targetId) {
+      toast.info('请先连接可用的闲鱼账号')
+      return
+    }
+    setHistorySyncing(true)
+    try {
+      const res = await apiClient.startHistorySync(targetId, {
+        scope: 'orders',
+        mode: 'full',
+      })
+      toast.success(res.message || '已启动历史订单后台补单任务')
+      void queryClient.invalidateQueries({ queryKey: ['orders'] })
+    } catch (err) {
+      toast.error(errorMessage(err, '启动历史补单失败'))
+    } finally {
+      setHistorySyncing(false)
+    }
+  }
+
+  const handleOpenChat = (accountId: number, conversationId: string) => {
+    if (props.onOpenChat) {
+      props.onOpenChat(accountId, conversationId)
+      return
+    }
+    navigate(
+      `/chat?accountId=${accountId}&conversationId=${encodeURIComponent(conversationId)}`
+    )
+  }
+
+  const columns = useMemo<LegacyColumnDef<OrderRecord>[]>(
+    () => [
+      {
+        accessorKey: 'channel',
+        header: '渠道',
+        cell: ({ row }) => {
+          const key = (row.original.channel || 'xianyu').toLowerCase()
+          const meta = CHANNEL_META[key] ?? {
+            label: row.original.channel || '闲鱼',
+            variant: 'secondary' as const,
+          }
+          return <Badge variant={meta.variant}>{meta.label}</Badge>
+        },
+      },
+      {
+        accessorKey: 'order_no',
+        header: '订单 / 商品',
+        cell: ({ row }) => {
+          const o = row.original
+          return (
+            <div className="min-w-[220px] max-w-[340px] space-y-0.5">
+              <div className="line-clamp-1 text-sm font-medium">{o.item_title}</div>
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <span className="font-mono">{o.order_no}</span>
+                <span>·</span>
+                <span>买家 {o.buyer_id}</span>
+              </div>
+            </div>
+          )
+        },
+      },
+      {
+        id: 'amount',
+        header: '金额',
+        cell: ({ row }) => (
+          <div className="tabular-nums">
+            <div className="font-semibold">
+              {formatPrice(row.original.amount_cny ?? row.original.amount)}
+            </div>
+            <div className="text-xs text-muted-foreground">× {row.original.quantity}</div>
+          </div>
+        ),
+      },
+      {
+        accessorKey: 'status',
+        header: '订单状态',
+        cell: ({ row }) => {
+          const tab = classifyOrderTab(row.original.status)
+          return (
+            <Badge
+              variant={
+                tab === 'refund'
+                  ? 'destructive'
+                  : tab === 'completed'
+                    ? 'success'
+                    : tab === 'pending_ship'
+                      ? 'warning'
+                      : 'secondary'
+              }
+            >
+              {row.original.status}
+            </Badge>
+          )
+        },
+      },
+      {
+        accessorKey: 'fulfillment_status',
+        header: '履约状态',
+        cell: ({ row }) => {
+          const fs = row.original.fulfillment_status || 'pending'
+          return (
+            <Badge
+              variant={
+                fs === 'delivered' || fs === 'success'
+                  ? 'success'
+                  : fs === 'failed'
+                    ? 'destructive'
+                    : 'outline'
+              }
+            >
+              {fs}
+            </Badge>
+          )
+        },
+      },
+      {
+        accessorKey: 'paid_at',
+        header: '付款时间',
+        cell: ({ row }) => (
+          <span className="text-xs text-muted-foreground font-mono">
+            {formatDateTime(row.original.paid_at)}
+          </span>
+        ),
+      },
+      {
+        id: 'actions',
+        header: () => <div className="text-right">操作</div>,
+        cell: ({ row }) => {
+          const o = row.original
+          const isRefund = classifyOrderTab(o.status) === 'refund'
+          return (
+            <div className="flex items-center justify-end gap-1.5">
+              <Button
+                variant={isRefund ? 'destructive' : 'ghost'}
+                size="sm"
+                className="h-7 px-2 text-xs"
+                title="生成闲鱼小法庭维权证据包"
+                onClick={() => setEvidenceOrder(o)}
+              >
+                <Scale className="size-3.5" />
+                证据包
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                onClick={() => setDrawerOrder(o)}
+              >
+                <Eye className="size-3.5" />
+                详情
+              </Button>
+            </div>
+          )
+        },
+      },
+    ],
+    []
+  )
+
+  const table = useLegacyTable({
+    data: filteredOrders,
+    columns,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+    getPaginationRowModel: getPaginationRowModel(),
+    initialState: { pagination: { pageIndex: 0, pageSize: 20 } },
+  })
+
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        title="全渠道订单管理"
+        description="统一管理闲鱼、GGSel、SellAuth、提卡页与 Webhook 订单，支持履约发货与小法庭证据包导出"
+        badge={
+          counts.refund > 0 ? (
+            <Badge variant="destructive">退款中 {counts.refund}</Badge>
+          ) : (
+            <Badge variant="secondary">共 {counts.all} 单</Badge>
+          )
+        }
+        actions={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={historySyncing}
+              onClick={() => void handleHistorySync()}
+            >
+              <History className={cn('size-4', historySyncing && 'animate-spin')} />
+              {historySyncing ? '补单中…' : '历史订单同步'}
+            </Button>
+            <Button
+              size="sm"
+              disabled={syncing}
+              onClick={() => void handleSyncOrders()}
+            >
+              <RefreshCw className={cn('size-4', syncing && 'animate-spin')} />
+              {syncing ? '同步中…' : '同步最新订单'}
+            </Button>
+          </>
+        }
+      />
+
+      {/* Tabs & Filters */}
+      <div className="flex flex-col gap-3 rounded-xl border bg-card p-3.5 lg:flex-row lg:items-center lg:justify-between">
+        <Tabs
+          value={statusTab}
+          onValueChange={(v) => setStatusTab(v as OrderTab)}
+        >
+          <TabsList className="flex-wrap h-auto">
+            <TabsTrigger value="all">全部 ({counts.all})</TabsTrigger>
+            <TabsTrigger value="pending_ship">待发货 ({counts.pending_ship})</TabsTrigger>
+            <TabsTrigger value="refund" className="gap-1.5">
+              退款中
+              {counts.refund > 0 ? (
+                <Badge variant="destructive" className="h-4 px-1.5 text-[10px]">
+                  {counts.refund}
+                </Badge>
+              ) : (
+                <span>(0)</span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="completed">已完成 ({counts.completed})</TabsTrigger>
+            <TabsTrigger value="closed">已关闭 ({counts.closed})</TabsTrigger>
+          </TabsList>
+        </Tabs>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Select value={channelFilter} onValueChange={setChannelFilter}>
+            <SelectTrigger className="w-[130px] h-9">
+              <SelectValue placeholder="全部渠道" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部渠道</SelectItem>
+              <SelectItem value="xianyu">闲鱼</SelectItem>
+              <SelectItem value="ggsel">GGSel</SelectItem>
+              <SelectItem value="sellauth">SellAuth</SelectItem>
+              <SelectItem value="redeem">提卡页</SelectItem>
+              <SelectItem value="inbound">Webhook</SelectItem>
+            </SelectContent>
+          </Select>
+
+          <Select value={accountFilter} onValueChange={setAccountFilter}>
+            <SelectTrigger className="w-[150px] h-9">
+              <SelectValue placeholder="全部账号" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部账号</SelectItem>
+              {accounts.map((acc) => (
+                <SelectItem key={acc.id} value={String(acc.id)}>
+                  {acc.nickname || acc.account_id}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <div className="relative w-full sm:w-[210px]">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              placeholder="搜索订单号 / 买家 / 商品…"
+              className="pl-8 h-9"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Orders Table */}
+      {ordersQuery.isLoading ? (
+        <div className="space-y-2">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <Skeleton key={i} className="h-14 w-full rounded-lg" />
+          ))}
+        </div>
+      ) : filteredOrders.length === 0 ? (
+        <EmptyState
+          icon={ClipboardList}
+          title="暂无匹配的订单"
+          description="尝试切换状态标签或点击「同步最新订单」拉取最新交易记录。"
+          action={
+            <Button variant="outline" size="sm" onClick={() => void handleSyncOrders()}>
+              <RefreshCw className="size-4" />
+              同步订单
+            </Button>
+          }
+        />
+      ) : (
+        <div className="space-y-3">
+          <div className="rounded-xl border bg-card">
+            <Table>
+              <TableHeader>
+                {table.getHeaderGroups().map((hg) => (
+                  <TableRow key={hg.id}>
+                    {hg.headers.map((header) => (
+                      <TableHead key={header.id}>
+                        {header.isPlaceholder
+                          ? null
+                          : flexRender(
+                              header.column.columnDef.header,
+                              header.getContext()
+                            )}
+                      </TableHead>
+                    ))}
+                  </TableRow>
+                ))}
+              </TableHeader>
+              <TableBody>
+                {table.getRowModel().rows.map((row) => (
+                  <TableRow
+                    key={row.id}
+                    className="cursor-pointer"
+                    onClick={() => setDrawerOrder(row.original)}
+                  >
+                    {row.getVisibleCells().map((cell) => (
+                      <TableCell
+                        key={cell.id}
+                        onClick={
+                          cell.column.id === 'actions'
+                            ? (e) => e.stopPropagation()
+                            : undefined
+                        }
+                      >
+                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                      </TableCell>
+                    ))}
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <div>共 {filteredOrders.length} 笔订单</div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!table.getCanPreviousPage()}
+                onClick={() => table.previousPage()}
+              >
+                <ChevronLeft className="size-4" />
+                上一页
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!table.getCanNextPage()}
+                onClick={() => table.nextPage()}
+              >
+                下一页
+                <ChevronRight className="size-4" />
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Slide-over Order Drawer */}
+      <OrderDrawer
+        order={drawerOrder}
+        open={Boolean(drawerOrder)}
+        onOpenChange={(open) => !open && setDrawerOrder(null)}
+        onOpenChat={handleOpenChat}
+      />
+
+      {/* Quick Evidence Pack Dialog */}
+      <EvidencePackDialog
+        orderId={evidenceOrder?.id ?? null}
+        orderNo={evidenceOrder?.order_no}
+        open={Boolean(evidenceOrder)}
+        onOpenChange={(open) => !open && setEvidenceOrder(null)}
+      />
+    </div>
+  )
+}

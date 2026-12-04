@@ -1,0 +1,357 @@
+package db
+
+import "time"
+
+// Account mirrors the `accounts` table.
+type Account struct {
+	ID           int64      `json:"id"`
+	AccountID    string     `json:"account_id"`
+	Nickname     string     `json:"nickname"`
+	Cookie       string     `json:"-"`
+	SellerType   string     `json:"seller_type"`
+	Enabled      bool       `json:"enabled"`
+	WSConnected  bool       `json:"ws_connected"`
+	Status       string     `json:"status"`
+	CookieStatus string     `json:"cookie_status"`
+	LastError    string     `json:"last_error"`
+	LastSeenAt   *time.Time `json:"last_seen_at"`
+	AutoReply    bool       `json:"auto_reply"`
+	AutoDelivery bool       `json:"auto_delivery"`
+	AutoPolish   bool       `json:"auto_polish"`
+	AutoRate     bool       `json:"auto_rate"`
+	AutoRelist   bool       `json:"auto_relist"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
+// Supplier mirrors the `suppliers` table. APIKey is never serialized to JSON.
+type Supplier struct {
+	ID              int64      `json:"id"`
+	Name            string     `json:"name"`
+	Adapter         string     `json:"adapter"`
+	BaseURL         string     `json:"base_url"`
+	APIKey          string     `json:"-"`
+	ConfigJSON      string     `json:"config_json"`
+	Enabled         bool       `json:"enabled"`
+	LastStatus      string     `json:"last_status"`
+	LastError       string     `json:"last_error"`
+	LastBalance     *float64   `json:"last_balance"`
+	BalanceCurrency string     `json:"balance_currency"`
+	LastCheckedAt   *time.Time `json:"last_checked_at"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+// Product mirrors the `products` table (including new warranty & upstream stock columns).
+type Product struct {
+	ID                   int64      `json:"id"`
+	SKUCode              string     `json:"sku_code"`
+	Name                 string     `json:"name"`
+	Description          string     `json:"description"`
+	DefaultPriceCNY      float64    `json:"default_price_cny"`
+	DeliveryMode         string     `json:"delivery_mode"` // text | stock | webhook | supplier
+	DeliveryTemplate     string     `json:"delivery_template"`
+	TitleKeywordsJSON    string     `json:"title_keywords_json"`
+	ImagePaths           string     `json:"image_paths"`
+	WebhookURL           string     `json:"webhook_url"`
+	WebhookMethod        string     `json:"webhook_method"`
+	WebhookHeadersJSON   string     `json:"webhook_headers_json"`
+	WebhookBodyTemplate  string     `json:"webhook_body_template"`
+	WebhookResponseField string     `json:"webhook_response_field"`
+	WebhookTimeoutSec    int        `json:"webhook_timeout_sec"`
+	SupplierID           *int64     `json:"supplier_id"`
+	UpstreamSKU          string     `json:"upstream_sku"`
+	SupplierParamsJSON   string     `json:"supplier_params_json"`
+	MarginGuard          bool       `json:"margin_guard"`
+	MinProfitCNY         float64    `json:"min_profit_cny"`
+	MaxCostCNY           *float64   `json:"max_cost_cny"`
+	LowStockAlert        int        `json:"low_stock_alert"`
+	AutoRelist           bool       `json:"auto_relist"`
+	Active               bool       `json:"active"`
+	WarrantyType         string     `json:"warranty_type"` // first_login | full_period | none
+	AutoDownshelfOnOOS   bool       `json:"auto_downshelf_on_oos"`
+	UpstreamStock        *int       `json:"upstream_stock"`
+	UpstreamCostCNY      *float64   `json:"upstream_cost_cny"`
+	UpstreamCheckedAt    *time.Time `json:"upstream_checked_at"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
+}
+
+// PlatformItem mirrors the `platform_items` table.
+type PlatformItem struct {
+	ID             int64      `json:"id"`
+	AccountID      int64      `json:"account_id"`
+	ProductID      *int64     `json:"product_id"`
+	ItemID         string     `json:"item_id"`
+	Title          string     `json:"title"`
+	Description    string     `json:"description"`
+	PriceCNY       float64    `json:"price_cny"`
+	Quantity       int        `json:"quantity"`
+	Status         string     `json:"status"` // online | offline | sold | deleted
+	CategoryID     string     `json:"category_id"`
+	ImageURLsJSON  string     `json:"image_urls_json"`
+	VideoURL       string     `json:"video_url"`
+	WantCount      int        `json:"want_count"`
+	ViewCount      int        `json:"view_count"`
+	PolishedAt     *time.Time `json:"polished_at"`
+	RelistedItemID string     `json:"relisted_item_id"`
+	SyncedAt       time.Time  `json:"synced_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// Listing mirrors the `listings` table.
+type Listing struct {
+	ID              int64      `json:"id"`
+	ProductID       *int64     `json:"product_id"`
+	AccountID       int64      `json:"account_id"`
+	ItemID          string     `json:"item_id"`
+	Title           string     `json:"title"`
+	Description     string     `json:"description"`
+	Price           float64    `json:"price"`
+	Quantity        int        `json:"quantity"`
+	CategoryID      string     `json:"category_id"`
+	CategoryName    string     `json:"category_name"`
+	AddressJSON     string     `json:"address_json"`
+	ImagePaths      string     `json:"image_paths"`
+	VideoPath       *string    `json:"video_path"`
+	ShippingMethod  string     `json:"shipping_method"`
+	Status          string     `json:"status"`
+	IsPreset        bool       `json:"is_preset"`
+	SourceListingID *int64     `json:"source_listing_id"`
+	ScheduledAt     *time.Time `json:"scheduled_at"`
+	PublishedAt     *time.Time `json:"published_at"`
+	LastError       string     `json:"last_error"`
+	Version         int        `json:"version"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+// ReplyRule mirrors the `reply_rules` table.
+type ReplyRule struct {
+	ID        int64     `json:"id"`
+	Name      string    `json:"name"`
+	AccountID *int64    `json:"account_id"`
+	ItemID    string    `json:"item_id"`
+	Keyword   string    `json:"keyword"`
+	MatchType string    `json:"match_type"` // contains | exact | regex
+	ReplyText string    `json:"reply_text"`
+	Enabled   bool      `json:"enabled"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Message mirrors the `messages` table.
+type Message struct {
+	ID              int64     `json:"id"`
+	AccountID       int64     `json:"account_id"`
+	ExternalID      string    `json:"external_id"`
+	ConversationID  string    `json:"conversation_id"`
+	SenderID        string    `json:"sender_id"`
+	BuyerName       string    `json:"buyer_name"`
+	ItemID          string    `json:"item_id"`
+	Direction       string    `json:"direction"` // in | out | system
+	Content         string    `json:"content"`
+	Handled         bool      `json:"handled"`
+	CreatedAt       time.Time `json:"created_at"`
+	MsgType         string    `json:"msg_type"`
+	Source          string    `json:"source"`
+	PayloadJSON     string    `json:"payload_json"`
+	SenderNick      string    `json:"sender_nick"`
+	PlatformVersion int64     `json:"platform_version"`
+}
+
+// ChatConversation mirrors the `chat_conversations` table.
+type ChatConversation struct {
+	ID                   int64      `json:"id"`
+	AccountID            int64      `json:"account_id"`
+	ConversationID       string     `json:"conversation_id"`
+	Role                 string     `json:"role"` // seller | buyer
+	BuyerID              string     `json:"buyer_id"`
+	BuyerNick            string     `json:"buyer_nick"`
+	BuyerAvatar          string     `json:"buyer_avatar"`
+	ItemID               string     `json:"item_id"`
+	ItemTitle            string     `json:"item_title"`
+	ItemImage            string     `json:"item_image"`
+	LastMessage          string     `json:"last_message"`
+	LastMessageAt        *time.Time `json:"last_message_at"`
+	LastMessageDirection string     `json:"last_message_direction"`
+	UnreadCount          int        `json:"unread_count"`
+	MessageCount         int        `json:"message_count"`
+	OrderNo              string     `json:"order_no"`
+	PlatformVersion      int64      `json:"platform_version"`
+	SortIndex            int64      `json:"sort_index"`
+	HistoryComplete      bool       `json:"history_complete"`
+	HistorySyncedAt      *time.Time `json:"history_synced_at"`
+	LastReadAt           *time.Time `json:"last_read_at"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
+}
+
+// ChatSyncState mirrors the `chat_sync_states` table.
+type ChatSyncState struct {
+	ID                 int64      `json:"id"`
+	AccountID          int64      `json:"account_id"`
+	Status             string     `json:"status"`
+	Mode               string     `json:"mode"`
+	Phase              string     `json:"phase"`
+	ConversationsTotal int        `json:"conversations_total"`
+	ConversationsDone  int        `json:"conversations_done"`
+	MessagesImported   int        `json:"messages_imported"`
+	MessagesSkipped    int        `json:"messages_skipped"`
+	StartedAt          *time.Time `json:"started_at"`
+	FinishedAt         *time.Time `json:"finished_at"`
+	LastSuccessAt      *time.Time `json:"last_success_at"`
+	LastIncrementalAt  *time.Time `json:"last_incremental_at"`
+	HistoryImportedAt  *time.Time `json:"history_imported_at"`
+	Error              string     `json:"error"`
+	RiskPausedUntil    *time.Time `json:"risk_paused_until"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+}
+
+// Order mirrors the `orders` table (including the new `channel` column).
+type Order struct {
+	ID             int64      `json:"id"`
+	AccountID      int64      `json:"account_id"`
+	OrderNo        string     `json:"order_no"`
+	ProductID      *int64     `json:"product_id"`
+	ItemID         string     `json:"item_id"`
+	ItemTitle      string     `json:"item_title"`
+	ItemImage      string     `json:"item_image"`
+	BuyerID        string     `json:"buyer_id"`
+	BuyerNick      string     `json:"buyer_nick"`
+	ConversationID string     `json:"conversation_id"`
+	Amount         float64    `json:"amount"`
+	Quantity       int        `json:"quantity"`
+	Status         string     `json:"status"`
+	Source         string     `json:"source"`
+	Channel        string     `json:"channel"` // xianyu | sellauth | digiseller | inbound | redeem
+	IsHistory      bool       `json:"is_history"`
+	OrderCreatedAt *time.Time `json:"order_created_at"`
+	PaidAt         *time.Time `json:"paid_at"`
+	ShippedAt      *time.Time `json:"shipped_at"`
+	CompletedAt    *time.Time `json:"completed_at"`
+	RefundAt       *time.Time `json:"refund_at"`
+	ClosedAt       *time.Time `json:"closed_at"`
+	RatedAt        *time.Time `json:"rated_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// SyncState mirrors the `sync_states` table.
+type SyncState struct {
+	ID              int64      `json:"id"`
+	AccountID       int64      `json:"account_id"`
+	Running         bool       `json:"running"`
+	Status          string     `json:"status"`
+	Scope           string     `json:"scope"`
+	Mode            string     `json:"mode"`
+	Phase           string     `json:"phase"`
+	Percent         int        `json:"percent"`
+	CursorJSON      string     `json:"cursor_json"`
+	CountsJSON      string     `json:"counts_json"`
+	StartedAt       *time.Time `json:"started_at"`
+	FinishedAt      *time.Time `json:"finished_at"`
+	LastSyncAt      *time.Time `json:"last_sync_at"`
+	LastFullSyncAt  *time.Time `json:"last_full_sync_at"`
+	RiskPausedUntil *time.Time `json:"risk_paused_until"`
+	Error           string     `json:"error"`
+	Message         string     `json:"message"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+// InventoryItem mirrors the `inventory_items` table.
+type InventoryItem struct {
+	ID          int64      `json:"id"`
+	ProductID   int64      `json:"product_id"`
+	Content     string     `json:"content"`
+	ContentHash string     `json:"content_hash"`
+	OrderID     *int64     `json:"order_id"`
+	OrderNo     string     `json:"order_no"`
+	ConsumedAt  *time.Time `json:"consumed_at"`
+	CreatedAt   time.Time  `json:"created_at"`
+}
+
+// Fulfillment mirrors the `fulfillments` table.
+type Fulfillment struct {
+	ID               int64     `json:"id"`
+	OrderID          int64     `json:"order_id"`
+	Status           string    `json:"status"`
+	Mode             string    `json:"mode"`
+	ExternalOrderID  string    `json:"external_order_id"`
+	DeliveredContent string    `json:"delivered_content"`
+	ShipConfirmed    bool      `json:"ship_confirmed"`
+	Error            string    `json:"error"`
+	SupplierID       *int64    `json:"supplier_id"`
+	CostCNY          *float64  `json:"cost_cny"`
+	UpstreamStatus   string    `json:"upstream_status"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// AdminSession mirrors the `admin_sessions` table.
+type AdminSession struct {
+	TokenHash string    `json:"token_hash"`
+	CSRFToken string    `json:"csrf_token"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Setting mirrors the `settings` table.
+type Setting struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// AuditLog mirrors the `audit_logs` table.
+type AuditLog struct {
+	ID        int64     `json:"id"`
+	Actor     string    `json:"actor"`
+	Action    string    `json:"action"`
+	Detail    string    `json:"detail"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// QrLoginSession mirrors the `qr_login_sessions` table.
+type QrLoginSession struct {
+	SessionID string    `json:"session_id"`
+	StateJSON string    `json:"state_json"`
+	Status    string    `json:"status"`
+	ExpiresAt time.Time `json:"expires_at"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// ChannelConfig mirrors the new `channel_configs` table for multi-channel sales hubs.
+type ChannelConfig struct {
+	ID         int64     `json:"id"`
+	Code       string    `json:"code"`
+	Name       string    `json:"name"`
+	Kind       string    `json:"kind"` // sellauth | digiseller | inbound
+	Enabled    bool      `json:"enabled"`
+	Secret     string    `json:"-"`
+	APIKey     string    `json:"-"`
+	ConfigJSON string    `json:"config_json"`
+	FeeRate    float64   `json:"fee_rate"`
+	FeeCapCNY  *float64  `json:"fee_cap_cny"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// RedeemCode mirrors the new `redeem_codes` table for self-service redemption.
+type RedeemCode struct {
+	ID               int64      `json:"id"`
+	Code             string     `json:"code"`
+	ProductID        int64      `json:"product_id"`
+	BatchID          string     `json:"batch_id"`
+	Channel          string     `json:"channel"`
+	PriceCNY         float64    `json:"price_cny"`
+	Status           string     `json:"status"` // unused | redeemed | revoked
+	OrderID          *int64     `json:"order_id"`
+	DeliveredContent string     `json:"delivered_content"`
+	RedeemedAt       *time.Time `json:"redeemed_at"`
+	RedeemedIP       string     `json:"redeemed_ip"`
+	ExpiresAt        *time.Time `json:"expires_at"`
+	CreatedAt        time.Time  `json:"created_at"`
+}

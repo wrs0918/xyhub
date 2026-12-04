@@ -1,0 +1,25 @@
+services:
+  xyhub:
+    image: ghcr.io/wrs0918/xyhub:latest
+    # Uncomment below to build locally instead of pulling GHCR image:
+    # build: .
+    container_name: xyhub
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: 8080
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/xyhub", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

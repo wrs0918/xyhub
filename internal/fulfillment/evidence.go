@@ -1,0 +1,252 @@
+package fulfillment
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/types"
+)
+
+func formatDualTimestamp(raw sql.NullString) string {
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		return ""
+	}
+	t, err := db.ParseUTCTime(raw.String)
+	if err != nil {
+		return raw.String
+	}
+	return fmt.Sprintf("%s (CST %s)", t.UTC().Format("2006-01-02 15:04:05 UTC"), t.In(shanghaiLoc).Format("2006-01-02 15:04:05"))
+}
+
+func warrantyDescription(warrantyType string) string {
+	switch strings.ToLower(strings.TrimSpace(warrantyType)) {
+	case "first_login":
+		return "仅保首登（买家首次成功登录即完成履约，后续因个人环境/违规操作导致的异常不在质保范围内）"
+	case "full_period":
+		return "周期质保（质保期内非人为原因可按约定协助处理或换新）"
+	case "none":
+		return "虚拟卡密/激活码一经发出即视为已使用，不支持无理由退换"
+	default:
+		return "虚拟数字商品，一经站内交付即视为履约完成"
+	}
+}
+
+// BuildEvidencePack constructs a structured types.EvidencePack and ready-to-paste
+// Xianyu Small-Court (闲鱼小法庭) dispute rebuttal Markdown document for the given order.
+func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*types.EvidencePack, error) {
+	if store == nil || store.DB == nil {
+		return nil, fmt.Errorf("store is nil")
+	}
+
+	var (
+		orderNo        string
+		channel        sql.NullString
+		accountID      int64
+		productID      sql.NullInt64
+		buyerNick      string
+		buyerID        string
+		itemTitle      string
+		conversationID string
+		amount         float64
+		orderStatus    string
+		paidAt         sql.NullString
+		shippedAt      sql.NullString
+		completedAt    sql.NullString
+	)
+	err := store.DB.QueryRowContext(ctx, `
+		SELECT order_no, channel, account_id, product_id, buyer_nick, buyer_id,
+		       item_title, conversation_id, amount, status, paid_at, shipped_at, completed_at
+		FROM orders WHERE id = ?
+	`, orderID).Scan(
+		&orderNo, &channel, &accountID, &productID, &buyerNick, &buyerID,
+		&itemTitle, &conversationID, &amount, &orderStatus, &paidAt, &shippedAt, &completedAt,
+	)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("订单不存在 (id=%d)", orderID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query order: %w", err)
+	}
+
+	warrantyType := "first_login"
+	productDesc := ""
+	if productID.Valid {
+		var wt, desc sql.NullString
+		_ = store.DB.QueryRowContext(ctx, `SELECT warranty_type, description FROM products WHERE id = ?`, productID.Int64).Scan(&wt, &desc)
+		if wt.Valid && strings.TrimSpace(wt.String) != "" {
+			warrantyType = wt.String
+		}
+		if desc.Valid {
+			productDesc = strings.TrimSpace(desc.String)
+		}
+	}
+
+	var (
+		fulfillmentState string
+		fulfillmentMode  string
+		externalOrderID  string
+		deliveredContent string
+		fulfillUpdatedAt sql.NullString
+	)
+	err = store.DB.QueryRowContext(ctx, `
+		SELECT status, mode, external_order_id, delivered_content, updated_at
+		FROM fulfillments WHERE order_id = ?
+	`, orderID).Scan(&fulfillmentState, &fulfillmentMode, &externalOrderID, &deliveredContent, &fulfillUpdatedAt)
+	if err == sql.ErrNoRows {
+		fulfillmentState = "none"
+	} else if err != nil {
+		return nil, fmt.Errorf("query fulfillment: %w", err)
+	}
+
+	// Fetch stock SHA-256 proof if inventory was consumed for this order.
+	var stockHashes []string
+	hashRows, err := store.DB.QueryContext(ctx, `SELECT content_hash FROM inventory_items WHERE order_id = ? AND content_hash != ''`, orderID)
+	if err == nil {
+		defer hashRows.Close()
+		for hashRows.Next() {
+			var h string
+			if scanErr := hashRows.Scan(&h); scanErr == nil && h != "" {
+				stockHashes = append(stockHashes, h)
+			}
+		}
+	}
+
+	// Fetch station-internal IM messages for this conversation.
+	var messages []types.EvidenceMessage
+	if strings.TrimSpace(conversationID) != "" {
+		msgRows, err := store.DB.QueryContext(ctx, `
+			SELECT direction, COALESCE(NULLIF(sender_nick,''), NULLIF(buyer_name,''), sender_id, ''), content, created_at
+			FROM messages
+			WHERE account_id = ? AND conversation_id = ?
+			ORDER BY created_at ASC, id ASC
+			LIMIT 100
+		`, accountID, conversationID)
+		if err == nil {
+			defer msgRows.Close()
+			for msgRows.Next() {
+				var dir, sender, content string
+				var createdRaw sql.NullString
+				if scanErr := msgRows.Scan(&dir, &sender, &content, &createdRaw); scanErr == nil {
+					messages = append(messages, types.EvidenceMessage{
+						Direction: dir,
+						Sender:    sender,
+						Content:   content,
+						CreatedAt: formatDualTimestamp(createdRaw),
+					})
+				}
+			}
+		}
+	}
+
+	ch := "xianyu"
+	if channel.Valid && strings.TrimSpace(channel.String) != "" {
+		ch = channel.String
+	}
+	buyerDisplay := buyerNick
+	if strings.TrimSpace(buyerDisplay) == "" {
+		buyerDisplay = buyerID
+	}
+
+	now := time.Now().UTC()
+	pack := &types.EvidencePack{
+		OrderNo:          orderNo,
+		Channel:          ch,
+		AccountID:        accountID,
+		BuyerNick:        buyerDisplay,
+		ItemTitle:        itemTitle,
+		AmountCNY:        amount,
+		WarrantyType:     warrantyType,
+		OrderStatus:      orderStatus,
+		FulfillmentState: fulfillmentState,
+		DeliveredContent: deliveredContent,
+		PaidAt:           formatDualTimestamp(paidAt),
+		ShippedAt:        formatDualTimestamp(shippedAt),
+		CompletedAt:      formatDualTimestamp(completedAt),
+		Messages:         messages,
+		GeneratedAt:      now,
+	}
+
+	pack.MarkdownSummary = renderEvidenceMarkdown(pack, productDesc, fulfillmentMode, externalOrderID, stockHashes)
+	return pack, nil
+}
+
+func renderEvidenceMarkdown(
+	p *types.EvidencePack,
+	productDesc string,
+	mode string,
+	externalOrderID string,
+	stockHashes []string,
+) string {
+	var b strings.Builder
+	b.WriteString("# 闲鱼小法庭虚拟商品举证包\n\n")
+	b.WriteString("## 一、订单与商品快照\n")
+	b.WriteString(fmt.Sprintf("- **订单编号**：`%s`（渠道：`%s`）\n", p.OrderNo, p.Channel))
+	b.WriteString(fmt.Sprintf("- **商品标题**：%s\n", p.ItemTitle))
+	b.WriteString(fmt.Sprintf("- **成交金额**：¥%.2f\n", p.AmountCNY))
+	b.WriteString(fmt.Sprintf("- **买家信息**：%s\n", p.BuyerNick))
+	b.WriteString(fmt.Sprintf("- **订单状态**：%s / 履约状态：%s\n", p.OrderStatus, p.FulfillmentState))
+	b.WriteString(fmt.Sprintf("- **质保条款**：`%s` — %s\n", p.WarrantyType, warrantyDescription(p.WarrantyType)))
+	if productDesc != "" {
+		b.WriteString(fmt.Sprintf("- **商品说明快照**：%s\n", productDesc))
+	}
+	if p.PaidAt != "" {
+		b.WriteString(fmt.Sprintf("- **付款时间**：%s\n", p.PaidAt))
+	}
+	if p.ShippedAt != "" {
+		b.WriteString(fmt.Sprintf("- **发货时间**：%s\n", p.ShippedAt))
+	}
+	if p.CompletedAt != "" {
+		b.WriteString(fmt.Sprintf("- **完成时间**：%s\n", p.CompletedAt))
+	}
+
+	b.WriteString("\n## 二、履约与不可篡改凭证\n")
+	b.WriteString(fmt.Sprintf("- **发货模式**：`%s`\n", mode))
+	if externalOrderID != "" {
+		b.WriteString(fmt.Sprintf("- **上游供货订单号 (`external_order_id`)**：`%s`\n", externalOrderID))
+	}
+	if len(stockHashes) > 0 {
+		b.WriteString(fmt.Sprintf("- **库存卡密 SHA-256 指纹**：`%s`\n", strings.Join(stockHashes, "`, `")))
+	}
+	if strings.TrimSpace(p.DeliveredContent) != "" {
+		b.WriteString(fmt.Sprintf("- **站内交付原文**：\n```\n%s\n```\n", p.DeliveredContent))
+	}
+
+	b.WriteString("\n## 三、站内 IM 聊天与发货记录（UTC / 北京时间）\n")
+	if len(p.Messages) == 0 {
+		b.WriteString("（暂无同步到的站内聊天记录，请配合闲鱼 APP 站内聊天截图提交）\n")
+	} else {
+		for _, m := range p.Messages {
+			dirLabel := "买家"
+			if m.Direction == "out" {
+				dirLabel = "卖家"
+			} else if m.Direction == "system" {
+				dirLabel = "系统"
+			}
+			b.WriteString(fmt.Sprintf("- [%s] **%s** (%s): %s\n", m.CreatedAt, dirLabel, m.Sender, strings.ReplaceAll(m.Content, "\n", " ")))
+		}
+	}
+
+	b.WriteString("\n## 四、小法庭一键申诉话术（直接复制粘贴）\n")
+	b.WriteString("> 各位评审员您好：本订单为数字化虚拟商品（")
+	b.WriteString(p.ItemTitle)
+	b.WriteString("），依据《消费者权益保护法》第二十五条及闲鱼虚拟商品交易规范，数字化商品一经交付即视为已消费，不适用七天无理由退货。")
+	b.WriteString("卖家已于买家付款后第一时间通过闲鱼站内聊天完整交付凭证")
+	if externalOrderID != "" {
+		b.WriteString(fmt.Sprintf("（上游采购单号 %s 可核验）", externalOrderID))
+	} else if len(stockHashes) > 0 {
+		b.WriteString(fmt.Sprintf("（唯一卡密校验码 %s）", stockHashes[0][:min(16, len(stockHashes[0]))]))
+	}
+	b.WriteString("，且商品详情页已明确告知质保范围（")
+	b.WriteString(warrantyDescription(p.WarrantyType))
+	b.WriteString("）。发货记录、时间戳及聊天记录均在闲鱼站内完整留存，请评审员核实并支持卖家拒绝无理退款，感谢公正裁决！\n")
+
+	b.WriteString(fmt.Sprintf("\n---\n*证据包生成时间：%s (CST %s)*\n",
+		p.GeneratedAt.UTC().Format("2006-01-02 15:04:05 UTC"),
+		p.GeneratedAt.In(shanghaiLoc).Format("2006-01-02 15:04:05"),
+	))
+	return b.String()
+}

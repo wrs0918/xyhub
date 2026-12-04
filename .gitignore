@@ -1,0 +1,27 @@
+# Python / legacy
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Environment & runtime data
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-shm
+*.db-wal
+*.db*
+
+# Node / frontend
+web/node_modules/
+web/dist/
+
+# Go build outputs
+/xyhub
+/dist/
+
+# OS & local agent metadata
+.DS_Store
+.ccgui/

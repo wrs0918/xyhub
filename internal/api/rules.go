@@ -1,0 +1,185 @@
+package api
+
+import (
+	"database/sql"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/wrs0918/xyhub/internal/db"
+)
+
+type replyRuleDTO struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Keyword   string `json:"keyword"`
+	MatchType string `json:"match_type"`
+	ReplyText string `json:"reply_text"`
+	AccountID *int64 `json:"account_id"`
+	Enabled   bool   `json:"enabled"`
+}
+
+func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.Store.DB.QueryContext(r.Context(), `
+		SELECT id, name, keyword, match_type, reply_text, account_id, enabled
+		FROM reply_rules
+		ORDER BY id DESC
+	`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	out := []replyRuleDTO{}
+	for rows.Next() {
+		var (
+			d     replyRuleDTO
+			accID sql.NullInt64
+		)
+		if rows.Scan(&d.ID, &d.Name, &d.Keyword, &d.MatchType, &d.ReplyText, &accID, &d.Enabled) != nil {
+			continue
+		}
+		if accID.Valid {
+			v := accID.Int64
+			d.AccountID = &v
+		}
+		out = append(out, d)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name      string `json:"name"`
+		Keyword   string `json:"keyword"`
+		MatchType string `json:"match_type"`
+		ReplyText string `json:"reply_text"`
+		AccountID *int64 `json:"account_id"`
+		Enabled   *bool  `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if strings.TrimSpace(body.Keyword) == "" || strings.TrimSpace(body.ReplyText) == "" {
+		writeError(w, http.StatusBadRequest, "keyword 和 reply_text 不能为空")
+		return
+	}
+	if body.MatchType == "" {
+		body.MatchType = "contains"
+	}
+	if strings.TrimSpace(body.Name) == "" {
+		body.Name = body.Keyword
+	}
+	enabled := true
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	}
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	res, err := s.Store.DB.ExecContext(r.Context(), `
+		INSERT INTO reply_rules (name, account_id, item_id, keyword, match_type, reply_text, enabled, created_at, updated_at)
+		VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)
+	`, strings.TrimSpace(body.Name), body.AccountID, strings.TrimSpace(body.Keyword), body.MatchType, body.ReplyText, boolToInt(enabled), nowStr, nowStr)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	id, _ := res.LastInsertId()
+	writeJSON(w, http.StatusOK, replyRuleDTO{
+		ID:        id,
+		Name:      strings.TrimSpace(body.Name),
+		Keyword:   strings.TrimSpace(body.Keyword),
+		MatchType: body.MatchType,
+		ReplyText: body.ReplyText,
+		AccountID: body.AccountID,
+		Enabled:   enabled,
+	})
+}
+
+func (s *Server) handlePatchRule(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的规则 ID")
+		return
+	}
+	var body struct {
+		Name      *string `json:"name"`
+		Keyword   *string `json:"keyword"`
+		MatchType *string `json:"match_type"`
+		ReplyText *string `json:"reply_text"`
+		AccountID *int64  `json:"account_id"`
+		Enabled   *bool   `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	sets := []string{"updated_at = ?"}
+	args := []any{db.FormatUTCTime(db.NowUTC())}
+	if body.Name != nil {
+		sets = append(sets, "name = ?")
+		args = append(args, strings.TrimSpace(*body.Name))
+	}
+	if body.Keyword != nil {
+		sets = append(sets, "keyword = ?")
+		args = append(args, strings.TrimSpace(*body.Keyword))
+	}
+	if body.MatchType != nil {
+		sets = append(sets, "match_type = ?")
+		args = append(args, *body.MatchType)
+	}
+	if body.ReplyText != nil {
+		sets = append(sets, "reply_text = ?")
+		args = append(args, *body.ReplyText)
+	}
+	if body.AccountID != nil {
+		sets = append(sets, "account_id = ?")
+		args = append(args, *body.AccountID)
+	}
+	if body.Enabled != nil {
+		sets = append(sets, "enabled = ?")
+		args = append(args, boolToInt(*body.Enabled))
+	}
+	args = append(args, id)
+
+	res, err := s.Store.DB.ExecContext(r.Context(), "UPDATE reply_rules SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeError(w, http.StatusNotFound, "规则不存在")
+		return
+	}
+
+	var d replyRuleDTO
+	var accID sql.NullInt64
+	_ = s.Store.DB.QueryRowContext(r.Context(), `
+		SELECT id, name, keyword, match_type, reply_text, account_id, enabled FROM reply_rules WHERE id = ?
+	`, id).Scan(&d.ID, &d.Name, &d.Keyword, &d.MatchType, &d.ReplyText, &accID, &d.Enabled)
+	if accID.Valid {
+		v := accID.Int64
+		d.AccountID = &v
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的规则 ID")
+		return
+	}
+	res, err := s.Store.DB.ExecContext(r.Context(), `DELETE FROM reply_rules WHERE id = ?`, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeError(w, http.StatusNotFound, "规则不存在")
+		return
+	}
+	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "rule.delete", fmt.Sprintf("删除自动回复规则 #%d", id))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
