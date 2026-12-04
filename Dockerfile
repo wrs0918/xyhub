@@ -21,7 +21,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -
 
 # Stage 3: Minimal Alpine runtime (~25MB total)
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata \
+RUN apk add --no-cache ca-certificates tzdata ffmpeg \
     && adduser -D -u 1000 appuser \
     && mkdir -p /data/uploads \
     && chown -R appuser:appuser /data

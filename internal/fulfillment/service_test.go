@@ -142,3 +142,71 @@ func TestFulfill_ShippedAndHistoryRedlines(t *testing.T) {
 		t.Fatalf("expected ForceRetry on undelivered shipped order to succeed, got rec=%+v err=%v", rec, err)
 	}
 }
+
+func TestFulfillSkipsSendMessageOnConfirmShipmentRetry(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	_ = store.SetSetting(ctx, "automation_enabled", "true")
+	nowStr := db.FormatUTCTime(time.Now().UTC())
+
+	res, _ := store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, enabled, auto_delivery, created_at, updated_at) VALUES ('seller-3', 'Shop3', 1, 1, ?, ?)`, nowStr, nowStr)
+	accID, _ := res.LastInsertId()
+	res, _ = store.DB.ExecContext(ctx, `INSERT INTO products (sku_code, name, delivery_mode, delivery_template, active, created_at, updated_at) VALUES ('SKU-RETRY', 'RetryRule', 'text', '卡密: CODE-9999', 1, ?, ?)`, nowStr, nowStr)
+	prodID, _ := res.LastInsertId()
+
+	res, err = store.DB.ExecContext(ctx, `
+		INSERT INTO orders (account_id, order_no, product_id, buyer_id, conversation_id, amount, quantity, status, source, channel, is_history, paid_at, created_at, updated_at)
+		VALUES (?, 'XY-RETRY-1', ?, 'buyer-3', 'conv-retry-1', 12.0, 1, 'paid', 'live', 'xianyu', 0, ?, ?, ?)
+	`, accID, prodID, nowStr, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert order: %v", err)
+	}
+	orderID, _ := res.LastInsertId()
+
+	svc := NewService(store)
+	var sendCalls atomic.Int32
+	var shipCalls atomic.Int32
+	svc.SendMessage = func(_ context.Context, _ int64, _, _, _ string) error {
+		sendCalls.Add(1)
+		return nil
+	}
+	svc.ConfirmShipment = func(_ context.Context, _ *db.Account, _ string) error {
+		n := shipCalls.Add(1)
+		if n == 1 {
+			return fmt.Errorf("ORDER_NOT_EXIST: transient error")
+		}
+		return nil
+	}
+
+	// Attempt 1: SendMessage succeeds, ConfirmShipment fails -> status=failed, msg_sent=1
+	rec1, err := svc.Fulfill(ctx, orderID, FulfillOptions{})
+	if err == nil {
+		t.Fatalf("expected attempt 1 to fail on ConfirmShipment")
+	}
+	if rec1 == nil || rec1.Status != "failed" || !rec1.MsgSent || rec1.ShipConfirmed {
+		t.Fatalf("unexpected attempt 1 rec: %+v", rec1)
+	}
+	if sendCalls.Load() != 1 || shipCalls.Load() != 1 {
+		t.Fatalf("expected 1 send and 1 ship call, got send=%d ship=%d", sendCalls.Load(), shipCalls.Load())
+	}
+
+	// Attempt 2: Retry -> MUST SKIP SendMessage and succeed on ConfirmShipment
+	rec2, err := svc.Fulfill(ctx, orderID, FulfillOptions{ForceRetry: true})
+	if err != nil {
+		t.Fatalf("expected attempt 2 retry to succeed, got err=%v", err)
+	}
+	if rec2 == nil || rec2.Status != "delivered" || !rec2.MsgSent || !rec2.ShipConfirmed {
+		t.Fatalf("unexpected attempt 2 rec: %+v", rec2)
+	}
+	if sendCalls.Load() != 1 {
+		t.Fatalf("REDLINE VIOLATED: SendMessage was called %d times on ConfirmShipment retry, want 1", sendCalls.Load())
+	}
+	if shipCalls.Load() != 2 {
+		t.Fatalf("expected ConfirmShipment called 2 times, got %d", shipCalls.Load())
+	}
+}

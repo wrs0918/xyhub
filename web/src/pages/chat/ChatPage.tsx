@@ -6,6 +6,8 @@ import {
   Bot,
   CheckCheck,
   ExternalLink,
+  FileText,
+  Loader2,
   MessageCircle,
   Package,
   RefreshCw,
@@ -16,18 +18,18 @@ import {
   User,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, apiClient, buildQuery } from '@/lib/api'
+import { api, apiClient, buildChatMediaUrl, buildQuery } from '@/lib/api'
 import {
   cn,
   errorMessage,
   formatDateTime,
   formatPrice,
   formatRelativeTime,
-  resolveMediaUrl,
 } from '@/lib/utils'
-import type { ChatMessageRecord, OrderRecord } from '@/types/index'
+import type { ChatMessagePayload, ChatMessageRecord, OrderRecord } from '@/types/index'
 import { PageHeader } from '@/components/common/PageHeader'
 import { EmptyState } from '@/components/common/EmptyState'
+import { ImageLightbox } from '@/components/common/ImageLightbox'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -64,14 +66,18 @@ interface NormalizedConversation {
   lastMessageAt: string
   unreadCount: number
   orderNo: string
+  role: string
 }
 
 interface NormalizedMessage {
   key: string
+  id: number | null
   direction: 'in' | 'out' | 'system'
   sender: string
   content: string
   createdAt: string
+  msgType: string
+  payload?: ChatMessagePayload
   auto?: boolean
   orderNo?: string
 }
@@ -114,6 +120,7 @@ async function fetchConversations(accountId?: number): Promise<NormalizedConvers
         lastMessageAt: String(c.last_message_at ?? c.updated_at ?? ''),
         unreadCount: Number(c.unread_count ?? 0),
         orderNo: String(c.order_no ?? ''),
+        role: String(c.role ?? ''),
       }
     })
   } catch {
@@ -139,6 +146,7 @@ async function fetchConversations(accountId?: number): Promise<NormalizedConvers
           lastMessageAt: m.created_at,
           unreadCount: m.direction === 'in' && !m.handled ? 1 : 0,
           orderNo: '',
+          role: '',
         })
       }
     }
@@ -162,14 +170,26 @@ async function fetchConversationMessages(
       return list.map((m, idx) => {
         const dir = String(m.direction ?? 'in')
         const card = (m.card ?? m.extra) as Record<string, unknown> | undefined
+        const payload = (
+          m.payload && typeof m.payload === 'object' ? m.payload : undefined
+        ) as ChatMessagePayload | undefined
+        const orderNo =
+          typeof payload?.order_no === 'string' && payload.order_no
+            ? payload.order_no
+            : card && typeof card.order_no === 'string' && card.order_no
+              ? card.order_no
+              : undefined
         return {
           key: String(m.id ?? `${idx}-${m.created_at}`),
+          id: typeof m.id === 'number' ? m.id : null,
           direction: dir === 'out' ? 'out' : dir === 'system' ? 'system' : 'in',
           sender: String(m.sender_nick ?? m.sender_id ?? ''),
           content: String(m.content ?? ''),
           createdAt: String(m.created_at ?? ''),
+          msgType: String(m.msg_type ?? 'text'),
+          payload,
           auto: Boolean(m.auto ?? m.is_auto),
-          orderNo: card && typeof card.order_no === 'string' ? card.order_no : undefined,
+          orderNo,
         }
       })
     } catch {
@@ -186,10 +206,12 @@ async function fetchConversationMessages(
     .reverse()
     .map((m) => ({
       key: String(m.id),
+      id: m.id,
       direction: m.direction === 'out' ? 'out' : 'in',
       sender: m.sender_id,
       content: m.content,
       createdAt: m.created_at,
+      msgType: 'text',
     }))
 }
 
@@ -209,8 +231,17 @@ function ChatWorkspace(props: ChatPageProps) {
   const [accountFilter, setAccountFilter] = useState<string>(
     searchParams.get('accountId') || 'all'
   )
+  const [roleFilter, setRoleFilter] = useState<'all' | 'seller' | 'buyer'>('all')
   const [searchText, setSearchText] = useState('')
   const [unreadOnly, setUnreadOnly] = useState(false)
+  const [brokenAvatars, setBrokenAvatars] = useState<Record<string, boolean>>({})
+  const [lightbox, setLightbox] = useState<{
+    images: string[]
+    index: number
+    title?: string
+  } | null>(null)
+  const [transcripts, setTranscripts] = useState<Record<number, string>>({})
+  const [transcribingIds, setTranscribingIds] = useState<Record<number, boolean>>({})
   const [selectedKey, setSelectedKey] = useState<string>(() => {
     const acc = searchParams.get('accountId') || props.initialConversation?.accountId
     const cid =
@@ -283,6 +314,8 @@ function ChatWorkspace(props: ChatPageProps) {
   const filteredConversations = useMemo(() => {
     const kw = searchText.trim().toLowerCase()
     return conversations.filter((c) => {
+      if (roleFilter === 'seller' && c.role === 'buyer') return false
+      if (roleFilter === 'buyer' && c.role !== 'buyer') return false
       if (unreadOnly && c.unreadCount <= 0) return false
       if (kw) {
         const hay = `${c.buyerNick} ${c.buyerId} ${c.itemTitle} ${c.lastMessage} ${c.orderNo}`.toLowerCase()
@@ -290,12 +323,13 @@ function ChatWorkspace(props: ChatPageProps) {
       }
       return true
     })
-  }, [conversations, searchText, unreadOnly])
+  }, [conversations, roleFilter, searchText, unreadOnly])
 
   useEffect(() => {
     if (!hasTargetParam) return
     if (resetTargetRef.current !== targetSignature) {
       resetTargetRef.current = targetSignature
+      setRoleFilter('all')
       setUnreadOnly(false)
       setSearchText('')
       if (
@@ -495,6 +529,22 @@ function ChatWorkspace(props: ChatPageProps) {
     navigate(`/orders?q=${encodeURIComponent(orderNo)}`)
   }
 
+  const handleTranscribe = async (msgId: number) => {
+    setTranscribingIds((prev) => ({ ...prev, [msgId]: true }))
+    try {
+      const res = await apiClient.transcribeMessage(msgId)
+      if (res.transcript) {
+        setTranscripts((prev) => ({ ...prev, [msgId]: res.transcript }))
+      } else {
+        toast.info('未识别到有效语音内容')
+      }
+    } catch (err) {
+      toast.error(errorMessage(err, '语音转文字失败'))
+    } finally {
+      setTranscribingIds((prev) => ({ ...prev, [msgId]: false }))
+    }
+  }
+
   const totalUnread = useMemo(
     () => conversations.reduce((acc, c) => acc + (c.unreadCount || 0), 0),
     [conversations]
@@ -606,6 +656,29 @@ function ChatWorkspace(props: ChatPageProps) {
                 未读
               </label>
             </div>
+            <div className="grid grid-cols-3 gap-1 rounded-md bg-muted/60 p-0.5 text-[11px]">
+              {(
+                [
+                  { value: 'all', label: '全部' },
+                  { value: 'seller', label: '卖家客服' },
+                  { value: 'buyer', label: '我买到的' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setRoleFilter(opt.value)}
+                  className={cn(
+                    'rounded px-1.5 py-1 text-center font-medium transition-colors cursor-pointer',
+                    roleFilter === opt.value
+                      ? 'bg-background text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <ScrollArea className="flex-1 min-h-0">
@@ -636,10 +709,13 @@ function ChatWorkspace(props: ChatPageProps) {
                         isActive ? 'bg-primary/10' : 'hover:bg-muted/60'
                       )}
                     >
-                      {conv.buyerAvatar ? (
+                      {conv.buyerAvatar && !brokenAvatars[conv.key] ? (
                         <img
-                          src={resolveMediaUrl(conv.buyerAvatar)}
+                          src={buildChatMediaUrl(conv.buyerAvatar)}
                           alt={conv.buyerNick}
+                          onError={() =>
+                            setBrokenAvatars((prev) => ({ ...prev, [conv.key]: true }))
+                          }
                           className="size-9 shrink-0 rounded-full object-cover bg-muted"
                         />
                       ) : (
@@ -649,9 +725,19 @@ function ChatWorkspace(props: ChatPageProps) {
                       )}
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex items-center justify-between gap-1">
-                          <span className="truncate text-xs font-semibold">
-                            {conv.buyerNick}
-                          </span>
+                          <div className="flex min-w-0 items-center gap-1">
+                            <span className="truncate text-xs font-semibold">
+                              {conv.buyerNick}
+                            </span>
+                            {conv.role === 'buyer' && (
+                              <Badge
+                                variant="secondary"
+                                className="h-4 shrink-0 px-1 text-[10px] font-normal"
+                              >
+                                我买到的
+                              </Badge>
+                            )}
+                          </div>
                           <span className="shrink-0 text-[10px] text-muted-foreground">
                             {formatRelativeTime(conv.lastMessageAt)}
                           </span>
@@ -763,6 +849,31 @@ function ChatWorkspace(props: ChatPageProps) {
                           </div>
                         )
                       }
+                      const isImageMsg =
+                        msg.msgType === 'image' ||
+                        ((msg.payload?.urls?.length ?? 0) > 0 &&
+                          msg.msgType !== 'audio' &&
+                          msg.msgType !== 'video')
+                      const imageUrls = isImageMsg
+                        ? (msg.payload?.urls ?? []).filter(Boolean)
+                        : []
+                      const audioUrl =
+                        msg.msgType === 'audio'
+                          ? msg.payload?.audio_url || msg.payload?.urls?.[0] || ''
+                          : ''
+                      const videoUrl =
+                        msg.msgType === 'video'
+                          ? msg.payload?.urls?.[0] || msg.payload?.url || ''
+                          : ''
+                      const audioDuration = msg.payload?.duration ?? 0
+                      const transcriptText =
+                        (msg.id !== null ? transcripts[msg.id] : undefined) ||
+                        msg.payload?.transcript ||
+                        ''
+                      const isTranscribing =
+                        msg.id !== null ? Boolean(transcribingIds[msg.id]) : false
+                      const hasCardTitle = Boolean(msg.payload?.title)
+
                       return (
                         <div
                           key={msg.key}
@@ -779,7 +890,146 @@ function ChatWorkspace(props: ChatPageProps) {
                                 : 'bg-muted text-foreground'
                             )}
                           >
-                            {msg.content}
+                            {isImageMsg && imageUrls.length > 0 ? (
+                              <div className="space-y-1.5">
+                                <div className="flex flex-wrap gap-1.5">
+                                  {imageUrls.map((url, idx) => (
+                                    <img
+                                      key={`${msg.key}-img-${idx}`}
+                                      src={buildChatMediaUrl(url)}
+                                      alt="聊天图片"
+                                      onClick={() =>
+                                        setLightbox({
+                                          images: imageUrls.map((u) => buildChatMediaUrl(u)),
+                                          index: idx,
+                                          title: activeConv.buyerNick,
+                                        })
+                                      }
+                                      className="max-h-56 rounded-lg object-contain cursor-zoom-in bg-background/20"
+                                    />
+                                  ))}
+                                </div>
+                                {msg.content &&
+                                  msg.content !== '[图片]' &&
+                                  msg.content !== '[图片消息]' && (
+                                    <div>{msg.content}</div>
+                                  )}
+                              </div>
+                            ) : msg.msgType === 'audio' ? (
+                              audioUrl ? (
+                                <div className="space-y-1.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <audio
+                                      controls
+                                      preload="metadata"
+                                      src={buildChatMediaUrl(audioUrl)}
+                                      className="h-9 w-[220px] max-w-full"
+                                    />
+                                    {audioDuration > 0 && (
+                                      <span
+                                        className={cn(
+                                          'rounded px-1.5 py-0.5 text-[11px] font-mono tabular-nums',
+                                          isOut
+                                            ? 'bg-primary-foreground/15 text-primary-foreground'
+                                            : 'bg-background/70 text-muted-foreground'
+                                        )}
+                                      >
+                                        {Math.round(audioDuration)}"
+                                      </span>
+                                    )}
+                                    {msg.id !== null && (
+                                      <button
+                                        type="button"
+                                        disabled={isTranscribing}
+                                        onClick={() => void handleTranscribe(msg.id!)}
+                                        className={cn(
+                                          'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60',
+                                          isOut
+                                            ? 'border-primary-foreground/30 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20'
+                                            : 'border-border bg-background/80 text-foreground hover:bg-background'
+                                        )}
+                                      >
+                                        {isTranscribing ? (
+                                          <Loader2 className="size-3 animate-spin" />
+                                        ) : (
+                                          <FileText className="size-3" />
+                                        )}
+                                        {isTranscribing ? '转换中…' : '转文字'}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {transcriptText && (
+                                    <div
+                                      className={cn(
+                                        'rounded-md px-2.5 py-1.5 text-xs leading-relaxed',
+                                        isOut
+                                          ? 'bg-primary-foreground/15 text-primary-foreground'
+                                          : 'bg-background/70 text-foreground'
+                                      )}
+                                    >
+                                      {transcriptText}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-2 text-xs">
+                                  <span>{msg.content || '[语音消息]'}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => void messagesQuery.refetch()}
+                                    className={cn(
+                                      'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] underline-offset-2 hover:underline cursor-pointer',
+                                      isOut
+                                        ? 'bg-primary-foreground/15 text-primary-foreground'
+                                        : 'bg-background/70 text-muted-foreground hover:text-foreground'
+                                    )}
+                                  >
+                                    <RefreshCw className="size-3" />
+                                    刷新同步
+                                  </button>
+                                </div>
+                              )
+                            ) : msg.msgType === 'video' && videoUrl ? (
+                              <video
+                                controls
+                                preload="metadata"
+                                src={buildChatMediaUrl(videoUrl)}
+                                className="max-h-56 rounded-lg"
+                              />
+                            ) : hasCardTitle ? (
+                              <div className="space-y-1">
+                                <div className="font-medium">{msg.payload?.title}</div>
+                                {msg.payload?.desc && (
+                                  <div
+                                    className={cn(
+                                      'text-xs',
+                                      isOut
+                                        ? 'text-primary-foreground/80'
+                                        : 'text-muted-foreground'
+                                    )}
+                                  >
+                                    {msg.payload.desc}
+                                  </div>
+                                )}
+                                {msg.orderNo && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openOrderDetail(msg.orderNo!)}
+                                    className={cn(
+                                      'mt-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium cursor-pointer',
+                                      isOut
+                                        ? 'bg-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/30'
+                                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300 hover:bg-sky-500/25'
+                                    )}
+                                  >
+                                    <Package className="size-3" />
+                                    查看关联订单
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              msg.content
+                            )}
                           </div>
                           <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
                             {msg.auto && (
@@ -863,7 +1113,7 @@ function ChatWorkspace(props: ChatPageProps) {
                     <div className="flex gap-2.5">
                       {activeConv.itemImage && (
                         <img
-                          src={resolveMediaUrl(activeConv.itemImage)}
+                          src={buildChatMediaUrl(activeConv.itemImage)}
                           alt={activeConv.itemTitle}
                           className="size-12 shrink-0 rounded-md object-cover bg-muted"
                         />
@@ -936,6 +1186,14 @@ function ChatWorkspace(props: ChatPageProps) {
           </ScrollArea>
         </div>
       </div>
+
+      <ImageLightbox
+        images={lightbox?.images ?? []}
+        initialIndex={lightbox?.index ?? 0}
+        open={Boolean(lightbox)}
+        onClose={() => setLightbox(null)}
+        title={lightbox?.title}
+      />
     </div>
   )
 }

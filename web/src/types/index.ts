@@ -438,8 +438,12 @@ export interface OrderRecord {
   amount_cny?: number
   amount?: number
   status: string
+  order_created_at?: string | null
   paid_at?: string | null
   shipped_at?: string | null
+  completed_at?: string | null
+  rated_at?: string | null
+  item_image?: string | null
   fulfillment_status: string
   fulfillment_mode?: string | null
   fulfillment_error?: string | null
@@ -459,6 +463,20 @@ export interface OrderActionResponse {
   status?: string
   preview?: Record<string, unknown>
   message: string
+}
+
+export interface ChatMessagePayload {
+  urls?: string[]
+  audio_url?: string
+  duration?: number
+  transcript?: string
+  title?: string
+  desc?: string
+  url?: string
+  order_no?: string
+  snapshot?: string
+  width?: number
+  height?: number
 }
 
 export interface ChatMessageRecord {

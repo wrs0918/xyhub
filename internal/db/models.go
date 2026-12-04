@@ -283,6 +283,7 @@ type Fulfillment struct {
 	ExternalOrderID  string    `json:"external_order_id"`
 	DeliveredContent string    `json:"delivered_content"`
 	ShipConfirmed    bool      `json:"ship_confirmed"`
+	MsgSent          bool      `json:"msg_sent"`
 	Error            string    `json:"error"`
 	SupplierID       *int64    `json:"supplier_id"`
 	CostCNY          *float64  `json:"cost_cny"`

@@ -27,6 +27,7 @@ const (
 
 	CTText        = 1
 	CTImage       = 2
+	CTAudio       = 3
 	CTVideo       = 4
 	CTTextCard    = 6
 	CTTip         = 14
@@ -76,28 +77,128 @@ var (
 		"等待您发货":         true,
 		"超时未付款，系统关闭了订单": true,
 	}
+	peerNickRejectSubstrings = []string{
+		"新消息",
+		"交易成功",
+		"自动捐出",
+		"完成了评价",
+		"评价吧",
+		"系统关闭",
+		"安全提醒",
+		"等待买家",
+		"等待卖家",
+		"已发货",
+		"已付款",
+	}
 	imUserInfoPaceDelay = 200 * time.Millisecond
 )
+
+func isValidPeerID(peerID, myUID string) bool {
+	pid := stripGoofishDomain(peerID)
+	if pid == "" || pid == "0" || !isAllDigits(pid) {
+		return false
+	}
+	if myClean := stripGoofishDomain(myUID); myClean != "" && pid == myClean {
+		return false
+	}
+	return true
+}
 
 func isValidPeerNick(name string) bool {
 	s := strings.TrimSpace(name)
 	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
 		s = strings.TrimSpace(s[1 : len(s)-1])
 	}
-	if s == "" {
+	if s == "" || len([]rune(s)) > 24 {
 		return false
 	}
 	if peerNickBlacklist[s] {
 		return false
 	}
-	allDigits := true
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			allDigits = false
-			break
+	for _, sub := range peerNickRejectSubstrings {
+		if strings.Contains(s, sub) {
+			return false
 		}
 	}
-	return !allDigits
+	return !isAllDigits(s)
+}
+
+func extractImagePayload(content map[string]any, payload map[string]any) {
+	if content == nil || payload == nil {
+		return
+	}
+	img := asMap(content["image"])
+	pics := asSlice(img["pics"])
+	var urls []string
+	for i, p := range pics {
+		if pm := asMap(p); pm != nil {
+			if u := mapStr(pm, "url"); u != "" {
+				urls = append(urls, u)
+			}
+			if i == 0 {
+				payload["width"] = pm["width"]
+				payload["height"] = pm["height"]
+			}
+		}
+	}
+	if len(urls) == 0 {
+		if u := firstNonEmpty(mapStr(img, "url"), mapStr(content, "picUrl")); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	payload["urls"] = urls
+}
+
+func extractAudioPayload(content map[string]any, payload map[string]any) {
+	if content == nil || payload == nil {
+		return
+	}
+	audio := asMap(content["audio"])
+	audioURL := firstNonEmpty(
+		mapStr(audio, "url"),
+		mapStr(audio, "audioUrl"),
+		mapStr(audio, "downloadUrl"),
+		mapStr(audio, "mediaUrl"),
+	)
+	if audioURL == "" && audio != nil {
+		keys := make([]string, 0, len(audio))
+		for k := range audio {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if s, ok := audio[k].(string); ok {
+				s = strings.TrimSpace(s)
+				if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+					audioURL = s
+					break
+				}
+			}
+		}
+	}
+	dur := asInt(firstNonNil(audio["duration"], audio["audioDuration"], audio["length"]))
+	if dur > 600 {
+		dur = (dur + 500) / 1000
+		if dur < 1 {
+			dur = 1
+		}
+	}
+	asrText := strings.TrimSpace(firstNonEmpty(
+		mapStr(audio, "recognition"),
+		mapStr(audio, "asrText"),
+		mapStr(audio, "text"),
+		mapStr(audio, "translate"),
+	))
+	if audioURL != "" {
+		payload["audio_url"] = audioURL
+		payload["urls"] = []string{audioURL}
+	}
+	if dur > 0 {
+		payload["duration"] = dur
+	}
+	if asrText != "" {
+		payload["transcript"] = asrText
+	}
 }
 
 // NormalizedSession represents a Goofish IM conversation from IMPaas LWP or pc.session.sync v3.0.
@@ -164,17 +265,18 @@ type MessagesPageResult struct {
 
 // LiveChatEvent is extracted from a live LWP WebSocket push frame (MsgPack or JSON).
 type LiveChatEvent struct {
-	ExternalID     string   `json:"external_id"`
-	ConversationID string   `json:"conversation_id"`
-	SenderID       string   `json:"sender_id"`
-	Receivers      []string `json:"receivers"`
-	BuyerName      string   `json:"buyer_name"`
-	ItemID         string   `json:"item_id"`
-	Content        string   `json:"content"`
-	MsgType        string   `json:"msg_type"`
-	OrderID        string   `json:"order_id"`
-	IsPaidEvent    bool     `json:"is_paid_event"`
-	AmountCNY      *float64 `json:"amount_cny"`
+	ExternalID     string         `json:"external_id"`
+	ConversationID string         `json:"conversation_id"`
+	SenderID       string         `json:"sender_id"`
+	Receivers      []string       `json:"receivers"`
+	BuyerName      string         `json:"buyer_name"`
+	ItemID         string         `json:"item_id"`
+	Content        string         `json:"content"`
+	MsgType        string         `json:"msg_type"`
+	Payload        map[string]any `json:"payload,omitempty"`
+	OrderID        string         `json:"order_id"`
+	IsPaidEvent    bool           `json:"is_paid_event"`
+	AmountCNY      *float64       `json:"amount_cny"`
 }
 
 // stripGoofishDomain strips any "@goofish" (or "@...") JID suffix and trims whitespace.
@@ -289,11 +391,20 @@ func NormalizeSession(entry map[string]any, myIDs map[string]bool) *NormalizedSe
 		unread = 0
 	}
 
+	peerID := stripGoofishDomain(mapStr(peer, "userId"))
+	if !isValidPeerID(peerID, "") || myIDs[peerID] {
+		return nil
+	}
+	peerNick := firstNonEmpty(mapStr(peer, "fishNick"), mapStr(peer, "nick"))
+	if !isValidPeerNick(peerNick) {
+		peerNick = ""
+	}
+
 	return &NormalizedSession{
 		ConversationID: sessionID,
 		Role:           role,
-		PeerID:         mapStr(peer, "userId"),
-		PeerNick:       firstNonEmpty(mapStr(peer, "fishNick"), mapStr(peer, "nick")),
+		PeerID:         peerID,
+		PeerNick:       peerNick,
 		PeerAvatar:     mapStr(peer, "logo"),
 		ItemID:         itemID,
 		ItemTitle:      itemTitle,
@@ -345,21 +456,12 @@ func NormalizeMessage(raw map[string]any, myIDs map[string]bool, role, peerID st
 		text = mapStr(asMap(content["text"]), "text")
 	case CTImage:
 		msgType = "image"
-		pics := asSlice(asMap(content["image"])["pics"])
-		var urls []string
-		for i, p := range pics {
-			if pm := asMap(p); pm != nil {
-				if u := mapStr(pm, "url"); u != "" {
-					urls = append(urls, u)
-				}
-				if i == 0 {
-					payload["width"] = pm["width"]
-					payload["height"] = pm["height"]
-				}
-			}
-		}
-		payload["urls"] = urls
+		extractImagePayload(content, payload)
 		text = "[图片]"
+	case CTAudio:
+		msgType = "audio"
+		extractAudioPayload(content, payload)
+		text = "[语音]"
 	case CTVideo:
 		msgType = "video"
 		vid := asMap(content["video"])
@@ -426,7 +528,13 @@ func NormalizeMessage(raw map[string]any, myIDs map[string]bool, role, peerID st
 		msgType = "tip"
 		text = "[系统消息]"
 	default:
-		text = fmt.Sprintf("[暂不支持的消息类型 %d]", ct)
+		if content != nil && content["audio"] != nil {
+			msgType = "audio"
+			extractAudioPayload(content, payload)
+			text = "[语音]"
+		} else {
+			text = fmt.Sprintf("[暂不支持的消息类型 %d]", ct)
+		}
 	}
 
 	if args := asMap(raw["args"]); args != nil && orderNo == "" {
@@ -445,7 +553,7 @@ func NormalizeMessage(raw map[string]any, myIDs map[string]bool, role, peerID st
 	}
 
 	direction := "system"
-	if msgType == "text" || msgType == "image" || msgType == "video" {
+	if msgType == "text" || msgType == "image" || msgType == "video" || msgType == "audio" {
 		if isMe {
 			direction = "out"
 		} else {
@@ -511,7 +619,15 @@ func NormalizeIMPaasConversation(entry map[string]any, myUID string) *Normalized
 			peerID = pairSecond
 		}
 	}
-	if peerID == "" || peerID == "0" {
+	if !isValidPeerID(peerID, myClean) {
+		return nil
+	}
+
+	lastMsgRaw := asMap(uc["lastMessage"])
+	if lastMsgRaw == nil {
+		lastMsgRaw = asMap(entry["lastMessage"])
+	}
+	if uc["visible"] != nil && !asBool(uc["visible"]) && lastMsgRaw == nil {
 		return nil
 	}
 
@@ -557,10 +673,6 @@ func NormalizeIMPaasConversation(entry map[string]any, myUID string) *Normalized
 		SortIndex:      lastMS,
 	}
 
-	lastMsgRaw := asMap(uc["lastMessage"])
-	if lastMsgRaw == nil {
-		lastMsgRaw = asMap(entry["lastMessage"])
-	}
 	if lastMsgRaw != nil {
 		lastMsgNode := asMap(lastMsgRaw["message"])
 		if lastMsgNode == nil {
@@ -679,21 +791,12 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 				text = mapStr(asMap(effectiveContent["text"]), "text")
 			case CTImage:
 				msgType = "image"
-				pics := asSlice(asMap(effectiveContent["image"])["pics"])
-				var urls []string
-				for i, p := range pics {
-					if pm := asMap(p); pm != nil {
-						if u := mapStr(pm, "url"); u != "" {
-							urls = append(urls, u)
-						}
-						if i == 0 {
-							payload["width"] = pm["width"]
-							payload["height"] = pm["height"]
-						}
-					}
-				}
-				payload["urls"] = urls
+				extractImagePayload(effectiveContent, payload)
 				text = "[图片]"
+			case CTAudio:
+				msgType = "audio"
+				extractAudioPayload(effectiveContent, payload)
+				text = "[语音]"
 			case CTVideo:
 				msgType = "video"
 				vid := asMap(effectiveContent["video"])
@@ -760,7 +863,11 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 				msgType = "tip"
 				text = "[系统消息]"
 			default:
-				if summary := StripHTML(mapStr(asMap(effectiveContent["lite"]), "summary")); summary != "" {
+				if effectiveContent["audio"] != nil {
+					msgType = "audio"
+					extractAudioPayload(effectiveContent, payload)
+					text = "[语音]"
+				} else if summary := StripHTML(mapStr(asMap(effectiveContent["lite"]), "summary")); summary != "" {
 					msgType = "card"
 					text = summary
 				}
@@ -827,7 +934,7 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 	}
 
 	direction := "system"
-	if msgType == "text" || msgType == "image" || msgType == "video" {
+	if msgType == "text" || msgType == "image" || msgType == "video" || msgType == "audio" {
 		if isMe {
 			direction = "out"
 		} else {
@@ -1124,6 +1231,7 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 		}
 
 		msgType := "text"
+		payload := make(map[string]any)
 		extraTexts := []string{mapStr(bizTag, "taskName"), mapStr(extJSON, "taskName")}
 		payload3 := asMap(asMap(message["6"])["3"])
 		for _, blobKey := range []string{"5", "1", "2"} {
@@ -1161,8 +1269,15 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 				}
 			case CTImage:
 				msgType = "image"
+				extractImagePayload(contentNode, payload)
 				if text == "" {
 					text = "[图片]"
+				}
+			case CTAudio:
+				msgType = "audio"
+				extractAudioPayload(contentNode, payload)
+				if text == "" {
+					text = "[语音]"
 				}
 			case CTVideo:
 				msgType = "video"
@@ -1173,6 +1288,14 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 				msgType = "card"
 			case CTTip, CTEmptySystem:
 				msgType = "tip"
+			default:
+				if contentNode["audio"] != nil {
+					msgType = "audio"
+					extractAudioPayload(contentNode, payload)
+					if text == "" {
+						text = "[语音]"
+					}
+				}
 			}
 			walked := walkPayloadMetadata(decoded)
 			if walked.orderID != "" && orderID == "" {
@@ -1212,6 +1335,10 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 			}
 		}
 		if text != "" && senderID != "" && cid != "" {
+			var outPayload map[string]any
+			if len(payload) > 0 {
+				outPayload = payload
+			}
 			return &LiveChatEvent{
 				ExternalID:     externalID,
 				ConversationID: cid,
@@ -1221,6 +1348,7 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 				ItemID:         itemID,
 				Content:        text,
 				MsgType:        msgType,
+				Payload:        outPayload,
 				OrderID:        orderID,
 				IsPaidEvent:    isPaid,
 				AmountCNY:      amountCNY,
@@ -1367,27 +1495,103 @@ func BackfillOrderConversationID(ctx context.Context, store *db.Store, accountDB
 }
 
 // UpsertChatMessage persists a NormalizedMessage to messages (deduplicated by external_id).
+// Existing rows with msg_type IN ('unknown', 'tip') or empty payload_json are upgraded while
+// preserving any cached transcript in payload_json.
 func UpsertChatMessage(ctx context.Context, store *db.Store, accountDBID int64, m NormalizedMessage, source string) (inserted bool, err error) {
 	if store == nil || store.DB == nil || m.ExternalID == "" {
 		return false, nil
 	}
-	payloadBytes, _ := json.Marshal(m.Payload)
+
+	var existingID int64
+	var existingPayload string
+	existed := store.DB.QueryRowContext(ctx, `
+		SELECT id, COALESCE(payload_json, '') FROM messages WHERE account_id = ? AND external_id = ?
+	`, accountDBID, m.ExternalID).Scan(&existingID, &existingPayload) == nil && existingID > 0
+
+	payloadMap := make(map[string]any, len(m.Payload)+1)
+	for k, v := range m.Payload {
+		payloadMap[k] = v
+	}
+	if existed && strings.TrimSpace(existingPayload) != "" && strings.TrimSpace(asString(payloadMap["transcript"])) == "" {
+		if prevMap := parseJSONMap(existingPayload); prevMap != nil {
+			if prevTranscript := strings.TrimSpace(asString(prevMap["transcript"])); prevTranscript != "" {
+				payloadMap["transcript"] = prevTranscript
+			}
+		}
+	}
+	payloadBytes, _ := json.Marshal(payloadMap)
+	if len(payloadBytes) == 0 {
+		payloadBytes = []byte("{}")
+	}
+
 	created := db.NowUTC()
 	if m.CreatedAt != nil {
 		created = *m.CreatedAt
 	}
 	res, err := store.DB.ExecContext(ctx, `
-		INSERT OR IGNORE INTO messages
+		INSERT INTO messages
 		(account_id, external_id, conversation_id, sender_id, buyer_name, item_id, direction, content,
 		 handled, created_at, msg_type, source, payload_json, sender_nick, platform_version)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(account_id, external_id) DO UPDATE SET
+			direction = excluded.direction,
+			msg_type = excluded.msg_type,
+			content = CASE WHEN excluded.content != '' THEN excluded.content ELSE messages.content END,
+			payload_json = CASE WHEN TRIM(COALESCE(excluded.payload_json, '')) NOT IN ('', '{}') THEN excluded.payload_json ELSE messages.payload_json END
+		WHERE messages.msg_type IN ('unknown', 'tip') OR TRIM(COALESCE(messages.payload_json, '')) IN ('', '{}')
 	`, accountDBID, m.ExternalID, m.SessionID, m.SenderID, m.SenderNick, m.ItemID, m.Direction, m.Content,
 		db.FormatUTCTime(created), m.Type, firstNonEmpty(source, "sync"), string(payloadBytes), m.SenderNick, m.Version)
 	if err != nil {
 		return false, err
 	}
 	affected, _ := res.RowsAffected()
-	return affected > 0, nil
+	return !existed && affected > 0, nil
+}
+
+// RepairPollutedChatData cleans invalid/ghost conversations, polluted nicknames,
+// and performs a one-time per-account avatar reset so previously inverted isOwner avatars re-fetch cleanly.
+func RepairPollutedChatData(ctx context.Context, store *db.Store, accountDBID int64, myUID, myNick string) {
+	if store == nil || store.DB == nil || accountDBID <= 0 {
+		return
+	}
+	myUID = stripGoofishDomain(myUID)
+	myNick = strings.TrimSpace(myNick)
+
+	if myUID != "" {
+		_, _ = store.DB.ExecContext(ctx, `
+			DELETE FROM chat_conversations
+			WHERE account_id = ?
+			  AND (TRIM(COALESCE(buyer_id, '')) IN ('', '0', '-1') OR buyer_id LIKE '-%' OR buyer_id = ?)
+		`, accountDBID, myUID)
+	} else {
+		_, _ = store.DB.ExecContext(ctx, `
+			DELETE FROM chat_conversations
+			WHERE account_id = ?
+			  AND (TRIM(COALESCE(buyer_id, '')) IN ('', '0', '-1') OR buyer_id LIKE '-%')
+		`, accountDBID)
+	}
+
+	if myNick != "" {
+		_, _ = store.DB.ExecContext(ctx, `
+			UPDATE chat_conversations
+			SET buyer_nick = ''
+			WHERE account_id = ?
+			  AND (buyer_nick = ? OR buyer_nick LIKE '%你有一条新消息%' OR buyer_nick LIKE '%交易成功%' OR buyer_nick LIKE '%自动捐出%')
+		`, accountDBID, myNick)
+	} else {
+		_, _ = store.DB.ExecContext(ctx, `
+			UPDATE chat_conversations
+			SET buyer_nick = ''
+			WHERE account_id = ?
+			  AND (buyer_nick LIKE '%你有一条新消息%' OR buyer_nick LIKE '%交易成功%' OR buyer_nick LIKE '%自动捐出%')
+		`, accountDBID)
+	}
+
+	fixKey := fmt.Sprintf("chat_avatar_fix_v213_%d", accountDBID)
+	if val, found, _ := store.GetSetting(ctx, fixKey, ""); !found || val != "1" {
+		_, _ = store.DB.ExecContext(ctx, `UPDATE chat_conversations SET buyer_avatar = '' WHERE account_id = ?`, accountDBID)
+		_ = store.SetSetting(ctx, fixKey, "1")
+	}
 }
 
 // BackfillConversationLastMessage fills empty chat_conversations.last_message / last_message_at / last_message_direction
@@ -1454,8 +1658,8 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 		return convsTotal, msgsImported, syncErr
 	}
 
-	var acctID, cookie string
-	if qErr := store.DB.QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accountDBID).Scan(&acctID, &cookie); qErr != nil {
+	var acctID, acctNickname, cookie string
+	if qErr := store.DB.QueryRowContext(ctx, `SELECT account_id, nickname, cookie FROM accounts WHERE id = ?`, accountDBID).Scan(&acctID, &acctNickname, &cookie); qErr != nil {
 		return markFailed(fmt.Errorf("加载账号失败: %w", qErr))
 	}
 	if strings.TrimSpace(cookie) == "" {
@@ -1467,6 +1671,14 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 		}
 	}
 
+	myUID := firstNonEmpty(ExtractAccountID(cookie), acctID)
+	myIDs := map[string]bool{myUID: true}
+	if acctID != "" {
+		myIDs[acctID] = true
+	}
+
+	RepairPollutedChatData(ctx, store, accountDBID, myUID, acctNickname)
+
 	var mtopOpts *MTOPOptions
 	if connMgr != nil && connMgr.MTOPOpts != nil {
 		mtopOpts = cloneMTOPOptions(connMgr.MTOPOpts, MakeCookieUpdater(store, accountDBID))
@@ -1474,30 +1686,25 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 		mtopOpts = &MTOPOptions{OnCookieUpdate: MakeCookieUpdater(store, accountDBID)}
 	}
 
-	// Snapshot existing conversation versions/timestamps/message_counts/nicks before upserting.
+	// Snapshot existing conversation versions/timestamps/message_counts/nicks/avatars before upserting.
 	type prevConvInfo struct {
 		version      int64
 		sortIndex    int64
 		messageCount int
 		buyerNick    string
+		buyerAvatar  string
 	}
 	prevMap := make(map[string]prevConvInfo)
-	if pRows, pErr := store.DB.QueryContext(ctx, `SELECT conversation_id, platform_version, sort_index, message_count, buyer_nick FROM chat_conversations WHERE account_id = ?`, accountDBID); pErr == nil {
+	if pRows, pErr := store.DB.QueryContext(ctx, `SELECT conversation_id, platform_version, sort_index, message_count, buyer_nick, buyer_avatar FROM chat_conversations WHERE account_id = ?`, accountDBID); pErr == nil {
 		for pRows.Next() {
-			var cid, bnick string
+			var cid, bnick, bavatar string
 			var ver, sortIdx int64
 			var mCnt int
-			if pRows.Scan(&cid, &ver, &sortIdx, &mCnt, &bnick) == nil {
-				prevMap[cid] = prevConvInfo{version: ver, sortIndex: sortIdx, messageCount: mCnt, buyerNick: bnick}
+			if pRows.Scan(&cid, &ver, &sortIdx, &mCnt, &bnick, &bavatar) == nil {
+				prevMap[cid] = prevConvInfo{version: ver, sortIndex: sortIdx, messageCount: mCnt, buyerNick: bnick, buyerAvatar: bavatar}
 			}
 		}
 		_ = pRows.Close()
-	}
-
-	myUID := firstNonEmpty(ExtractAccountID(cookie), acctID)
-	myIDs := map[string]bool{myUID: true}
-	if acctID != "" {
-		myIDs[acctID] = true
 	}
 
 	maxConvPages := 1
@@ -1534,13 +1741,19 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 			}
 			usedLWP = true
 
-			// Enrich up to 15 sessions missing PeerNick via MTOP FetchIMUserInfo.
+			// Enrich up to 25 sessions missing PeerNick or PeerAvatar via MTOP FetchIMUserInfo.
 			enriched := 0
 			for i := range sessions {
-				if enriched >= 15 {
+				if enriched >= 25 {
 					break
 				}
-				if sessions[i].PeerNick != "" || prevMap[sessions[i].ConversationID].buyerNick != "" {
+				if acctNickname != "" && strings.EqualFold(strings.TrimSpace(sessions[i].PeerNick), strings.TrimSpace(acctNickname)) {
+					sessions[i].PeerNick = ""
+				}
+				prev := prevMap[sessions[i].ConversationID]
+				needNick := strings.TrimSpace(sessions[i].PeerNick) == "" && strings.TrimSpace(prev.buyerNick) == ""
+				needAvatar := strings.TrimSpace(sessions[i].PeerAvatar) == "" && strings.TrimSpace(prev.buyerAvatar) == ""
+				if !needNick && !needAvatar {
 					continue
 				}
 				if sessions[i].PeerID == "" {
@@ -1555,9 +1768,9 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 				}
 				enriched++
 				infoCtx, infoCancel := context.WithTimeout(cctx, 4*time.Second)
-				nick, avatar := FetchIMUserInfo(infoCtx, cookie, sessions[i].ConversationID, sessions[i].PeerID, sessions[i].Role != "buyer", mtopOpts)
+				nick, avatar := FetchIMUserInfo(infoCtx, cookie, sessions[i].ConversationID, sessions[i].PeerID, false, mtopOpts)
 				infoCancel()
-				if nick != "" {
+				if nick != "" && isValidPeerNick(nick) && (acctNickname == "" || !strings.EqualFold(strings.TrimSpace(nick), strings.TrimSpace(acctNickname))) {
 					sessions[i].PeerNick = nick
 				}
 				if avatar != "" {
@@ -1620,7 +1833,7 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 							if nm.OrderNo != "" && discoveredOrderNo == "" {
 								discoveredOrderNo = nm.OrderNo
 							}
-							if discoveredPeerNick == "" && nm.SenderID == sess.PeerID && isValidPeerNick(nm.SenderNick) {
+							if discoveredPeerNick == "" && nm.SenderID == sess.PeerID && isValidPeerNick(nm.SenderNick) && (acctNickname == "" || !strings.EqualFold(strings.TrimSpace(nm.SenderNick), strings.TrimSpace(acctNickname))) {
 								discoveredPeerNick = nm.SenderNick
 							}
 							if ins, _ := UpsertChatMessage(cctx, store, accountDBID, *nm, mode); ins {
@@ -1916,7 +2129,7 @@ func parseJSONMap(v any) map[string]any {
 		return nil
 	}
 	var out map[string]any
-	if err := json.Unmarshal([]byte(s), &out); err != nil {
+	if err := UnmarshalJSONPreserveInts([]byte(s), &out); err != nil {
 		return nil
 	}
 	return out
@@ -1979,7 +2192,7 @@ func decodeStringPayload(raw string) map[string]any {
 	}
 	if decoded, err := base64.StdEncoding.DecodeString(padded); err == nil {
 		var m map[string]any
-		if err := json.Unmarshal(decoded, &m); err == nil && m != nil {
+		if err := UnmarshalJSONPreserveInts(decoded, &m); err == nil && m != nil {
 			return decodePackageEntry(m)
 		}
 	}
@@ -2121,11 +2334,23 @@ func parseEventAmount(v any, inCent bool) (float64, bool) {
 	}
 	var f float64
 	switch x := v.(type) {
+	case json.Number:
+		var err error
+		f, err = x.Float64()
+		if err != nil {
+			return 0, false
+		}
 	case float64:
 		f = x
 	case int:
 		f = float64(x)
+	case int32:
+		f = float64(x)
 	case int64:
+		f = float64(x)
+	case uint32:
+		f = float64(x)
+	case uint64:
 		f = float64(x)
 	default:
 		s := strings.TrimSpace(strings.TrimLeft(asString(v), "¥￥"))

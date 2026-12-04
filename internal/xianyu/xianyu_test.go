@@ -563,3 +563,34 @@ func TestMarketPriceReferenceAndAmapSplit(t *testing.T) {
 		t.Fatalf("splitDistrict muni = (%q,%q,%q)", prov2, city2, area2)
 	}
 }
+
+func TestUnmarshalJSONPreserveIntsAndMTOPCall(t *testing.T) {
+	const wantOrderID = "3316615754123013598"
+	var m map[string]any
+	if err := UnmarshalJSONPreserveInts([]byte(`{"orderId":3316615754123013598,"count":42,"price":19.9}`), &m); err != nil {
+		t.Fatalf("UnmarshalJSONPreserveInts: %v", err)
+	}
+	if got := asString(m["orderId"]); got != wantOrderID {
+		t.Fatalf("asString(orderId) = %q, want %q", got, wantOrderID)
+	}
+	if got := asInt64(m["orderId"]); got != 3316615754123013598 {
+		t.Fatalf("asInt64(orderId) = %d, want 3316615754123013598", got)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ret":["SUCCESS::调用成功"],"data":{"orderId":3316615754123013598}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	res := MTOPCall(context.Background(), "unb=10001; _m_h5_tk=tok_1", "mtop.test.order", map[string]any{}, &MTOPOptions{
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if !res.Success {
+		t.Fatalf("MTOPCall failed: %+v", res)
+	}
+	if got := asString(res.InnerData()["orderId"]); got != wantOrderID {
+		t.Fatalf("MTOPCall orderId = %q, want %q", got, wantOrderID)
+	}
+}

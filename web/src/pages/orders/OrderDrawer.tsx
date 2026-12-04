@@ -7,6 +7,7 @@ import {
   PackageCheck,
   Scale,
   Send,
+  Star,
   Truck,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -27,13 +28,15 @@ import { EvidencePackDialog } from './EvidencePackDialog'
 
 export type OrderTab =
   | 'all'
+  | 'pending_pay'
   | 'pending_ship'
   | 'shipped'
+  | 'pending_rate'
   | 'refund'
   | 'completed'
   | 'closed'
 
-export type OrderStatusCategory = Exclude<OrderTab, 'all'> | 'pending_pay' | 'other'
+export type OrderStatusCategory = Exclude<OrderTab, 'all'> | 'other'
 
 export type StatusBadgeVariant =
   | 'default'
@@ -79,6 +82,9 @@ export function classifyOrderTab(status: string): OrderStatusCategory {
   ) {
     return 'pending_ship'
   }
+  if (['pending_rate', 'wait_rate', 'to_rate', '待评价'].includes(s)) {
+    return 'pending_rate'
+  }
   if (
     ['completed', 'success', 'finished', 'trade_success', 'done', '已完成', '交易成功'].includes(
       s
@@ -99,6 +105,16 @@ export function classifyOrderTab(status: string): OrderStatusCategory {
   return 'other'
 }
 
+export function classifyOrderForTab(
+  order: Pick<OrderRecord, 'status' | 'rated_at' | 'channel'>
+): OrderStatusCategory {
+  const s = (order.status || '').trim().toLowerCase()
+  if (['pending_rate', 'wait_rate', 'to_rate', '待评价'].includes(s)) {
+    return 'pending_rate'
+  }
+  return classifyOrderTab(order.status)
+}
+
 export function formatOrderStatusLabel(status: string): string {
   const s = (status || '').trim().toLowerCase()
   if (s === 'refunded' || s === '已退款') return '已退款'
@@ -110,16 +126,18 @@ export function formatOrderStatusLabel(status: string): string {
   }
   const tab = classifyOrderTab(status)
   switch (tab) {
+    case 'pending_pay':
+      return '待付款'
     case 'pending_ship':
       return '待发货'
     case 'shipped':
-      return '已发货'
+      return '待收货 / 已发货'
+    case 'pending_rate':
+      return '待评价'
     case 'completed':
       return '已完成'
     case 'closed':
       return '已关闭'
-    case 'pending_pay':
-      return '待付款'
     default:
       return status || '未知状态'
   }
@@ -132,6 +150,8 @@ export function getOrderStatusBadgeVariant(status: string): StatusBadgeVariant {
       return 'warning'
     case 'shipped':
       return 'info'
+    case 'pending_rate':
+      return 'warning'
     case 'completed':
       return 'success'
     case 'refund':
@@ -150,7 +170,7 @@ export function getFulfillmentStatusMeta(
 ): { label: string; variant: StatusBadgeVariant } {
   const fs = (order.fulfillment_status || 'pending').trim().toLowerCase()
   const tab = classifyOrderTab(order.status)
-  if (fs === 'pending' && (tab === 'shipped' || tab === 'completed')) {
+  if (fs === 'pending' && (tab === 'shipped' || tab === 'completed' || tab === 'pending_rate')) {
     return { label: '手动已发货', variant: 'secondary' }
   }
   if (fs === 'delivered' || fs === 'success') {
@@ -238,20 +258,36 @@ export function OrderDrawer({
     onError: (err) => toast.error(errorMessage(err, '标记发货失败')),
   })
 
+  const rateMutation = useMutation({
+    mutationFn: (id: number) => apiClient.rateOrder(id),
+    onSuccess: (res) => {
+      invalidateOrders()
+      toast.success(res.message || '已评价买家')
+    },
+    onError: (err) => toast.error(errorMessage(err, '评价买家失败')),
+  })
+
   const amount = order ? (order.amount_cny ?? order.amount ?? 0) : 0
   const channelKey = (order?.channel || 'xianyu').toLowerCase()
   const channelName = CHANNEL_LABEL[channelKey] ?? order?.channel ?? '闲鱼'
   const statusCategory = order ? classifyOrderTab(order.status) : 'other'
   const statusLower = (order?.status || '').trim().toLowerCase()
   const isShipped = statusCategory === 'shipped'
+  const isPendingRate = statusCategory === 'pending_rate'
   const isCompleted = statusCategory === 'completed'
   const isClosed = statusCategory === 'closed'
   const isRefunded = statusLower === 'refunded' || statusLower === '已退款'
   const isRefunding = statusCategory === 'refund'
   const isShipDisabled =
-    shipMutation.isPending || isShipped || isCompleted || isClosed || isRefunded
+    shipMutation.isPending || isShipped || isPendingRate || isCompleted || isClosed || isRefunded
   const isFulfillDisabled =
     fulfillMutation.isPending || isClosed || isRefunded
+  const canRate = Boolean(
+    order &&
+      (isCompleted || isPendingRate) &&
+      !order.rated_at &&
+      channelKey === 'xianyu'
+  )
   const fulfillmentMeta = order ? getFulfillmentStatusMeta(order) : null
   const canOpenChat = Boolean(
     order && (order.conversation_id || order.buyer_id) && onOpenChat
@@ -301,6 +337,15 @@ export function OrderDrawer({
                   订单时间线
                 </h4>
                 <div className="space-y-2 rounded-lg border p-3 text-xs">
+                  {order.order_created_at && (
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                        <Clock className="size-3.5" />
+                        下单时间
+                      </span>
+                      <span className="font-mono">{formatDateTime(order.order_created_at)}</span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                       <Clock className="size-3.5" />
@@ -315,6 +360,24 @@ export function OrderDrawer({
                     </span>
                     <span className="font-mono">{formatDateTime(order.shipped_at)}</span>
                   </div>
+                  {order.completed_at && (
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                        <CheckCircle2 className="size-3.5" />
+                        完成时间
+                      </span>
+                      <span className="font-mono">{formatDateTime(order.completed_at)}</span>
+                    </div>
+                  )}
+                  {order.rated_at && (
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                        <Star className="size-3.5" />
+                        评价时间
+                      </span>
+                      <span className="font-mono">{formatDateTime(order.rated_at)}</span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 text-muted-foreground">
                       <CheckCircle2 className="size-3.5" />
@@ -409,8 +472,20 @@ export function OrderDrawer({
                     }
                   >
                     <Truck className="size-3.5" />
-                    {isShipped || isCompleted ? '平台已发货' : '仅标记平台发货'}
+                    {isShipped || isCompleted || isPendingRate ? '平台已发货' : '仅标记平台发货'}
                   </Button>
+                  {canRate && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={rateMutation.isPending}
+                      onClick={() => rateMutation.mutate(order.id)}
+                    >
+                      <Star className="size-3.5" />
+                      {rateMutation.isPending ? '评价中…' : '评价买家'}
+                    </Button>
+                  )}
                   {canOpenChat && onOpenChat && (
                     <Button
                       type="button"

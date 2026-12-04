@@ -156,3 +156,188 @@ func TestUpsertSyncedOrder_PaidAtPersistenceAndRefundingStatus(t *testing.T) {
 		t.Fatalf("expected ListSellerOrders to hydrate missing PaidTime/ConversationID: called=%v orders=%+v", detailCalled, listRes.Orders)
 	}
 }
+
+func TestConfirmVirtualShipment_IdempotentAlreadyDelivered(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("api") {
+		case ConsignDummyAPI:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret":  []string{"ORDER_ALREADY_DELIVERY::订单已发货"},
+				"data": map[string]any{},
+			})
+		default:
+			t.Errorf("unexpected fallback API call: %s", r.URL.Query().Get("api"))
+			_ = json.NewEncoder(w).Encode(map[string]any{"ret": []string{"FAIL::unexpected"}})
+		}
+	}))
+	defer srv.Close()
+
+	res := ConfirmVirtualShipment(ctx, "unb=10001; _m_h5_tk=abc_1", "3316615754123013598", &MTOPOptions{
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if !res.Success {
+		t.Fatalf("expected idempotent success for ORDER_ALREADY_DELIVERY, got: %+v", res)
+	}
+	if res.Message != "订单已在平台发货（幂等跳过）" {
+		t.Fatalf("unexpected message: %q", res.Message)
+	}
+}
+
+func TestRepairRoundedOrderNumbers(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "10001", "unb=10001; _m_h5_tk=abc_1")
+	nowStr := db.FormatUTCTime(db.NowUTC())
+
+	// Seed chat_conversations with exact 19-digit order_no
+	_, err := store.DB.ExecContext(ctx, `
+		INSERT INTO chat_conversations (account_id, conversation_id, role, buyer_id, order_no, created_at, updated_at)
+		VALUES (?, 'conv-round-1', 'seller', 'buyer-1', '3316615754123013598', ?, ?)
+	`, accID, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert conv: %v", err)
+	}
+
+	// Seed orders with float64-rounded 19-digit order_no (3316615754123013632)
+	res, err := store.DB.ExecContext(ctx, `
+		INSERT INTO orders (account_id, order_no, buyer_id, conversation_id, amount, quantity, status, source, channel, is_history, created_at, updated_at)
+		VALUES (?, '3316615754123013632', 'buyer-1', 'conv-round-1', 15.0, 1, 'shipped', 'live', 'xianyu', 0, ?, ?)
+	`, accID, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert order: %v", err)
+	}
+	orderID, _ := res.LastInsertId()
+
+	// Seed failed fulfillment with ORDER_NOT_EXIST
+	_, err = store.DB.ExecContext(ctx, `
+		INSERT INTO fulfillments (order_id, status, mode, external_order_id, delivered_content, ship_confirmed, msg_sent, error, upstream_status, created_at, updated_at)
+		VALUES (?, 'failed', 'text', '', 'card-code', 0, 1, '平台确认发货失败: ORDER_NOT_EXIST', '', ?, ?)
+	`, orderID, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert fulfillment: %v", err)
+	}
+
+	RepairRoundedOrderNumbers(ctx, store)
+
+	var fixedOrderNo string
+	if err := store.DB.QueryRowContext(ctx, `SELECT order_no FROM orders WHERE id = ?`, orderID).Scan(&fixedOrderNo); err != nil {
+		t.Fatalf("query order: %v", err)
+	}
+	if fixedOrderNo != "3316615754123013598" {
+		t.Fatalf("expected repaired order_no 3316615754123013598, got %q", fixedOrderNo)
+	}
+
+	var fStatus, fErr string
+	var shipConf, msgSent bool
+	if err := store.DB.QueryRowContext(ctx, `SELECT status, ship_confirmed, msg_sent, error FROM fulfillments WHERE order_id = ?`, orderID).Scan(&fStatus, &shipConf, &msgSent, &fErr); err != nil {
+		t.Fatalf("query fulfillment: %v", err)
+	}
+	if fStatus != "delivered" || !shipConf || !msgSent || fErr != "" {
+		t.Fatalf("expected healed fulfillment delivered/ship=true/msg=true/err='', got status=%q ship=%v msg=%v err=%q", fStatus, shipConf, msgSent, fErr)
+	}
+}
+
+func TestSyncAccountSellerOrders_HydratesFromChatConversationsAndMarksHistory(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "10001", "unb=10001; _m_h5_tk=abc_1")
+	nowStr := db.FormatUTCTime(db.NowUTC())
+
+	// Seed seller conversation in local DB with exact order_no
+	_, err := store.DB.ExecContext(ctx, `
+		INSERT INTO chat_conversations (account_id, conversation_id, role, buyer_id, order_no, created_at, updated_at)
+		VALUES (?, 'conv-c2c-1', 'seller', 'buyer-c2c', '3316615754123013598', ?, ?)
+	`, accID, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert chat_conversations: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiName := r.URL.Query().Get("api")
+		_ = r.ParseForm()
+		dataStr := r.FormValue("data")
+		switch apiName {
+		case OrderListAPI:
+			var payload map[string]any
+			_ = json.Unmarshal([]byte(dataStr), &payload)
+			if oids, _ := payload["orderIds"].(string); oids != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ret": []string{"SUCCESS::ok"},
+					"data": map[string]any{
+						"module": map[string]any{
+							"items": []any{
+								map[string]any{
+									"orderId":    "3316615754123013598",
+									"statusText": "等待卖家发货",
+									"amount":     "29.9",
+									"itemTitle":  "测试虚拟卡密",
+									"seller":     true,
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+			// Simulate C2C personal seller returning empty merchant.sold.get without orderIds
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret":  []string{"SUCCESS::ok"},
+				"data": map[string]any{"module": map[string]any{"items": []any{}}},
+			})
+		case OrderDetailAPI:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret": []string{"SUCCESS::ok"},
+				"data": map[string]any{
+					"commonData": map[string]any{
+						"orderId":        "3316615754123013598",
+						"orderStatus":    "等待卖家发货",
+						"createTime":     "2026-12-01 10:00:00",
+						"paySuccessTime": "2026-12-01 10:01:00",
+						"sessionId":      "conv-c2c-1",
+						"seller":         true,
+					},
+					"buyerInfoVO": map[string]any{
+						"buyerId":  "buyer-c2c",
+						"userNick": "买家C2C",
+					},
+				},
+			})
+		case IMSessionSyncAPI:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret":  []string{"SUCCESS::ok"},
+				"data": map[string]any{"sessions": []any{}, "hasMore": false},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret":  []string{"SUCCESS::ok"},
+				"data": map[string]any{},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	fetched, inserted, candidates, err := SyncAccountSellerOrders(ctx, store, nil, nil, accID, true, &MTOPOptions{
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("SyncAccountSellerOrders: %v", err)
+	}
+	if fetched != 1 || inserted != 1 {
+		t.Fatalf("expected fetched=1 inserted=1, got fetched=%d inserted=%d", fetched, inserted)
+	}
+	if len(candidates) != 0 {
+		t.Fatalf("REDLINE VIOLATED: fullHistory sync returned %d autoFulfillCandidates, want 0", len(candidates))
+	}
+
+	var isHist bool
+	var src, convID, status string
+	if err := store.DB.QueryRowContext(ctx, `SELECT is_history, source, conversation_id, status FROM orders WHERE order_no = '3316615754123013598'`).Scan(&isHist, &src, &convID, &status); err != nil {
+		t.Fatalf("query hydrated order: %v", err)
+	}
+	if !isHist || src != "history" || convID != "conv-c2c-1" || status != "paid" {
+		t.Fatalf("unexpected hydrated order row: is_history=%v source=%q conv=%q status=%q", isHist, src, convID, status)
+	}
+}

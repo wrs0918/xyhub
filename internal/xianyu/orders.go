@@ -359,11 +359,12 @@ func FetchMerchantSoldPage(ctx context.Context, cookie, queryCode string, page, 
 		queryCode = "ALL"
 	}
 	payload := map[string]any{
-		"queryCode":   queryCode,
-		"pageNumber":  page,
-		"currentPage": page,
-		"rowsPerPage": pageSize,
-		"pageSize":    pageSize,
+		"queryCode":        queryCode,
+		"pageNumber":       page,
+		"currentPage":      page,
+		"rowsPerPage":      pageSize,
+		"pageSize":         pageSize,
+		"orderSearchParam": "{}",
 	}
 	if len(orderIDs) > 0 {
 		var clean []string
@@ -375,13 +376,34 @@ func FetchMerchantSoldPage(ctx context.Context, cookie, queryCode string, page, 
 		if len(clean) > 0 {
 			payload["orderIds"] = strings.Join(clean, ",")
 			payload["rowsPerPage"] = len(clean)
+		} else {
+			payload["orderIds"] = ""
+			payload["tabCode"] = strings.ToLower(queryCode)
 		}
 	} else {
+		payload["orderIds"] = ""
 		payload["tabCode"] = strings.ToLower(queryCode)
 	}
 
 	o := cloneMTOPOptions(opts, nil)
 	o.Version = "1.0"
+	if strings.TrimSpace(o.Origin) == "" {
+		o.Origin = "https://seller.goofish.com"
+	}
+	if strings.TrimSpace(o.Referer) == "" {
+		o.Referer = "https://seller.goofish.com/"
+	}
+	extraParams := make(map[string]string, len(o.ExtraParams)+2)
+	for k, v := range o.ExtraParams {
+		extraParams[k] = v
+	}
+	if _, ok := extraParams["valueType"]; !ok {
+		extraParams["valueType"] = "string"
+	}
+	if _, ok := extraParams["spm_cnt"]; !ok {
+		extraParams["spm_cnt"] = "a21107h.42826273.0.0"
+	}
+	o.ExtraParams = extraParams
 	res := MTOPCall(ctx, cookie, OrderListAPI, payload, o)
 	isRisk := res.RGV587 || res.RiskBlocked || res.RiskControl
 	if !res.Success {
@@ -957,6 +979,13 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 	return ord, ShouldTriggerAutoFulfill(ord), nil
 }
 
+func isAlreadyShippedError(errText string) bool {
+	up := strings.ToUpper(errText)
+	return strings.Contains(up, "ORDER_ALREADY_DELIVERY") ||
+		strings.Contains(errText, "已发货") ||
+		strings.Contains(errText, "无需重复发货")
+}
+
 // ConfirmVirtualShipment confirms virtual/no-logistics shipment via mtop.taobao.idle.logistic.consign.dummy.
 func ConfirmVirtualShipment(ctx context.Context, cookie, orderNo string, opts *MTOPOptions) *OrderActionResult {
 	clean := strings.TrimSpace(orderNo)
@@ -980,6 +1009,9 @@ func ConfirmVirtualShipment(ctx context.Context, cookie, orderNo string, opts *M
 		"picList":      []any{},
 		"newUnconsign": true,
 	}, &o)
+	if !res.Success && isAlreadyShippedError(res.Error) {
+		return &OrderActionResult{Success: true, Message: "订单已在平台发货（幂等跳过）", Raw: res}
+	}
 	if !res.Success && !res.SessionExpired && !res.RGV587 {
 		mRes := MTOPCall(ctx, currentCookie, MerchantConsignDummyAPI, map[string]any{
 			"orderId":      clean,
@@ -987,6 +1019,9 @@ func ConfirmVirtualShipment(ctx context.Context, cookie, orderNo string, opts *M
 			"picList":      "[]",
 			"newUnconsign": true,
 		}, &o)
+		if !mRes.Success && isAlreadyShippedError(mRes.Error) {
+			return &OrderActionResult{Success: true, Message: "订单已在平台发货（幂等跳过）", Raw: mRes}
+		}
 		if mRes.Success {
 			res = mRes
 		}
@@ -995,6 +1030,480 @@ func ConfirmVirtualShipment(ctx context.Context, cookie, orderNo string, opts *M
 		return &OrderActionResult{Success: true, Message: "免物流确认发货成功", Raw: res}
 	}
 	return &OrderActionResult{Success: false, Message: "确认发货失败：" + firstNonEmpty(res.Error, "未知错误"), Raw: res}
+}
+
+// RepairRoundedOrderNumbers fixes 19-digit order_no values corrupted by float64 JSON rounding
+// by cross-referencing exact order_no values persisted in chat_conversations, and heals
+// corresponding failed fulfillments whose error mentions ORDER_NOT_EXIST when already shipped.
+func RepairRoundedOrderNumbers(ctx context.Context, store *db.Store) {
+	if store == nil || store.DB == nil {
+		return
+	}
+	rows, err := store.DB.QueryContext(ctx, `
+		SELECT o.id, o.order_no, o.status, c.order_no
+		FROM orders o
+		JOIN chat_conversations c ON c.account_id = o.account_id AND c.conversation_id = o.conversation_id
+		WHERE TRIM(o.conversation_id) != ''
+		  AND LENGTH(o.order_no) >= 17
+		  AND LENGTH(c.order_no) >= 17
+		  AND o.order_no != c.order_no
+	`)
+	if err != nil {
+		return
+	}
+	type candidate struct {
+		orderID  int64
+		oOrderNo string
+		oStatus  string
+		cOrderNo string
+	}
+	var list []candidate
+	for rows.Next() {
+		var item candidate
+		if rows.Scan(&item.orderID, &item.oOrderNo, &item.oStatus, &item.cOrderNo) == nil {
+			list = append(list, item)
+		}
+	}
+	_ = rows.Close()
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	for _, item := range list {
+		realInt, parseErr := strconv.ParseInt(strings.TrimSpace(item.cOrderNo), 10, 64)
+		if parseErr != nil {
+			continue
+		}
+		if strconv.FormatInt(int64(float64(realInt)), 10) != strings.TrimSpace(item.oOrderNo) {
+			continue
+		}
+		var dup int
+		if qErr := store.DB.QueryRowContext(ctx, `SELECT 1 FROM orders WHERE order_no = ? LIMIT 1`, item.cOrderNo).Scan(&dup); qErr == nil && dup == 1 {
+			continue
+		}
+		if _, updErr := store.DB.ExecContext(ctx, `UPDATE orders SET order_no = ?, updated_at = ? WHERE id = ?`, item.cOrderNo, nowStr, item.orderID); updErr != nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(item.oStatus), "shipped") {
+			_, _ = store.DB.ExecContext(ctx, `
+				UPDATE fulfillments
+				SET status = 'delivered', ship_confirmed = 1, msg_sent = 1, error = '', updated_at = ?
+				WHERE order_id = ? AND status = 'failed' AND error LIKE '%ORDER_NOT_EXIST%'
+			`, nowStr, item.orderID)
+		}
+	}
+}
+
+// SyncAccountSellerOrders performs multi-tab, multi-page, and multi-source seller order
+// discovery & hydration for an account, strictly enforcing is_history / source="history"
+// redlines so historical/backfilled orders NEVER trigger auto-fulfillment.
+func SyncAccountSellerOrders(
+	ctx context.Context,
+	store *db.Store,
+	connMgr *ConnectionManager,
+	guard *RiskGuard,
+	accountDBID int64,
+	fullHistory bool,
+	opts *MTOPOptions,
+) (fetched int, inserted int, autoFulfillCandidates []*db.Order, err error) {
+	if store == nil || store.DB == nil {
+		return 0, 0, nil, fmt.Errorf("store is nil")
+	}
+
+	var cookie, accountKey string
+	if qErr := store.DB.QueryRowContext(ctx, `SELECT cookie, account_id FROM accounts WHERE id = ?`, accountDBID).Scan(&cookie, &accountKey); qErr != nil {
+		return 0, 0, nil, fmt.Errorf("account %d not found: %w", accountDBID, qErr)
+	}
+	if strings.TrimSpace(cookie) == "" {
+		return 0, 0, nil, fmt.Errorf("account %d has empty cookie", accountDBID)
+	}
+
+	currentCookie := cookie
+	dbCookieUpdater := MakeCookieUpdater(store, accountDBID)
+	mtopOpts := cloneMTOPOptions(opts, func(c context.Context, nc string) error {
+		currentCookie = nc
+		if dbCookieUpdater != nil {
+			_ = dbCookieUpdater(c, nc)
+		}
+		if opts != nil && opts.OnCookieUpdate != nil {
+			return opts.OnCookieUpdate(c, nc)
+		}
+		return nil
+	})
+
+	sellerUID := firstNonEmpty(strings.TrimSpace(accountKey), ExtractAccountID(currentCookie))
+	myIDs := make(map[string]bool)
+	if sellerUID != "" {
+		myIDs[sellerUID] = true
+	}
+	if extUID := ExtractAccountID(currentCookie); extUID != "" {
+		myIDs[extUID] = true
+	}
+
+	myItemIDs := make(map[string]bool)
+	var soldItemsCount int
+	if iRows, iErr := store.DB.QueryContext(ctx, `SELECT item_id, LOWER(status) FROM platform_items WHERE account_id = ?`, accountDBID); iErr == nil {
+		for iRows.Next() {
+			var iid, st string
+			if iRows.Scan(&iid, &st) == nil {
+				if cleanIID := strings.TrimSpace(iid); cleanIID != "" {
+					myItemIDs[cleanIID] = true
+				}
+				if st == "sold" {
+					soldItemsCount++
+				}
+			}
+		}
+		_ = iRows.Close()
+	}
+
+	var localOrdersCount int
+	_ = store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders WHERE account_id = ?`, accountDBID).Scan(&localOrdersCount)
+
+	// 1. Multi-tab FetchMerchantSoldPage
+	byOrderNo := make(map[string]OrderNode)
+	mergeIntoByOrderNo := func(nodes []OrderNode) {
+		for _, ord := range nodes {
+			if ord.OrderNo == "" || !ord.IsSeller {
+				continue
+			}
+			if existing, ok := byOrderNo[ord.OrderNo]; ok {
+				byOrderNo[ord.OrderNo] = mergeOrderNodes(existing, ord)
+			} else {
+				byOrderNo[ord.OrderNo] = ord
+			}
+		}
+	}
+
+	maxPages := 2
+	if fullHistory {
+		maxPages = 15
+	}
+	riskStopped := false
+	for page := 1; page <= maxPages; page++ {
+		if ctx.Err() != nil {
+			break
+		}
+		res := FetchMerchantSoldPage(ctx, currentCookie, "ALL", page, 20, nil, mtopOpts)
+		if !res.Success {
+			if res.RiskControl || res.SessionExpired {
+				riskStopped = true
+				if guard != nil && res.RiskControl {
+					guard.OpenCircuit(accountDBID)
+				}
+			}
+			break
+		}
+		mergeIntoByOrderNo(res.Orders)
+		if !res.HasMore {
+			break
+		}
+	}
+
+	if !riskStopped && ctx.Err() == nil {
+		for _, tab := range []string{"NOT_PAY", "NOT_SHIP", "SHIPPED", "NOT_RATE", "REFUND"} {
+			if ctx.Err() != nil {
+				break
+			}
+			res := FetchMerchantSoldPage(ctx, currentCookie, tab, 1, 20, nil, mtopOpts)
+			if !res.Success {
+				if res.RiskControl || res.SessionExpired {
+					riskStopped = true
+					if guard != nil && res.RiskControl {
+						guard.OpenCircuit(accountDBID)
+					}
+					break
+				}
+				continue
+			}
+			mergeIntoByOrderNo(res.Orders)
+		}
+	}
+
+	// 2. Multi-source C2C Seller Order Discovery
+	convMap := make(map[string]string)
+	addCandidate := func(orderNo, convID string) {
+		cleanNo := strings.TrimSpace(orderNo)
+		if len(cleanNo) < 10 || !isAllDigits(cleanNo) {
+			return
+		}
+		cleanCID := stripGoofishDomain(convID)
+		if prev, exists := convMap[cleanNo]; !exists || (prev == "" && cleanCID != "") {
+			convMap[cleanNo] = cleanCID
+		}
+	}
+	extractIDsFromText := func(text, convID string) {
+		if text == "" {
+			return
+		}
+		for _, pat := range orderIDPatterns {
+			for _, m := range pat.FindAllStringSubmatch(text, -1) {
+				if len(m) >= 2 && m[1] != "" {
+					addCandidate(m[1], convID)
+				}
+			}
+		}
+	}
+
+	// Source A: Local SQLite chat_conversations & messages
+	if cRows, cErr := store.DB.QueryContext(ctx, `
+		SELECT conversation_id, order_no FROM chat_conversations
+		WHERE account_id = ? AND role != 'buyer' AND TRIM(order_no) != ''
+	`, accountDBID); cErr == nil {
+		for cRows.Next() {
+			var cid, ono string
+			if cRows.Scan(&cid, &ono) == nil {
+				addCandidate(ono, cid)
+			}
+		}
+		_ = cRows.Close()
+	}
+	if mRows, mErr := store.DB.QueryContext(ctx, `
+		SELECT m.conversation_id, m.payload_json, m.content
+		FROM messages m
+		JOIN chat_conversations c ON c.account_id = m.account_id AND c.conversation_id = m.conversation_id
+		WHERE m.account_id = ? AND c.role != 'buyer'
+		ORDER BY m.id DESC
+		LIMIT 2000
+	`, accountDBID); mErr == nil {
+		for mRows.Next() {
+			var cid, payloadJSON, content string
+			if mRows.Scan(&cid, &payloadJSON, &content) == nil {
+				extractIDsFromText(payloadJSON, cid)
+				extractIDsFromText(content, cid)
+			}
+		}
+		_ = mRows.Close()
+	}
+
+	// Source B: LWP IMPaas via connMgr.WithClient (when fullHistory or local orders < sold platform_items)
+	if connMgr != nil && ctx.Err() == nil && (fullHistory || localOrdersCount < soldItemsCount) {
+		_ = connMgr.WithClient(ctx, accountDBID, func(cctx context.Context, cli *XianyuLive) error {
+			cursor := MaxSafeJSTimestamp
+			seenCID := make(map[string]bool)
+			var missingOrderCIDs []string
+			for page := 0; page < 6; page++ {
+				if cctx.Err() != nil {
+					break
+				}
+				convs, nextCursor, hasMore, lErr := cli.ListConversationsPagination(cctx, cursor, 50)
+				if lErr != nil || len(convs) == 0 {
+					break
+				}
+				for _, raw := range convs {
+					norm := NormalizeIMPaasConversation(raw, sellerUID)
+					if norm == nil || norm.ConversationID == "" || seenCID[norm.ConversationID] {
+						continue
+					}
+					seenCID[norm.ConversationID] = true
+					isSellerConv := norm.Role != "buyer" || (norm.ItemID != "" && myItemIDs[norm.ItemID])
+					if !isSellerConv {
+						continue
+					}
+					if norm.OrderNo != "" {
+						addCandidate(norm.OrderNo, norm.ConversationID)
+					} else if len(missingOrderCIDs) < 40 {
+						missingOrderCIDs = append(missingOrderCIDs, norm.ConversationID)
+					}
+				}
+				if !hasMore || nextCursor <= 0 || nextCursor == cursor {
+					break
+				}
+				cursor = nextCursor
+			}
+
+			nowStr := db.FormatUTCTime(db.NowUTC())
+			for idx, cid := range missingOrderCIDs {
+				if cctx.Err() != nil {
+					break
+				}
+				if idx > 0 {
+					select {
+					case <-cctx.Done():
+						return cctx.Err()
+					case <-time.After(120 * time.Millisecond):
+					}
+				}
+				models, _, _, mErr := cli.ListUserMessages(cctx, cid, MaxSafeJSTimestamp, 30)
+				if mErr != nil {
+					continue
+				}
+				var foundOrderNo string
+				for _, rawUM := range models {
+					if nm := NormalizeIMPaasMessage(rawUM, sellerUID); nm != nil && nm.OrderNo != "" {
+						addCandidate(nm.OrderNo, cid)
+						if foundOrderNo == "" {
+							foundOrderNo = nm.OrderNo
+						}
+					}
+				}
+				if foundOrderNo != "" {
+					_, _ = store.DB.ExecContext(cctx, `
+						UPDATE chat_conversations
+						SET order_no = ?, updated_at = ?
+						WHERE account_id = ? AND conversation_id = ? AND TRIM(COALESCE(order_no, '')) = ''
+					`, foundOrderNo, nowStr, accountDBID, cid)
+				}
+			}
+			return nil
+		})
+	}
+
+	// Source C: Legacy MTOP pc.session.sync v3.0 + pc.message.sync v1.0
+	if !riskStopped && ctx.Err() == nil {
+		sessMaxPages := 1
+		msgMaxPages := 1
+		if fullHistory {
+			sessMaxPages = 12
+			msgMaxPages = 2
+		}
+		var sortIndex int64
+		var lastSessID string
+		seenSess := make(map[string]bool)
+		for sp := 0; sp < sessMaxPages; sp++ {
+			if ctx.Err() != nil {
+				break
+			}
+			sRes := FetchSessionsPage(ctx, currentCookie, myIDs, 30, sortIndex, lastSessID, mtopOpts)
+			if !sRes.Success {
+				if sRes.RiskBlocked || sRes.SessionExpired {
+					riskStopped = true
+				}
+				break
+			}
+			for _, sess := range sRes.Items {
+				if sess.ConversationID == "" || seenSess[sess.ConversationID] {
+					continue
+				}
+				seenSess[sess.ConversationID] = true
+				isSellerSess := sess.Role == "seller" || (sess.ItemID != "" && myItemIDs[sess.ItemID])
+				if !isSellerSess {
+					continue
+				}
+				if sess.OrderNo != "" {
+					addCandidate(sess.OrderNo, sess.ConversationID)
+				}
+				var msgVer int64
+				for mp := 0; mp < msgMaxPages; mp++ {
+					if ctx.Err() != nil {
+						break
+					}
+					mRes := FetchMessagesPage(ctx, currentCookie, sess.ConversationID, myIDs, sess.Role, sess.PeerID, 50, msgVer, mtopOpts)
+					if !mRes.Success {
+						if mRes.RiskBlocked || mRes.SessionExpired {
+							riskStopped = true
+						}
+						break
+					}
+					for _, msg := range mRes.Items {
+						if msg.OrderNo != "" {
+							addCandidate(msg.OrderNo, sess.ConversationID)
+						}
+						if len(msg.Payload) > 0 {
+							if pb, jErr := json.Marshal(msg.Payload); jErr == nil {
+								extractIDsFromText(string(pb), sess.ConversationID)
+							}
+						}
+						extractIDsFromText(msg.Content, sess.ConversationID)
+					}
+					if !mRes.HasMore || mRes.NextVersion <= 0 || mRes.NextVersion == msgVer {
+						break
+					}
+					msgVer = mRes.NextVersion
+				}
+				if riskStopped {
+					break
+				}
+			}
+			if riskStopped || !sRes.HasMore || sRes.NextSortIndex <= 0 || (sRes.NextSortIndex == sortIndex && sRes.NextSessionID == lastSessID) {
+				break
+			}
+			sortIndex = sRes.NextSortIndex
+			lastSessID = sRes.NextSessionID
+		}
+	}
+
+	// 3. Filter candidate IDs and batch-hydrate via HydrateOrdersByIDs
+	terminalInDB := make(map[string]bool)
+	if !fullHistory {
+		if tRows, tErr := store.DB.QueryContext(ctx, `
+			SELECT order_no FROM orders
+			WHERE account_id = ? AND LOWER(status) IN ('completed', 'closed', 'refunded')
+		`, accountDBID); tErr == nil {
+			for tRows.Next() {
+				var ono string
+				if tRows.Scan(&ono) == nil && ono != "" {
+					terminalInDB[ono] = true
+				}
+			}
+			_ = tRows.Close()
+		}
+	}
+
+	var candidates []string
+	for ono := range convMap {
+		if _, already := byOrderNo[ono]; already {
+			continue
+		}
+		if !fullHistory && terminalInDB[ono] {
+			continue
+		}
+		candidates = append(candidates, ono)
+	}
+
+	if len(candidates) > 0 && !riskStopped && ctx.Err() == nil {
+		hydRes := HydrateOrdersByIDs(ctx, currentCookie, candidates, convMap, true, mtopOpts)
+		if hydRes != nil {
+			if hydRes.RiskControl && guard != nil {
+				guard.OpenCircuit(accountDBID)
+			}
+			mergeIntoByOrderNo(hydRes.Orders)
+		}
+	}
+
+	// 4. Upsert each OrderNode with strict history redline
+	existingNos := make(map[string]bool)
+	if eRows, eErr := store.DB.QueryContext(ctx, `SELECT order_no FROM orders WHERE account_id = ?`, accountDBID); eErr == nil {
+		for eRows.Next() {
+			var ono string
+			if eRows.Scan(&ono) == nil && ono != "" {
+				existingNos[ono] = true
+			}
+		}
+		_ = eRows.Close()
+	}
+
+	source := "live"
+	if fullHistory {
+		source = "history"
+	}
+
+	for _, node := range byOrderNo {
+		if !node.IsSeller || node.OrderNo == "" {
+			continue
+		}
+		if node.ConversationID == "" {
+			if cid := convMap[node.OrderNo]; cid != "" {
+				node.ConversationID = cid
+			}
+		}
+		paidAt := ParseOrderTime(node.PaidTime)
+		orderIsHistory := fullHistory || !node.CanShip || (paidAt != nil && time.Since(*paidAt) > 24*time.Hour)
+		wasExisting := existingNos[node.OrderNo]
+
+		ord, _, uErr := UpsertSyncedOrder(ctx, store, accountDBID, node, source, orderIsHistory)
+		if uErr != nil || ord == nil {
+			continue
+		}
+		fetched++
+		if !wasExisting {
+			inserted++
+			existingNos[node.OrderNo] = true
+		}
+		if !orderIsHistory && ord.Status == "paid" && ShouldTriggerAutoFulfill(ord) {
+			autoFulfillCandidates = append(autoFulfillCandidates, ord)
+		}
+	}
+
+	return fetched, inserted, autoFulfillCandidates, nil
 }
 
 // RateOrder submits seller rating for a completed order:

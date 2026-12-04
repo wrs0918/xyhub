@@ -16,6 +16,18 @@ import (
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
+func parsePayloadJSON(raw string) map[string]any {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "{}" || s == "null" {
+		return map[string]any{}
+	}
+	var m map[string]any
+	if err := xianyu.UnmarshalJSONPreserveInts([]byte(s), &m); err != nil || m == nil {
+		return map[string]any{}
+	}
+	return m
+}
+
 func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	accID := parseQueryInt64Ptr(r, "account_id")
@@ -37,11 +49,14 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	if convID != "" {
 		conds = append(conds, "conversation_id = ?")
 		args = append(args, convID)
+	} else {
+		conds = append(conds, "(TRIM(COALESCE(last_message, '')) != '' OR message_count > 0 OR TRIM(COALESCE(order_no, '')) != '')")
 	}
 	args = append(args, limit)
 
 	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT id, account_id, conversation_id, sender_id, content, direction, handled, created_at
+		SELECT id, account_id, conversation_id, sender_id, content, direction, handled, created_at,
+		       COALESCE(msg_type, 'text'), COALESCE(payload_json, '{}'), COALESCE(source, '')
 		FROM messages
 		WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY id DESC
@@ -54,19 +69,25 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	type msgDTO struct {
-		ID             int64  `json:"id"`
-		AccountID      int64  `json:"account_id"`
-		ConversationID string `json:"conversation_id"`
-		SenderID       string `json:"sender_id"`
-		Content        string `json:"content"`
-		Direction      string `json:"direction"`
-		Handled        bool   `json:"handled"`
-		CreatedAt      string `json:"created_at"`
+		ID             int64          `json:"id"`
+		AccountID      int64          `json:"account_id"`
+		ConversationID string         `json:"conversation_id"`
+		SenderID       string         `json:"sender_id"`
+		Content        string         `json:"content"`
+		Direction      string         `json:"direction"`
+		MsgType        string         `json:"msg_type"`
+		Payload        map[string]any `json:"payload"`
+		Auto           bool           `json:"auto"`
+		Handled        bool           `json:"handled"`
+		CreatedAt      string         `json:"created_at"`
 	}
 	out := []msgDTO{}
 	for rows.Next() {
 		var m msgDTO
-		if rows.Scan(&m.ID, &m.AccountID, &m.ConversationID, &m.SenderID, &m.Content, &m.Direction, &m.Handled, &m.CreatedAt) == nil {
+		var payloadJSON, source string
+		if rows.Scan(&m.ID, &m.AccountID, &m.ConversationID, &m.SenderID, &m.Content, &m.Direction, &m.Handled, &m.CreatedAt, &m.MsgType, &payloadJSON, &source) == nil {
+			m.Payload = parsePayloadJSON(payloadJSON)
+			m.Auto = source == "auto"
 			out = append(out, m)
 		}
 	}
@@ -221,6 +242,8 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	if convID != "" {
 		conds = append(conds, "conversation_id = ?")
 		args = append(args, convID)
+	} else {
+		conds = append(conds, "(TRIM(COALESCE(last_message, '')) != '' OR message_count > 0 OR TRIM(COALESCE(order_no, '')) != '')")
 	}
 	if unreadOnly != nil && *unreadOnly {
 		conds = append(conds, "unread_count > 0")
@@ -501,7 +524,7 @@ func (s *Server) handleOpenConversation(w http.ResponseWriter, r *http.Request) 
 						mtopOpts = &xianyu.MTOPOptions{OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID)}
 					}
 					infoCtx, infoCancel := context.WithTimeout(ctx, 4*time.Second)
-					nick, avatar := xianyu.FetchIMUserInfo(infoCtx, cookie, convID, buyerID, true, mtopOpts)
+					nick, avatar := xianyu.FetchIMUserInfo(infoCtx, cookie, convID, buyerID, false, mtopOpts)
 					infoCancel()
 					if nick != "" || avatar != "" {
 						nowStr := db.FormatUTCTime(db.NowUTC())
@@ -555,9 +578,10 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 
 	if beforeID == nil {
 		forceSync := strings.TrimSpace(r.URL.Query().Get("sync")) == "1"
-		var localCount int
+		var localCount, tipAudioCount int
 		_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?`, accID, convID).Scan(&localCount)
-		if forceSync || localCount == 0 {
+		_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ? AND content = '[语音]' AND msg_type = 'tip'`, accID, convID).Scan(&tipAudioCount)
+		if forceSync || localCount == 0 || tipAudioCount > 0 {
 			s.lazySyncConversationMessages(ctx, accID, convID, buyerID, "")
 			if updatedDTO, _, _, _, _, lErr := s.lookupConversation(ctx, strconv.FormatInt(convDBID, 10)); lErr == nil {
 				convDTO = updatedDTO
@@ -574,7 +598,8 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 	args = append(args, limit+1)
 
 	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT id, account_id, conversation_id, sender_id, sender_nick, direction, content, msg_type, created_at
+		SELECT id, account_id, conversation_id, sender_id, sender_nick, direction, content, msg_type,
+		       COALESCE(payload_json, '{}'), COALESCE(source, ''), created_at
 		FROM messages
 		WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY created_at DESC, id DESC
@@ -592,9 +617,10 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 			id, aID                   int64
 			cID, senderID, senderNick string
 			dir, content, msgType     string
+			payloadJSON, source       string
 			createdAt                 string
 		)
-		if rows.Scan(&id, &aID, &cID, &senderID, &senderNick, &dir, &content, &msgType, &createdAt) == nil {
+		if rows.Scan(&id, &aID, &cID, &senderID, &senderNick, &dir, &content, &msgType, &payloadJSON, &source, &createdAt) == nil {
 			items = append(items, map[string]any{
 				"id":              id,
 				"account_id":      aID,
@@ -605,6 +631,8 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 				"direction":       dir,
 				"content":         content,
 				"msg_type":        msgType,
+				"payload":         parsePayloadJSON(payloadJSON),
+				"auto":            source == "auto",
 				"created_at":      createdAt,
 			})
 		}
@@ -925,7 +953,7 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		msgType = "text"
 	}
 	direction := "system"
-	if msgType == "text" || msgType == "image" || msgType == "video" {
+	if msgType == "text" || msgType == "image" || msgType == "video" || msgType == "audio" {
 		if isMe {
 			direction = "out"
 		} else {
@@ -954,6 +982,7 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		Direction:  direction,
 		Content:    ev.Content,
 		Type:       msgType,
+		Payload:    ev.Payload,
 		CreatedAt:  &nowUTC,
 	}, "live")
 

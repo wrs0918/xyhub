@@ -512,17 +512,8 @@ func (s *Server) handleStartAccountHistorySync(w http.ResponseWriter, r *http.Re
 		}
 		if scope == "all" || scope == "orders" {
 			_, _ = s.Store.DB.ExecContext(bgCtx, `UPDATE sync_states SET phase = 'orders_discover', percent = 55, updated_at = ? WHERE account_id = ?`, db.FormatUTCTime(db.NowUTC()), accID)
-			if cookie, err := s.getAccountCookie(bgCtx, accID); err == nil {
-				pageRes := xianyu.ListSellerOrders(bgCtx, cookie, 1, 20, nil, &xianyu.MTOPOptions{
-					OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
-				})
-				inserted := 0
-				for _, node := range pageRes.Orders {
-					if _, created, err := xianyu.UpsertSyncedOrder(bgCtx, s.Store, accID, node, "history", true); err == nil && created {
-						inserted++
-					}
-				}
-				counts["fetched"] = len(pageRes.Orders)
+			if fetched, inserted, _, sErr := xianyu.SyncAccountSellerOrders(bgCtx, s.Store, s.ConnMgr, s.RiskGuard, accID, true, nil); sErr == nil {
+				counts["fetched"] = fetched
 				counts["inserted"] = inserted
 			}
 		}

@@ -225,8 +225,8 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	if rec == nil {
 		res, err := s.Store.DB.ExecContext(ctx, `
-			INSERT INTO fulfillments (order_id, status, mode, external_order_id, delivered_content, ship_confirmed, error, upstream_status, created_at, updated_at)
-			VALUES (?, 'processing', ?, '', '', 0, '', '', ?, ?)
+			INSERT INTO fulfillments (order_id, status, mode, external_order_id, delivered_content, ship_confirmed, msg_sent, error, upstream_status, created_at, updated_at)
+			VALUES (?, 'processing', ?, '', '', 0, 0, '', '', ?, ?)
 		`, order.ID, mode, nowStr, nowStr)
 		if err != nil {
 			return nil, fmt.Errorf("create fulfillment: %w", err)
@@ -344,13 +344,27 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 		jitterEnabled := s.isJitterEnabled(ctx)
 		outboundText := ApplyJitter(renderedText, order.OrderNo, time.Now().UTC(), jitterEnabled)
 
-		if s.SendMessage != nil {
+		extID := fmt.Sprintf("fulfill-%d", order.ID)
+		alreadySent := rec.MsgSent
+		if !alreadySent {
+			var exists int
+			if qErr := s.Store.DB.QueryRowContext(ctx, `
+				SELECT 1 FROM messages WHERE account_id = ? AND external_id = ? LIMIT 1
+			`, account.ID, extID).Scan(&exists); qErr == nil && exists == 1 {
+				alreadySent = true
+				rec.MsgSent = true
+			}
+		}
+
+		if s.SendMessage != nil && !(alreadySent && !rec.ShipConfirmed) && !alreadySent {
 			if err := s.SendMessage(ctx, account.ID, order.ConversationID, order.BuyerID, outboundText); err != nil {
 				return s.failFulfillment(ctx, rec, fmt.Sprintf("站内发货消息发送失败: %v", err))
 			}
-			// Persist outbound fulfillment message and update chat_conversations.
+			// Persist msg_sent=1 BEFORE ConfirmShipment so retries never duplicate IM delivery.
 			sentAt := db.FormatUTCTime(db.NowUTC())
-			extID := fmt.Sprintf("fulfill-%d", order.ID)
+			rec.MsgSent = true
+			_, _ = s.Store.DB.ExecContext(ctx, `UPDATE fulfillments SET msg_sent = 1, updated_at = ? WHERE id = ?`, sentAt, rec.ID)
+			// Persist outbound fulfillment message and update chat_conversations.
 			_, _ = s.Store.DB.ExecContext(ctx, `
 				INSERT OR IGNORE INTO messages
 				(account_id, external_id, conversation_id, sender_id, sender_nick, buyer_name, item_id, direction, content, handled, created_at, msg_type, source, payload_json, platform_version)
@@ -391,8 +405,8 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 	rec.Status = "delivered"
 	rec.Error = ""
 	_, err = s.Store.DB.ExecContext(ctx, `
-		UPDATE fulfillments SET status = 'delivered', ship_confirmed = ?, error = '', updated_at = ? WHERE id = ?
-	`, rec.ShipConfirmed, doneAt, rec.ID)
+		UPDATE fulfillments SET status = 'delivered', ship_confirmed = ?, msg_sent = ?, error = '', updated_at = ? WHERE id = ?
+	`, rec.ShipConfirmed, rec.MsgSent, doneAt, rec.ID)
 	if err != nil {
 		return nil, fmt.Errorf("finalize fulfillment: %w", err)
 	}
@@ -530,11 +544,11 @@ func (s *Service) loadFulfillment(ctx context.Context, orderID int64) (*db.Fulfi
 	)
 	err := s.Store.DB.QueryRowContext(ctx, `
 		SELECT id, order_id, status, mode, external_order_id, delivered_content,
-		       ship_confirmed, error, supplier_id, cost_cny, upstream_status, updated_at
+		       ship_confirmed, COALESCE(msg_sent, 0), error, supplier_id, cost_cny, upstream_status, updated_at
 		FROM fulfillments WHERE order_id = ?
 	`, orderID).Scan(
 		&f.ID, &f.OrderID, &f.Status, &f.Mode, &f.ExternalOrderID, &f.DeliveredContent,
-		&f.ShipConfirmed, &f.Error, &supplierID, &costCNY, &f.UpstreamStatus, &updatedRaw,
+		&f.ShipConfirmed, &f.MsgSent, &f.Error, &supplierID, &costCNY, &f.UpstreamStatus, &updatedRaw,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil

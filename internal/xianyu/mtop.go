@@ -1,6 +1,7 @@
 package xianyu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -282,7 +283,7 @@ func MTOPCall(ctx context.Context, cookie, api string, data map[string]any, opts
 		}
 
 		var resJSON map[string]any
-		if err := json.Unmarshal(bodyBytes, &resJSON); err != nil {
+		if err := UnmarshalJSONPreserveInts(bodyBytes, &resJSON); err != nil {
 			lastError = fmt.Sprintf("响应JSON解析失败: %v", err)
 			if !isCustomClient && attempt+1 < maxAttempts {
 				sleepWithCtx(ctx, 300*time.Millisecond)
@@ -488,22 +489,38 @@ func sleepWithCtx(ctx context.Context, d time.Duration) {
 	}
 }
 
+// UnmarshalJSONPreserveInts decodes JSON using json.Number so 64-bit integers
+// (e.g. 19-digit Xianyu order IDs) never lose precision via float64.
+func UnmarshalJSONPreserveInts(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
 func asString(v any) string {
 	if v == nil {
 		return ""
 	}
 	switch x := v.(type) {
+	case json.Number:
+		return x.String()
 	case string:
 		return x
+	case int:
+		return strconv.Itoa(x)
+	case int32:
+		return strconv.FormatInt(int64(x), 10)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint32:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
 	case float64:
 		if x == float64(int64(x)) {
 			return strconv.FormatInt(int64(x), 10)
 		}
 		return strconv.FormatFloat(x, 'f', -1, 64)
-	case int:
-		return strconv.Itoa(x)
-	case int64:
-		return strconv.FormatInt(x, 10)
 	case bool:
 		if x {
 			return "true"
@@ -516,9 +533,23 @@ func asString(v any) string {
 
 func asInt(v any) int {
 	switch x := v.(type) {
+	case json.Number:
+		if n, err := strconv.ParseInt(strings.TrimSpace(x.String()), 10, 64); err == nil {
+			return int(n)
+		}
+		if f, err := x.Float64(); err == nil {
+			return int(f)
+		}
+		return 0
 	case int:
 		return x
+	case int32:
+		return int(x)
 	case int64:
+		return int(x)
+	case uint32:
+		return int(x)
+	case uint64:
 		return int(x)
 	case float64:
 		return int(x)
@@ -532,9 +563,23 @@ func asInt(v any) int {
 
 func asInt64(v any) int64 {
 	switch x := v.(type) {
+	case json.Number:
+		if n, err := strconv.ParseInt(strings.TrimSpace(x.String()), 10, 64); err == nil {
+			return n
+		}
+		if f, err := x.Float64(); err == nil {
+			return int64(f)
+		}
+		return 0
 	case int64:
 		return x
+	case int32:
+		return int64(x)
 	case int:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	case uint64:
 		return int64(x)
 	case float64:
 		return int64(x)
@@ -548,11 +593,20 @@ func asInt64(v any) int64 {
 
 func asFloat64(v any) float64 {
 	switch x := v.(type) {
+	case json.Number:
+		f, _ := x.Float64()
+		return f
 	case float64:
 		return x
 	case int:
 		return float64(x)
+	case int32:
+		return float64(x)
 	case int64:
+		return float64(x)
+	case uint32:
+		return float64(x)
+	case uint64:
 		return float64(x)
 	case string:
 		s := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(x), "¥"), "￥"))
@@ -565,6 +619,9 @@ func asFloat64(v any) float64 {
 
 func asBool(v any) bool {
 	switch x := v.(type) {
+	case json.Number:
+		s := strings.TrimSpace(x.String())
+		return s != "" && s != "0" && s != "0.0"
 	case bool:
 		return x
 	case string:
@@ -572,7 +629,13 @@ func asBool(v any) bool {
 		return s == "true" || s == "1" || s == "yes"
 	case int:
 		return x != 0
+	case int32:
+		return x != 0
 	case int64:
+		return x != 0
+	case uint32:
+		return x != 0
+	case uint64:
 		return x != 0
 	case float64:
 		return x != 0

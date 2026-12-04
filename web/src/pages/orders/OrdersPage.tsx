@@ -51,6 +51,7 @@ import {
 } from '@/components/ui/table'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
+  classifyOrderForTab,
   classifyOrderTab,
   formatOrderStatusLabel,
   getFulfillmentStatusMeta,
@@ -92,7 +93,16 @@ export function OrdersPage(props: OrdersPageProps = {}) {
     props.initialStatus ||
     'all') as OrderTab
   const [statusTab, setStatusTab] = useState<OrderTab>(
-    ['all', 'pending_ship', 'shipped', 'refund', 'completed', 'closed'].includes(initialTab)
+    [
+      'all',
+      'pending_pay',
+      'pending_ship',
+      'shipped',
+      'pending_rate',
+      'refund',
+      'completed',
+      'closed',
+    ].includes(initialTab)
       ? initialTab
       : 'all'
   )
@@ -119,26 +129,37 @@ export function OrdersPage(props: OrdersPageProps = {}) {
       apiClient.listOrders({
         account_id: accountFilter !== 'all' ? Number(accountFilter) : undefined,
         channel: channelFilter !== 'all' ? channelFilter : undefined,
-        limit: 200,
+        limit: 500,
       }),
   })
 
   const accounts = accountsQuery.data ?? []
   const allOrders = ordersQuery.data ?? []
 
+  const isPendingRateOrder = (o: OrderRecord) =>
+    classifyOrderForTab(o) === 'pending_rate' ||
+    (classifyOrderTab(o.status) === 'completed' &&
+      !o.rated_at &&
+      (o.channel || 'xianyu').toLowerCase() === 'xianyu')
+
   const counts = useMemo(() => {
     const c = {
       all: allOrders.length,
+      pending_pay: 0,
       pending_ship: 0,
       shipped: 0,
+      pending_rate: 0,
       refund: 0,
       completed: 0,
       closed: 0,
     }
     for (const o of allOrders) {
-      const tab = classifyOrderTab(o.status)
-      if (tab !== 'pending_pay' && tab !== 'other' && tab in c) {
+      const tab = classifyOrderForTab(o)
+      if (tab !== 'other' && tab in c) {
         c[tab]++
+      }
+      if (tab !== 'pending_rate' && isPendingRateOrder(o)) {
+        c.pending_rate++
       }
     }
     return c
@@ -147,7 +168,13 @@ export function OrdersPage(props: OrdersPageProps = {}) {
   const filteredOrders = useMemo(() => {
     const kw = searchText.trim().toLowerCase()
     return allOrders.filter((o) => {
-      if (statusTab !== 'all' && classifyOrderTab(o.status) !== statusTab) return false
+      if (statusTab !== 'all') {
+        if (statusTab === 'pending_rate') {
+          if (!isPendingRateOrder(o)) return false
+        } else if (classifyOrderForTab(o) !== statusTab) {
+          return false
+        }
+      }
       if (kw) {
         const hay = `${o.order_no} ${o.item_title} ${o.buyer_id} ${o.buyer_nick ?? ''}`.toLowerCase()
         if (!hay.includes(kw)) return false
@@ -274,10 +301,10 @@ export function OrdersPage(props: OrdersPageProps = {}) {
       },
       {
         accessorKey: 'paid_at',
-        header: '付款时间',
+        header: '下单 / 付款时间',
         cell: ({ row }) => (
           <span className="text-xs text-muted-foreground font-mono">
-            {formatDateTime(row.original.paid_at)}
+            {formatDateTime(row.original.paid_at || row.original.order_created_at)}
           </span>
         ),
       },
@@ -368,8 +395,10 @@ export function OrdersPage(props: OrdersPageProps = {}) {
         >
           <TabsList className="flex-wrap h-auto">
             <TabsTrigger value="all">全部 ({counts.all})</TabsTrigger>
+            <TabsTrigger value="pending_pay">待付款 ({counts.pending_pay})</TabsTrigger>
             <TabsTrigger value="pending_ship">待发货 ({counts.pending_ship})</TabsTrigger>
-            <TabsTrigger value="shipped">已发货 ({counts.shipped})</TabsTrigger>
+            <TabsTrigger value="shipped">待收货 ({counts.shipped})</TabsTrigger>
+            <TabsTrigger value="pending_rate">待评价 ({counts.pending_rate})</TabsTrigger>
             <TabsTrigger value="refund" className="gap-1.5">
               退款中
               {counts.refund > 0 ? (

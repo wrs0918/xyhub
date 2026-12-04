@@ -199,12 +199,16 @@ type orderDTO struct {
 	BuyerNick         string  `json:"buyer_nick,omitempty"`
 	ConversationID    string  `json:"conversation_id"`
 	ItemTitle         string  `json:"item_title"`
+	ItemImage         string  `json:"item_image,omitempty"`
 	Quantity          int     `json:"quantity"`
 	AmountCNY         float64 `json:"amount_cny"`
 	Amount            float64 `json:"amount"`
 	Status            string  `json:"status"`
+	OrderCreatedAt    *string `json:"order_created_at"`
 	PaidAt            *string `json:"paid_at"`
 	ShippedAt         *string `json:"shipped_at"`
+	CompletedAt       *string `json:"completed_at"`
+	RatedAt           *string `json:"rated_at"`
 	FulfillmentStatus string  `json:"fulfillment_status"`
 	FulfillmentMode   *string `json:"fulfillment_mode"`
 	FulfillmentError  *string `json:"fulfillment_error"`
@@ -213,7 +217,11 @@ type orderDTO struct {
 
 func (s *Server) handleOrdersSummary(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	rows, err := s.Store.DB.QueryContext(ctx, `SELECT LOWER(status), COUNT(*) FROM orders GROUP BY LOWER(status)`)
+	rows, err := s.Store.DB.QueryContext(ctx, `
+		SELECT LOWER(status), CASE WHEN rated_at IS NULL THEN 0 ELSE 1 END, COUNT(*)
+		FROM orders
+		GROUP BY LOWER(status), CASE WHEN rated_at IS NULL THEN 0 ELSE 1 END
+	`)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -221,27 +229,38 @@ func (s *Server) handleOrdersSummary(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	summary := map[string]int{
-		"all":       0,
-		"paid":      0,
-		"shipped":   0,
-		"completed": 0,
-		"refunded":  0,
-		"closed":    0,
+		"all":          0,
+		"pending_pay":  0,
+		"paid":         0,
+		"shipped":      0,
+		"pending_rate": 0,
+		"completed":    0,
+		"refunded":     0,
+		"closed":       0,
 	}
 	for rows.Next() {
 		var st string
+		var rated int
 		var cnt int
-		if rows.Scan(&st, &cnt) != nil {
+		if rows.Scan(&st, &rated, &cnt) != nil {
 			continue
 		}
 		summary["all"] += cnt
 		switch st {
+		case "pending_pay", "pending_payment", "unpaid", "待付款":
+			summary["pending_pay"] += cnt
 		case "paid", "pending_ship", "待发货", "已付款", "买家已付款":
 			summary["paid"] += cnt
 		case "shipped", "已发货":
 			summary["shipped"] += cnt
+		case "pending_rate":
+			summary["pending_rate"] += cnt
+			summary["completed"] += cnt
 		case "completed", "交易成功":
 			summary["completed"] += cnt
+			if rated == 0 {
+				summary["pending_rate"] += cnt
+			}
 		case "refunded", "refunding", "已退款", "退款中":
 			summary["refunded"] += cnt
 		case "closed", "已关闭", "交易关闭":
@@ -274,6 +293,10 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 	if status != "" && status != "all" {
 		if strings.EqualFold(status, "refunded") {
 			conds = append(conds, "LOWER(o.status) IN ('refunded', 'refunding')")
+		} else if strings.EqualFold(status, "pending_rate") {
+			conds = append(conds, "(LOWER(o.status) = 'pending_rate' OR (LOWER(o.status) IN ('completed', '交易成功') AND o.rated_at IS NULL))")
+		} else if strings.EqualFold(status, "pending_pay") {
+			conds = append(conds, "LOWER(o.status) IN ('pending_pay', 'pending_payment', 'unpaid', '待付款')")
 		} else {
 			conds = append(conds, "LOWER(o.status) = LOWER(?)")
 			args = append(args, status)
@@ -292,13 +315,13 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := s.Store.DB.QueryContext(ctx, `
 		SELECT o.id, o.order_no, o.account_id, o.product_id, COALESCE(NULLIF(o.channel, ''), 'xianyu'),
-		       o.item_id, o.buyer_id, o.buyer_nick, o.conversation_id, o.item_title, o.quantity,
-		       o.amount, o.status, o.paid_at, o.shipped_at,
+		       o.item_id, o.buyer_id, o.buyer_nick, o.conversation_id, o.item_title, o.item_image, o.quantity,
+		       o.amount, o.status, o.order_created_at, o.paid_at, o.shipped_at, o.completed_at, o.rated_at,
 		       COALESCE(f.status, 'pending'), f.mode, f.error, f.delivered_content
 		FROM orders o
 		LEFT JOIN fulfillments f ON f.order_id = o.id
 		WHERE `+strings.Join(conds, " AND ")+`
-		ORDER BY o.id DESC
+		ORDER BY COALESCE(o.order_created_at, o.paid_at, o.created_at) DESC, o.id DESC
 		LIMIT ?
 	`, args...)
 	if err != nil {
@@ -310,18 +333,21 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 	out := []orderDTO{}
 	for rows.Next() {
 		var (
-			d       orderDTO
-			prodID  sql.NullInt64
-			paidAt  sql.NullString
-			shipAt  sql.NullString
-			fMode   sql.NullString
-			fErr    sql.NullString
-			fDeliv  sql.NullString
+			d              orderDTO
+			prodID         sql.NullInt64
+			orderCreatedAt sql.NullString
+			paidAt         sql.NullString
+			shipAt         sql.NullString
+			completedAt    sql.NullString
+			ratedAt        sql.NullString
+			fMode          sql.NullString
+			fErr           sql.NullString
+			fDeliv         sql.NullString
 		)
 		if err := rows.Scan(
 			&d.ID, &d.OrderNo, &d.AccountID, &prodID, &d.Channel,
-			&d.PlatformItemID, &d.BuyerID, &d.BuyerNick, &d.ConversationID, &d.ItemTitle, &d.Quantity,
-			&d.Amount, &d.Status, &paidAt, &shipAt,
+			&d.PlatformItemID, &d.BuyerID, &d.BuyerNick, &d.ConversationID, &d.ItemTitle, &d.ItemImage, &d.Quantity,
+			&d.Amount, &d.Status, &orderCreatedAt, &paidAt, &shipAt, &completedAt, &ratedAt,
 			&d.FulfillmentStatus, &fMode, &fErr, &fDeliv,
 		); err != nil {
 			continue
@@ -331,8 +357,11 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 			v := prodID.Int64
 			d.ProductID = &v
 		}
+		d.OrderCreatedAt = nullStrPtr(orderCreatedAt.String)
 		d.PaidAt = nullStrPtr(paidAt.String)
 		d.ShippedAt = nullStrPtr(shipAt.String)
+		d.CompletedAt = nullStrPtr(completedAt.String)
+		d.RatedAt = nullStrPtr(ratedAt.String)
 		d.FulfillmentMode = nullStrPtr(fMode.String)
 		d.FulfillmentError = nullStrPtr(fErr.String)
 		if fDeliv.Valid && strings.TrimSpace(fDeliv.String) != "" {
@@ -351,26 +380,29 @@ func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var (
-		d      orderDTO
-		prodID sql.NullInt64
-		paidAt sql.NullString
-		shipAt sql.NullString
-		fMode  sql.NullString
-		fErr   sql.NullString
-		fDeliv sql.NullString
+		d              orderDTO
+		prodID         sql.NullInt64
+		orderCreatedAt sql.NullString
+		paidAt         sql.NullString
+		shipAt         sql.NullString
+		completedAt    sql.NullString
+		ratedAt        sql.NullString
+		fMode          sql.NullString
+		fErr           sql.NullString
+		fDeliv         sql.NullString
 	)
 	err = s.Store.DB.QueryRowContext(r.Context(), `
 		SELECT o.id, o.order_no, o.account_id, o.product_id, COALESCE(NULLIF(o.channel, ''), 'xianyu'),
-		       o.item_id, o.buyer_id, o.buyer_nick, o.conversation_id, o.item_title, o.quantity,
-		       o.amount, o.status, o.paid_at, o.shipped_at,
+		       o.item_id, o.buyer_id, o.buyer_nick, o.conversation_id, o.item_title, o.item_image, o.quantity,
+		       o.amount, o.status, o.order_created_at, o.paid_at, o.shipped_at, o.completed_at, o.rated_at,
 		       COALESCE(f.status, 'pending'), f.mode, f.error, f.delivered_content
 		FROM orders o
 		LEFT JOIN fulfillments f ON f.order_id = o.id
 		WHERE o.id = ?
 	`, id).Scan(
 		&d.ID, &d.OrderNo, &d.AccountID, &prodID, &d.Channel,
-		&d.PlatformItemID, &d.BuyerID, &d.BuyerNick, &d.ConversationID, &d.ItemTitle, &d.Quantity,
-		&d.Amount, &d.Status, &paidAt, &shipAt,
+		&d.PlatformItemID, &d.BuyerID, &d.BuyerNick, &d.ConversationID, &d.ItemTitle, &d.ItemImage, &d.Quantity,
+		&d.Amount, &d.Status, &orderCreatedAt, &paidAt, &shipAt, &completedAt, &ratedAt,
 		&d.FulfillmentStatus, &fMode, &fErr, &fDeliv,
 	)
 	if err == sql.ErrNoRows {
@@ -386,8 +418,11 @@ func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
 		v := prodID.Int64
 		d.ProductID = &v
 	}
+	d.OrderCreatedAt = nullStrPtr(orderCreatedAt.String)
 	d.PaidAt = nullStrPtr(paidAt.String)
 	d.ShippedAt = nullStrPtr(shipAt.String)
+	d.CompletedAt = nullStrPtr(completedAt.String)
+	d.RatedAt = nullStrPtr(ratedAt.String)
 	d.FulfillmentMode = nullStrPtr(fMode.String)
 	d.FulfillmentError = nullStrPtr(fErr.String)
 	if fDeliv.Valid && strings.TrimSpace(fDeliv.String) != "" {
@@ -405,7 +440,7 @@ func (s *Server) handleSyncOrders(w http.ResponseWriter, r *http.Request) {
 	_ = decodeJSON(r, &body)
 
 	ctx := r.Context()
-	query := `SELECT id, cookie FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''`
+	query := `SELECT id FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''`
 	args := []any{}
 	if body.AccountID != nil && *body.AccountID > 0 {
 		query += ` AND id = ?`
@@ -416,28 +451,29 @@ func (s *Server) handleSyncOrders(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer rows.Close()
+	var accountIDs []int64
+	for rows.Next() {
+		var accID int64
+		if rows.Scan(&accID) == nil {
+			accountIDs = append(accountIDs, accID)
+		}
+	}
+	_ = rows.Close()
 
 	synced := 0
 	autoFulfilled := 0
-	for rows.Next() {
-		var accID int64
-		var cookie string
-		if rows.Scan(&accID, &cookie) != nil {
+	for _, accID := range accountIDs {
+		fetched, _, candidates, sErr := xianyu.SyncAccountSellerOrders(ctx, s.Store, s.ConnMgr, s.RiskGuard, accID, false, nil)
+		if sErr != nil {
 			continue
 		}
-		pageRes := xianyu.ListSellerOrders(ctx, cookie, 1, 20, nil, &xianyu.MTOPOptions{
-			OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
-		})
-		for _, node := range pageRes.Orders {
-			ord, _, err := xianyu.UpsertSyncedOrder(ctx, s.Store, accID, node, "live", false)
-			if err != nil || ord == nil {
-				continue
-			}
-			synced++
-			if body.AutoFulfill && xianyu.ShouldTriggerAutoFulfill(ord) {
-				if _, fErr := s.FulfillSvc.Fulfill(ctx, ord.ID, fulfillment.FulfillOptions{}); fErr == nil {
-					autoFulfilled++
+		synced += fetched
+		if body.AutoFulfill && s.FulfillSvc != nil {
+			for _, ord := range candidates {
+				if xianyu.ShouldTriggerAutoFulfill(ord) {
+					if _, fErr := s.FulfillSvc.Fulfill(ctx, ord.ID, fulfillment.FulfillOptions{}); fErr == nil {
+						autoFulfilled++
+					}
 				}
 			}
 		}
@@ -456,19 +492,32 @@ func (s *Server) handleOrdersHistorySync(w http.ResponseWriter, r *http.Request)
 		AccountID *int64 `json:"account_id"`
 	}
 	_ = decodeJSON(r, &body)
+
+	var targetIDs []int64
 	if body.AccountID != nil && *body.AccountID > 0 {
-		go func(accID int64) {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-			defer cancel()
-			if cookie, err := s.getAccountCookie(bgCtx, accID); err == nil {
-				pageRes := xianyu.ListSellerOrders(bgCtx, cookie, 1, 30, nil, &xianyu.MTOPOptions{
-					OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
-				})
-				for _, node := range pageRes.Orders {
-					_, _, _ = xianyu.UpsertSyncedOrder(bgCtx, s.Store, accID, node, "history", true)
+		targetIDs = append(targetIDs, *body.AccountID)
+	} else {
+		if rows, err := s.Store.DB.QueryContext(r.Context(), `
+			SELECT id FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''
+		`); err == nil {
+			for rows.Next() {
+				var accID int64
+				if rows.Scan(&accID) == nil {
+					targetIDs = append(targetIDs, accID)
 				}
 			}
-		}(*body.AccountID)
+			_ = rows.Close()
+		}
+	}
+
+	if len(targetIDs) > 0 {
+		go func(ids []int64) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			for _, accID := range ids {
+				_, _, _, _ = xianyu.SyncAccountSellerOrders(bgCtx, s.Store, s.ConnMgr, s.RiskGuard, accID, true, nil)
+			}
+		}(targetIDs)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "started"})
 }
@@ -670,6 +719,59 @@ func (s *Server) handleShipOrder(w http.ResponseWriter, r *http.Request) {
 		"dry_run": false,
 		"status":  "shipped",
 		"message": res.Message,
+	})
+}
+
+func (s *Server) handleRateOrder(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的订单 ID")
+		return
+	}
+	var body struct {
+		Content string `json:"content"`
+		Score   int    `json:"score"`
+	}
+	_ = decodeJSON(r, &body)
+	score := body.Score
+	if score == 0 {
+		score = 1
+	}
+
+	ctx := r.Context()
+	var accID int64
+	var orderNo string
+	if err := s.Store.DB.QueryRowContext(ctx, `SELECT account_id, order_no FROM orders WHERE id = ?`, id).Scan(&accID, &orderNo); err != nil {
+		writeError(w, http.StatusNotFound, "订单不存在")
+		return
+	}
+	cookie, err := s.getAccountCookie(ctx, accID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	content := strings.TrimSpace(body.Content)
+	if content == "" {
+		if raw, found, _ := s.Store.GetSetting(ctx, "rate_default_text", ""); found && strings.TrimSpace(raw) != "" {
+			content = strings.TrimSpace(raw)
+		}
+	}
+
+	res := xianyu.RateOrder(ctx, cookie, orderNo, content, score, &xianyu.MTOPOptions{
+		OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
+	})
+	if !res.Success {
+		writeError(w, http.StatusBadGateway, res.Message)
+		return
+	}
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	_, _ = s.Store.DB.ExecContext(ctx, `UPDATE orders SET rated_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, id)
+	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "order.rate", fmt.Sprintf("评价订单 #%d (%s)", id, orderNo))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"rated_at": nowStr,
+		"message":  res.Message,
 	})
 }
 

@@ -304,7 +304,7 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 				return
 			}
 			var msg map[string]any
-			if err := json.Unmarshal(data, &msg); err != nil {
+			if err := UnmarshalJSONPreserveInts(data, &msg); err != nil {
 				continue
 			}
 			lwp := asString(msg["lwp"])

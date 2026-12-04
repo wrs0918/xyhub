@@ -428,3 +428,183 @@ func TestIMPaasProtocolAlignments(t *testing.T) {
 		t.Fatalf("unexpected v1.0 fallback data: %s", gotV1Data)
 	}
 }
+
+func TestV213_64BitIntPrecision_ExtractChatEvent(t *testing.T) {
+	const wantOrderID = "3316615754123013598"
+	rawFrame := `{
+		"body": {
+			"syncPushPackage": {
+				"data": [{
+					"1": {
+						"2": "conv-64bit@goofish",
+						"3": 9876543210987654321,
+						"10": {
+							"senderUserId": "20002@goofish",
+							"reminderTitle": "买家测试",
+							"reminderContent": "[买家已付款]",
+							"orderId": 3316615754123013598
+						}
+					}
+				}]
+			}
+		}
+	}`
+	ev := ExtractChatEvent(rawFrame)
+	if ev == nil {
+		t.Fatalf("expected LiveChatEvent")
+	}
+	if ev.OrderID != wantOrderID {
+		t.Fatalf("OrderID = %q, want %q (64-bit precision lost!)", ev.OrderID, wantOrderID)
+	}
+	if ev.ExternalID != "9876543210987654321" {
+		t.Fatalf("ExternalID = %q, want 9876543210987654321", ev.ExternalID)
+	}
+}
+
+func TestV213_FetchIMUserInfo_IsOwnerFalse(t *testing.T) {
+	var gotData string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.URL.Query().Get("api") == IMUserQueryPCAPI {
+			gotData = r.FormValue("data")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret": []string{"SUCCESS::ok"},
+				"data": map[string]any{
+					"userInfo": map[string]any{
+						"fishNick": "真实买家昵称",
+						"logo":     "https://img.alicdn.com/buyer.jpg",
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ret": []string{"SUCCESS::ok"}, "data": map[string]any{}})
+	}))
+	t.Cleanup(srv.Close)
+
+	nick, avatar := FetchIMUserInfo(context.Background(), "unb=10001; _m_h5_tk=tok_1", "sess-owner-test", "20009", false, &MTOPOptions{
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if nick != "真实买家昵称" || avatar != "https://img.alicdn.com/buyer.jpg" {
+		t.Fatalf("FetchIMUserInfo = (%q, %q)", nick, avatar)
+	}
+	if !strings.Contains(gotData, `"isOwner":false`) {
+		t.Fatalf("expected isOwner:false in pc.user.query request, got %s", gotData)
+	}
+}
+
+func TestV213_CTAudioParsingAndUpsertUpgrade(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "10001", "unb=10001; _m_h5_tk=abc_1")
+
+	// 1. Seed legacy tip row with [语音] and empty payload
+	ins1, err := UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "audio-msg-1",
+		SessionID:  "conv-audio-1",
+		SenderID:   "20002",
+		Direction:  "system",
+		Type:       "tip",
+		Content:    "[语音]",
+		Payload:    map[string]any{"transcript": "已有转写"},
+	}, "sync")
+	if err != nil || !ins1 {
+		t.Fatalf("seed tip message failed: ins=%v err=%v", ins1, err)
+	}
+
+	// 2. Parse CTAudio = 3 from IMPaas message (duration in ms -> seconds)
+	innerAudio, _ := json.Marshal(map[string]any{
+		"contentType": CTAudio,
+		"audio": map[string]any{
+			"url":      "https://img.alicdn.com/voice/test.amr",
+			"duration": 5400,
+		},
+	})
+	nm := NormalizeIMPaasMessage(map[string]any{
+		"message": map[string]any{
+			"messageId": "audio-msg-1",
+			"cid":       "conv-audio-1@goofish",
+			"sender":    map[string]any{"uid": "20002@goofish"},
+			"createAt":  int64(1700000020000),
+			"content": map[string]any{
+				"contentType": 101,
+				"custom":      map[string]any{"data": base64.StdEncoding.EncodeToString(innerAudio)},
+			},
+		},
+	}, "10001")
+	if nm == nil {
+		t.Fatalf("expected normalized audio message")
+	}
+	if nm.Type != "audio" || nm.Direction != "in" || nm.Content != "[语音]" {
+		t.Fatalf("unexpected audio msg: %+v", nm)
+	}
+	if nm.Payload["audio_url"] != "https://img.alicdn.com/voice/test.amr" || nm.Payload["duration"] != 5 {
+		t.Fatalf("unexpected audio payload: %+v", nm.Payload)
+	}
+
+	// 3. UpsertChatMessage upgrades tip -> audio and preserves existing transcript
+	ins2, err := UpsertChatMessage(ctx, store, accID, *nm, "sync")
+	if err != nil || ins2 {
+		t.Fatalf("expected upgrade (inserted=false), got ins=%v err=%v", ins2, err)
+	}
+	var gotType, gotDir, gotPayload string
+	if err := store.DB.QueryRowContext(ctx, `SELECT msg_type, direction, payload_json FROM messages WHERE account_id = ? AND external_id = 'audio-msg-1'`, accID).Scan(&gotType, &gotDir, &gotPayload); err != nil {
+		t.Fatalf("query upgraded message: %v", err)
+	}
+	if gotType != "audio" || gotDir != "in" {
+		t.Fatalf("expected upgraded audio/in, got %q/%q", gotType, gotDir)
+	}
+	if !strings.Contains(gotPayload, `"audio_url":"https://img.alicdn.com/voice/test.amr"`) || !strings.Contains(gotPayload, `"transcript":"已有转写"`) {
+		t.Fatalf("expected payload to have audio_url and preserved transcript, got %s", gotPayload)
+	}
+}
+
+func TestV213_RepairPollutedChatData(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "10001", "unb=10001; _m_h5_tk=abc_1")
+	nowStr := db.FormatUTCTime(db.NowUTC())
+
+	// Seed polluted rows: buyer_id = '-1', buyer_id = myUID, and valid buyer with seller nick + polluted avatar
+	for _, row := range []struct {
+		cid, bid, nick, avatar string
+	}{
+		{"c-neg", "-1", "系统", "https://img.alicdn.com/a.jpg"},
+		{"c-self", "10001", "卖家自己", "https://img.alicdn.com/self.jpg"},
+		{"c-valid", "20002", "卖家自己", "https://img.alicdn.com/self.jpg"},
+		{"c-msg-nick", "20003", "你有一条新消息", "https://img.alicdn.com/self.jpg"},
+	} {
+		_, err := store.DB.ExecContext(ctx, `
+			INSERT INTO chat_conversations (account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar, last_message, created_at, updated_at)
+			VALUES (?, ?, 'seller', ?, ?, ?, 'hi', ?, ?)
+		`, accID, row.cid, row.bid, row.nick, row.avatar, nowStr, nowStr)
+		if err != nil {
+			t.Fatalf("seed conv %s: %v", row.cid, err)
+		}
+	}
+
+	RepairPollutedChatData(ctx, store, accID, "10001", "卖家自己")
+
+	var cntBad int
+	_ = store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_conversations WHERE account_id = ? AND conversation_id IN ('c-neg', 'c-self')`, accID).Scan(&cntBad)
+	if cntBad != 0 {
+		t.Fatalf("expected invalid buyer_id rows deleted, got %d remaining", cntBad)
+	}
+
+	var nick1, avatar1, nick2 string
+	_ = store.DB.QueryRowContext(ctx, `SELECT buyer_nick, buyer_avatar FROM chat_conversations WHERE account_id = ? AND conversation_id = 'c-valid'`, accID).Scan(&nick1, &avatar1)
+	_ = store.DB.QueryRowContext(ctx, `SELECT buyer_nick FROM chat_conversations WHERE account_id = ? AND conversation_id = 'c-msg-nick'`, accID).Scan(&nick2)
+	if nick1 != "" || avatar1 != "" || nick2 != "" {
+		t.Fatalf("expected polluted nicks and avatar cleared, got nick1=%q avatar1=%q nick2=%q", nick1, avatar1, nick2)
+	}
+
+	// Second call should NOT clear newly fetched valid avatar because one-time flag is set
+	_, _ = store.DB.ExecContext(ctx, `UPDATE chat_conversations SET buyer_avatar = 'https://img.alicdn.com/new.jpg' WHERE account_id = ? AND conversation_id = 'c-valid'`, accID)
+	RepairPollutedChatData(ctx, store, accID, "10001", "卖家自己")
+	var avatarAfter string
+	_ = store.DB.QueryRowContext(ctx, `SELECT buyer_avatar FROM chat_conversations WHERE account_id = ? AND conversation_id = 'c-valid'`, accID).Scan(&avatarAfter)
+	if avatarAfter != "https://img.alicdn.com/new.jpg" {
+		t.Fatalf("expected one-time avatar fix not to re-clear avatar, got %q", avatarAfter)
+	}
+}

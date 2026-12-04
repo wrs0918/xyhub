@@ -52,6 +52,7 @@ import type {
   XianyuCategory,
   XianyuItem,
 } from '@/types/index'
+import { resolveMediaUrl } from '@/lib/utils'
 
 let csrfToken = ''
 
@@ -94,6 +95,20 @@ function formatErrorPayload(payload: unknown, status: number): string {
     }
   }
   return `请求失败（HTTP ${status}）`
+}
+
+export function buildChatMediaUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim()
+  if (!trimmed) return ''
+  if (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('//')
+  ) {
+    const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed
+    return `/api/chat/media?url=${encodeURIComponent(normalized)}`
+  }
+  return resolveMediaUrl(trimmed)
 }
 
 export function buildQuery(
@@ -453,6 +468,11 @@ export const apiClient = {
       method: 'POST',
       body: { dry_run },
     }),
+  rateOrder: (id: number, content?: string) =>
+    api<{ ok: boolean; message: string }>(`/orders/${id}/rate`, {
+      method: 'POST',
+      body: content !== undefined ? { content } : {},
+    }),
   getOrderEvidencePack: (id: number) =>
     api<EvidencePack>(`/orders/${id}/evidence-pack`),
   listMessages: (filters: { account_id?: number; conversation_id?: string; limit?: number } = {}) =>
@@ -482,6 +502,14 @@ export const apiClient = {
       method: 'POST',
       body: payload,
     }),
+  transcribeMessage: (messageId: number, force = false) =>
+    api<{ ok: boolean; transcript: string; cached?: boolean }>(
+      `/chat/messages/${messageId}/transcribe`,
+      {
+        method: 'POST',
+        body: { force },
+      }
+    ),
   startChatSync: (account_id: number | null, mode: 'history' | 'incremental' = 'history') =>
     api<{ ok: boolean; started: number[]; already_running: number[]; states: ChatSyncState[] }>(
       '/chat/sync',

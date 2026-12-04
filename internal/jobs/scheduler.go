@@ -164,41 +164,49 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 			}
 		}
 
-		// Collect active knownOrderNos for C2C fallback hydration.
-		var knownNos []string
-		if kRows, kErr := s.Store.DB.QueryContext(ctx, `
-			SELECT order_no FROM orders
-			WHERE account_id = ? AND LOWER(status) IN ('pending_pay', 'paid', 'shipped', 'refunding')
-			ORDER BY id DESC LIMIT 30
-		`, a.id); kErr == nil {
-			for kRows.Next() {
+		// Snapshot previously-known refunding order numbers so we only notify on newly-entered refunding state.
+		prevRefunding := make(map[string]bool)
+		if rRows, rErr := s.Store.DB.QueryContext(ctx, `
+			SELECT order_no FROM orders WHERE account_id = ? AND LOWER(status) = 'refunding'
+		`, a.id); rErr == nil {
+			for rRows.Next() {
 				var ono string
-				if kRows.Scan(&ono) == nil && strings.TrimSpace(ono) != "" {
-					knownNos = append(knownNos, ono)
+				if rRows.Scan(&ono) == nil && ono != "" {
+					prevRefunding[ono] = true
 				}
 			}
-			_ = kRows.Close()
+			_ = rRows.Close()
 		}
 
-		pageRes := xianyu.ListSellerOrders(ctx, a.cookie, 1, 20, knownNos, &xianyu.MTOPOptions{
-			OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, a.id),
-		})
-		for _, node := range pageRes.Orders {
-			var prevStatus string
-			_ = s.Store.DB.QueryRowContext(ctx, `SELECT LOWER(status) FROM orders WHERE order_no = ?`, node.OrderNo).Scan(&prevStatus)
+		_, _, autoCandidates, sErr := xianyu.SyncAccountSellerOrders(ctx, s.Store, s.ConnMgr, s.RiskGuard, a.id, false, nil)
+		if sErr != nil {
+			log.Printf("[scheduler] sync seller orders account=%d failed: %v", a.id, sErr)
+		}
 
-			ord, _, err := xianyu.UpsertSyncedOrder(ctx, s.Store, a.id, node, "live", false)
-			if err != nil || ord == nil {
-				continue
+		if s.NotifySvc != nil {
+			if nRows, nErr := s.Store.DB.QueryContext(ctx, `
+				SELECT order_no, item_title, amount FROM orders
+				WHERE account_id = ? AND LOWER(status) = 'refunding'
+			`, a.id); nErr == nil {
+				for nRows.Next() {
+					var ono, title string
+					var amt float64
+					if nRows.Scan(&ono, &title, &amt) == nil && ono != "" && !prevRefunding[ono] {
+						s.NotifySvc.Send(ctx, "order_refunding", "买家申请退款告警",
+							fmt.Sprintf("订单 `%s`（%s，¥%.2f）已进入退款中状态，请及时处理或导出举证包。", ono, title, amt), false)
+					}
+				}
+				_ = nRows.Close()
 			}
-			if prevStatus != "refunding" && ord.Status == "refunding" && s.NotifySvc != nil {
-				s.NotifySvc.Send(ctx, "order_refunding", "买家申请退款告警",
-					fmt.Sprintf("订单 `%s`（%s，¥%.2f）已进入退款中状态，请及时处理或导出举证包。", ord.OrderNo, ord.ItemTitle, ord.Amount), false)
-			}
-			// Active mutation ONLY when automation_enabled=true AND account auto_delivery=true
-			if autoEnabled && a.autoDelivery && s.FulfillSvc != nil && xianyu.ShouldTriggerAutoFulfill(ord) {
-				if _, fErr := s.FulfillSvc.Fulfill(ctx, ord.ID, fulfillment.FulfillOptions{}); fErr != nil {
-					log.Printf("[scheduler] auto-fulfill order %s failed: %v", ord.OrderNo, fErr)
+		}
+
+		// Active mutation ONLY when automation_enabled=true AND account auto_delivery=true
+		if autoEnabled && a.autoDelivery && s.FulfillSvc != nil {
+			for _, ord := range autoCandidates {
+				if xianyu.ShouldTriggerAutoFulfill(ord) {
+					if _, fErr := s.FulfillSvc.Fulfill(ctx, ord.ID, fulfillment.FulfillOptions{}); fErr != nil {
+						log.Printf("[scheduler] auto-fulfill order %s failed: %v", ord.OrderNo, fErr)
+					}
 				}
 			}
 		}

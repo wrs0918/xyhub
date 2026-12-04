@@ -197,9 +197,44 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 		},
 	}
 
-	// Seed default compliance rules idempotently at server startup.
+	// Seed default compliance rules and repair rounded 19-digit order numbers idempotently at server startup.
 	if store != nil {
 		_ = compliance.EnsureDefaultRules(context.Background(), store)
+		xianyu.RepairRoundedOrderNumbers(context.Background(), store)
+
+		// Startup check: 8 seconds after boot, backfill full history once for any enabled
+		// non-channel account whose local order count is lower than its sold platform_items count.
+		go func(srv *Server) {
+			time.Sleep(8 * time.Second)
+			if srv.Store == nil || srv.Store.DB == nil {
+				return
+			}
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			rows, err := srv.Store.DB.QueryContext(bgCtx, `
+				SELECT a.id
+				FROM accounts a
+				WHERE a.enabled = 1
+				  AND a.seller_type != 'channel'
+				  AND TRIM(a.cookie) != ''
+				  AND (SELECT COUNT(*) FROM orders o WHERE o.account_id = a.id) <
+				      (SELECT COUNT(*) FROM platform_items pi WHERE pi.account_id = a.id AND LOWER(pi.status) = 'sold')
+			`)
+			if err != nil {
+				return
+			}
+			var accIDs []int64
+			for rows.Next() {
+				var id int64
+				if rows.Scan(&id) == nil {
+					accIDs = append(accIDs, id)
+				}
+			}
+			_ = rows.Close()
+			for _, accID := range accIDs {
+				_, _, _, _ = xianyu.SyncAccountSellerOrders(bgCtx, srv.Store, srv.ConnMgr, srv.RiskGuard, accID, true, nil)
+			}
+		}(s)
 	}
 
 	return s
@@ -318,6 +353,7 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/orders/{id}", s.handleGetOrder)
 			priv.Post("/orders/{id}/fulfill", s.handleFulfillOrder)
 			priv.Post("/orders/{id}/ship", s.handleShipOrder)
+			priv.Post("/orders/{id}/rate", s.handleRateOrder)
 			priv.Get("/orders/{id}/evidence-pack", s.handleOrderEvidencePack)
 
 			// Messages & Auto-reply Rules
@@ -340,6 +376,8 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/chat/sync", s.handleStartChatSync)
 			priv.Get("/chat/sync/status", s.handleChatSyncStatus)
 			priv.Post("/chat/sync/cancel", s.handleCancelChatSync)
+			priv.Get("/chat/media", s.handleChatMediaProxy)
+			priv.Post("/chat/messages/{id}/transcribe", s.handleTranscribeChatMessage)
 
 			priv.Get("/conversations", s.handleListConversations)
 			priv.Post("/conversations/open", s.handleOpenConversation)
