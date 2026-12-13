@@ -329,7 +329,7 @@ func GenerateListing(ctx context.Context, cfg AIConfig, keyword, notes string, p
 
 	content, err := CallChatCompletion(ctx, cfg, []LLMChatMessage{
 		{Role: "user", Content: prompt},
-	}, 0.5, 0, true)
+	}, 0.5, 1200, true)
 	if err != nil {
 		return nil, err
 	}

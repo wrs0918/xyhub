@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -116,6 +117,9 @@ type MTOPOptions struct {
 	HTTPClient     *http.Client
 	BaseURL        string // override for unit tests
 	MaxAttempts    int    // default 3
+	RiskGuard      *RiskGuard
+	AccountDBID    int64
+	IsWrite        bool
 }
 
 // MTOPResult represents the unified result of an MTOP API call.
@@ -218,6 +222,25 @@ func MTOPCall(ctx context.Context, cookie, api string, data map[string]any, opts
 			Status:         "session_expired",
 			SessionExpired: true,
 			AccountInvalid: true,
+		}
+	}
+
+	if opts.RiskGuard != nil && opts.AccountDBID > 0 {
+		if rlErr := opts.RiskGuard.EnforceMTOP(ctx, opts.AccountDBID, opts.IsWrite); rlErr != nil {
+			var rcErr *RiskControlError
+			isRisk := errors.As(rlErr, &rcErr)
+			status := "error"
+			if isRisk {
+				status = "risk_blocked"
+			}
+			return &MTOPResult{
+				Success:     false,
+				Cookie:      currentCookie,
+				Error:       rlErr.Error(),
+				Status:      status,
+				RiskBlocked: isRisk,
+				RiskControl: isRisk,
+			}
 		}
 	}
 

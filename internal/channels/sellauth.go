@@ -94,7 +94,7 @@ func anyToIDString(v any) string {
 	case string:
 		return strings.TrimSpace(x)
 	case float64:
-		return strconv.FormatInt(int64(x), 10)
+		return strconv.FormatFloat(x, 'f', -1, 64)
 	case int64:
 		return strconv.FormatInt(x, 10)
 	case int:

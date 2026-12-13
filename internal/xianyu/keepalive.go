@@ -3,7 +3,6 @@ package xianyu
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -76,6 +75,33 @@ func EnsureAccountDeviceID(ctx context.Context, store *db.Store, accountDBID int
 	return newDeviceID
 }
 
+var trustedSSODomainSuffixes = []string{
+	"goofish.com",
+	"taobao.com",
+	"tmall.com",
+	"alibaba.com",
+	"alipay.com",
+}
+
+func isTrustedSSORedirectURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" {
+		return false
+	}
+	for _, suffix := range trustedSSODomainSuffixes {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+var ssoURLValidator = isTrustedSSORedirectURL
+
 // fetchSSORedirectCookies performs a GET request to an SSO URL while manually following
 // up to 5 HTTP 3xx redirects so Set-Cookie headers emitted on intermediate redirect hops
 // are preserved rather than silently discarded by Go's default http.Client redirector.
@@ -85,7 +111,7 @@ func fetchSSORedirectCookies(ctx context.Context, baseClient *http.Client, rawUR
 	if strings.HasPrefix(target, "//") {
 		target = "https:" + target
 	}
-	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+	if !ssoURLValidator(target) {
 		return collected
 	}
 
@@ -139,7 +165,11 @@ func fetchSSORedirectCookies(ctx context.Context, baseClient *http.Client, rawUR
 			if parseErr != nil {
 				break
 			}
-			curURL = nextRef.String()
+			nextURL := nextRef.String()
+			if !ssoURLValidator(nextURL) {
+				break
+			}
+			curURL = nextURL
 			continue
 		}
 		break
@@ -207,7 +237,7 @@ func tryPassportHasLoginRefresh(ctx context.Context, client *http.Client, curren
 
 	if readErr == nil && len(rawBody) > 0 {
 		var body map[string]any
-		if json.Unmarshal(rawBody, &body) == nil {
+		if UnmarshalJSONPreserveInts(rawBody, &body) == nil {
 			content := asMap(body["content"])
 			data := asMap(content["data"])
 			if data != nil {

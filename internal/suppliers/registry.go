@@ -62,31 +62,40 @@ func newPooledSupplierTransport(allowPrivate bool) *http.Transport {
 			if err != nil {
 				return nil, err
 			}
-			if _, blocked := blockedMetadataHosts[strings.ToLower(strings.TrimSpace(host))]; blocked {
+			normHost := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+			if _, blocked := blockedMetadataHosts[normHost]; blocked {
 				return nil, fmt.Errorf("%w: 禁止访问云元数据地址 %s", security.ErrSSRFBlocked, host)
 			}
-			if ip, err := netip.ParseAddr(host); err == nil {
+			if ip, err := netip.ParseAddr(normHost); err == nil {
 				if err := security.CheckIP(ip, allowPrivate, host); err != nil {
 					return nil, err
 				}
 				return dialer.DialContext(ctx, network, addr)
 			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", normHost)
 			if err != nil {
 				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("DNS 解析未返回任何 IP: %s", host)
 			}
 			for _, ip := range ips {
 				if err := security.CheckIP(ip, allowPrivate, host); err != nil {
 					return nil, err
 				}
 			}
+			var lastErr error
 			for _, ip := range ips {
 				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 				if err == nil {
 					return conn, nil
 				}
+				lastErr = err
 			}
-			return dialer.DialContext(ctx, network, addr)
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("无法连接目标主机 %s", host)
 		},
 	}
 }

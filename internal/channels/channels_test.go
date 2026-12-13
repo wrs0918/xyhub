@@ -355,3 +355,28 @@ func TestConcurrentWebhookReplay_AtomicEnsureIdempotentOrderOnWAL(t *testing.T) 
 		t.Fatalf("expected exactly 1 consumed card across %d concurrent webhook replays, got %d (err=%v)", replays, consumed, err)
 	}
 }
+
+func TestDigisellerClient_ReusesSharedHTTPClient(t *testing.T) {
+	c1 := &DigisellerClient{}
+	c2 := &DigisellerClient{}
+	if c1.httpClient() != c2.httpClient() {
+		t.Fatalf("expected DigisellerClient to reuse package-level shared HTTP client")
+	}
+	if c1.httpClient() != sharedDigisellerHTTPClient {
+		t.Fatalf("expected DigisellerClient.httpClient() to return sharedDigisellerHTTPClient")
+	}
+}
+
+func TestSellAuthAnyToIDString_Preserves19DigitID(t *testing.T) {
+	raw := []byte(`{"invoice_id":3316615754123013598,"product_id":9007199254740993}`)
+	var p sellAuthPayload
+	if err := unmarshalWithNumber(raw, &p); err != nil {
+		t.Fatalf("unmarshalWithNumber: %v", err)
+	}
+	if got := anyToIDString(p.InvoiceID); got != "3316615754123013598" {
+		t.Fatalf("invoice_id precision lost: got %q", got)
+	}
+	if got := anyToIDString(p.ProductID); got != "9007199254740993" {
+		t.Fatalf("product_id precision lost: got %q", got)
+	}
+}
