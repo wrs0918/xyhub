@@ -51,6 +51,7 @@ type productDTO struct {
 	OOSHikePriceCNY      float64           `json:"oos_hike_price_cny"`
 	UpstreamStock        *int              `json:"upstream_stock"`
 	UpstreamCostCNY      *float64          `json:"upstream_cost_cny"`
+	PriceRefCostCNY      *float64          `json:"price_ref_cost_cny,omitempty"`
 	UpstreamCheckedAt    *string           `json:"upstream_checked_at"`
 }
 
@@ -59,6 +60,9 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 		return nil, err
 	}
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
+	if err := db.EnsurePhase2Migrations(ctx, s.Store.DB); err != nil {
 		return nil, err
 	}
 
@@ -80,7 +84,7 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 		       p.margin_guard, p.min_profit_cny, p.max_cost_cny,
 		       s.name, s.adapter, p.warranty_type, p.auto_downshelf_on_oos,
 		       COALESCE(p.oos_strategy, ''), COALESCE(p.oos_hike_price_cny, 0),
-		       p.upstream_stock, p.upstream_cost_cny, p.upstream_checked_at,
+		       p.upstream_stock, p.upstream_cost_cny, p.price_ref_cost_cny, p.upstream_checked_at,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND COALESCE(NULLIF(TRIM(i.status), ''), 'available') = 'available' AND i.consumed_at IS NULL AND (i.expires_at IS NULL OR TRIM(i.expires_at) = '' OR julianday(i.expires_at) > julianday(?)) THEN 1 ELSE 0 END), 0) AS stock_avail,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.status = 'locked' AND i.consumed_at IS NULL THEN 1 ELSE 0 END), 0) AS stock_locked,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND (i.consumed_at IS NOT NULL OR i.status = 'consumed') THEN 1 ELSE 0 END), 0) AS stock_used,
@@ -110,6 +114,7 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			supAdapter    sql.NullString
 			upStock       sql.NullInt64
 			upCost        sql.NullFloat64
+			priceRefCost  sql.NullFloat64
 			upChecked     sql.NullString
 		)
 		if err := rows.Scan(
@@ -123,7 +128,7 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			&d.MarginGuard, &d.MinProfitCNY, &maxCost,
 			&supName, &supAdapter, &d.WarrantyType, &d.AutoDownshelfOnOOS,
 			&d.OOSStrategy, &d.OOSHikePriceCNY,
-			&upStock, &upCost, &upChecked,
+			&upStock, &upCost, &priceRefCost, &upChecked,
 			&d.StockAvailable, &d.StockLocked, &d.StockUsed, &d.StockExpired,
 		); err != nil {
 			continue
@@ -163,6 +168,10 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 		if upCost.Valid {
 			v := upCost.Float64
 			d.UpstreamCostCNY = &v
+		}
+		if priceRefCost.Valid {
+			v := priceRefCost.Float64
+			d.PriceRefCostCNY = &v
 		}
 		d.UpstreamCheckedAt = nullStrPtr(upChecked.String)
 		out = append(out, d)
@@ -324,6 +333,10 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, r, "api", err)
 		return
 	}
+	if err := db.EnsurePhase2Migrations(r.Context(), s.Store.DB); err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
 
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
@@ -386,6 +399,11 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 			sets = append(sets, "max_cost_cny = ?")
 			args = append(args, f)
 		}
+	}
+	if _, hasPrice := raw["default_price_cny"]; hasPrice {
+		sets = append(sets, "price_ref_cost_cny = upstream_cost_cny")
+	} else if _, hasMaxCost := raw["max_cost_cny"]; hasMaxCost {
+		sets = append(sets, "price_ref_cost_cny = upstream_cost_cny")
 	}
 	if v, ok := raw["supplier_id"]; ok {
 		if v == nil {

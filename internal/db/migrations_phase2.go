@@ -42,6 +42,7 @@ func EnsurePhase2Migrations(ctx context.Context, sqlDB *sql.DB) error {
 			cols: []colDef{
 				{name: "oos_strategy", ddl: `ALTER TABLE products ADD COLUMN oos_strategy TEXT NOT NULL DEFAULT ''`},
 				{name: "oos_hike_price_cny", ddl: `ALTER TABLE products ADD COLUMN oos_hike_price_cny REAL NOT NULL DEFAULT 0`},
+				{name: "price_ref_cost_cny", ddl: `ALTER TABLE products ADD COLUMN price_ref_cost_cny REAL`},
 			},
 		},
 		{

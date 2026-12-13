@@ -94,14 +94,14 @@ func TestWatchdog_OOSAndCostBreachTriggersAutoDownshelf(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunOnce failed: %v", err)
 	}
-	if report.Checked != 3 || report.Alerted != 2 || report.Downshelved != 2 {
+	if report.Checked != 3 || report.Alerted != 2 || report.Downshelved != 1 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
 	if notifyCount != 2 {
 		t.Fatalf("expected 2 alerts, got %d", notifyCount)
 	}
-	if len(downshelvedIDs) != 2 || downshelvedIDs[0] != "xy-item-oos" || downshelvedIDs[1] != "xy-item-cost" {
-		t.Fatalf("unexpected downshelved items: %v", downshelvedIDs)
+	if len(downshelvedIDs) != 1 || downshelvedIDs[0] != "xy-item-oos" {
+		t.Fatalf("unexpected downshelved items (cost breach must follow price, not downshelf): %v", downshelvedIDs)
 	}
 
 	// Verify DB updated upstream_stock / upstream_cost_cny and platform_items status

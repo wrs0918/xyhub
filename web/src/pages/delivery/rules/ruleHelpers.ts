@@ -139,8 +139,8 @@ export const WARRANTY_OPTIONS = [
 
 export const PRODUCT_OOS_STRATEGY_OPTIONS = [
   { value: 'inherit', label: '跟随全局缺货保护设置（推荐）' },
-  { value: 'price_hike', label: '自动改为高价 ¥999 防误拍' },
-  { value: 'downshelf', label: '缺货自动下架商品' },
+  { value: 'price_hike', label: '缺货改 ¥999 防误拍；成本上涨按比例跟价' },
+  { value: 'downshelf', label: '缺货自动下架（补货重上）；成本上涨按比例跟价' },
   { value: 'alert_only', label: '仅发送通知提醒，不改商品' },
 ]
 

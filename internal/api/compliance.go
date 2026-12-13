@@ -36,6 +36,8 @@ type WatchdogProductCheckResp struct {
 	PriceProtectedCount int      `json:"price_protected_count"`
 	PriceRestoredCount  int      `json:"price_restored_count"`
 	RelistedCount       int      `json:"relisted_count,omitempty"`
+	PriceFollowedCount  int      `json:"price_followed_count,omitempty"`
+	FollowPriceCNY      *float64 `json:"follow_price_cny,omitempty"`
 	Error               *string  `json:"error,omitempty"`
 	CheckedAt           string   `json:"checked_at,omitempty"`
 }
@@ -54,6 +56,7 @@ type WatchdogStatusResp struct {
 	Relisted       int                        `json:"relisted,omitempty"`
 	PriceProtected int                        `json:"price_protected"`
 	PriceRestored  int                        `json:"price_restored"`
+	PriceFollowed  int                        `json:"price_followed,omitempty"`
 	InversionCount int                        `json:"inversion_count"`
 	LastError      *string                    `json:"last_error"`
 	Results        []WatchdogProductCheckResp `json:"results"`
@@ -436,6 +439,8 @@ func (s *Server) recordWatchdogReport(report *watchdog.RunReport, duration time.
 		}
 		action := "none"
 		switch {
+		case r.PriceFollowedCount > 0 || r.FollowPriceCNY != nil:
+			action = "price_follow"
 		case r.PriceProtectedCount > 0:
 			action = "price_hike"
 		case r.PriceRestoredCount > 0:
@@ -484,6 +489,8 @@ func (s *Server) recordWatchdogReport(report *watchdog.RunReport, duration time.
 			PriceProtectedCount: r.PriceProtectedCount,
 			PriceRestoredCount:  r.PriceRestoredCount,
 			RelistedCount:       r.RelistedCount,
+			PriceFollowedCount:  r.PriceFollowedCount,
+			FollowPriceCNY:      r.FollowPriceCNY,
 			Error:               errPtr,
 			CheckedAt:           nowStr,
 		})
@@ -495,6 +502,7 @@ func (s *Server) recordWatchdogReport(report *watchdog.RunReport, duration time.
 	s.watchdogState.Relisted = report.Relisted
 	s.watchdogState.PriceProtected = report.PriceProtected
 	s.watchdogState.PriceRestored = report.PriceRestored
+	s.watchdogState.PriceFollowed = report.PriceFollowed
 	s.watchdogState.InversionCount = invCnt
 	s.watchdogState.LastError = nil
 	s.watchdogState.Results = results

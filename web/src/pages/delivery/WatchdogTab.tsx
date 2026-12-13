@@ -44,12 +44,12 @@ const OOS_STRATEGY_OPTIONS: Array<{
   {
     value: 'price_hike',
     label: '缺货改高价防误拍',
-    desc: '上游缺货或成本倒挂时自动改为临时高价（默认 ¥999）保留商品权重，恢复库存后自动改回原价',
+    desc: '上游缺货时临时改为高价（默认 ¥999）保留权重，补货自动恢复；成本上涨时按进货价涨幅同比例上调售价',
   },
   {
     value: 'downshelf',
     label: '缺货自动下架',
-    desc: '上游缺货或成本倒挂时自动下架闲鱼在售商品',
+    desc: '上游缺货时自动下架，补货自动重新上架；成本上涨时按进货价涨幅同比例上调售价',
   },
   {
     value: 'alert_only',
@@ -186,6 +186,7 @@ export function WatchdogTab() {
         action_taken: check?.action_taken || 'none',
         price_protected: (check?.price_protected_count ?? 0) > 0,
         price_restored: (check?.price_restored_count ?? 0) > 0,
+        follow_price_cny: check?.follow_price_cny ?? null,
         alert_reason: check?.alert_reason || '',
         alert_message: check?.alert_message || '',
         checked_at: check?.checked_at || p.upstream_checked_at || null,
@@ -449,6 +450,17 @@ export function WatchdogTab() {
                         label="改价保护中，补货后自动恢复原价"
                       />
                     )}
+                    {row.action_taken === 'price_follow' && (
+                      <StatusBadge
+                        tone="success"
+                        dot
+                        label={
+                          row.follow_price_cny != null
+                            ? `成本上涨已跟价 → ¥${Number(row.follow_price_cny).toFixed(2)}`
+                            : '成本上涨已自动跟价'
+                        }
+                      />
+                    )}
                   </CardContent>
                 </Card>
               )
@@ -575,15 +587,22 @@ export function WatchdogTab() {
                         {row.action_taken && row.action_taken !== 'none' && (
                           <div className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-400">
                             保护动作：
-                            {row.action_taken === 'downshelf'
-                              ? '已自动下架'
-                              : row.action_taken === 'price_hike'
-                                ? '已临时改高价防误拍'
-                                : row.action_taken === 'price_restore'
-                                  ? '已恢复原价'
-                                  : row.action_taken === 'alert'
-                                    ? '已发送通知'
-                                    : row.action_taken}
+                            {row.action_taken === 'price_follow'
+                              ? row.follow_price_cny != null
+                                ? `成本上涨已跟价 → ¥${Number(row.follow_price_cny).toFixed(2)}`
+                                : '成本上涨已自动跟价'
+                              : row.action_taken === 'downshelf'
+                                ? '已自动下架'
+                                : row.action_taken === 'reshelf'
+                                  ? '补货已自动重新上架'
+                                  : row.action_taken === 'price_hike'
+                                    ? '已临时改高价防误拍'
+                                    : row.action_taken === 'price_restore' ||
+                                        row.action_taken === 'price_restored'
+                                      ? '已恢复原价'
+                                      : row.action_taken === 'alert'
+                                        ? '已发送通知'
+                                        : row.action_taken}
                           </div>
                         )}
                         {(row.price_protected || row.price_restored) && (

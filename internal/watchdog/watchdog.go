@@ -53,6 +53,9 @@ type ProductProbeResult struct {
 	RelistedCount       int      `json:"relisted_count,omitempty"`
 	PriceProtectedCount int      `json:"price_protected_count"`
 	PriceRestoredCount  int      `json:"price_restored_count"`
+	PriceFollowedCount  int      `json:"price_followed_count,omitempty"`
+	FollowPriceCNY      *float64 `json:"follow_price_cny,omitempty"`
+	FollowRatio         float64  `json:"follow_ratio,omitempty"`
 }
 
 // RunReport summarizes a single watchdog sweep.
@@ -63,6 +66,7 @@ type RunReport struct {
 	Relisted       int                  `json:"relisted,omitempty"`
 	PriceProtected int                  `json:"price_protected"`
 	PriceRestored  int                  `json:"price_restored"`
+	PriceFollowed  int                  `json:"price_followed,omitempty"`
 	Results        []ProductProbeResult `json:"results"`
 }
 
@@ -116,11 +120,18 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			globalHikePrice = f
 		}
 	}
+	followMaxRatio := 1.6
+	if raw, found, _ := w.Store.GetSetting(ctx, "watchdog_follow_max_ratio", ""); found {
+		if f, pErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); pErr == nil && f >= 1.05 && f <= 5.0 {
+			followMaxRatio = f
+		}
+	}
 
 	rows, err := w.Store.Reader().QueryContext(ctx, `
 		SELECT id, sku_code, name, default_price_cny, supplier_id, upstream_sku,
 		       margin_guard, min_profit_cny, max_cost_cny, auto_downshelf_on_oos,
-		       COALESCE(oos_strategy, ''), COALESCE(oos_hike_price_cny, 0)
+		       COALESCE(oos_strategy, ''), COALESCE(oos_hike_price_cny, 0),
+		       price_ref_cost_cny
 		FROM products
 		WHERE active = 1
 		  AND LOWER(delivery_mode) = 'supplier'
@@ -136,14 +147,15 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 	var products []db.Product
 	for rows.Next() {
 		var (
-			p          db.Product
-			supplierID sql.NullInt64
-			maxCost    sql.NullFloat64
+			p           db.Product
+			supplierID  sql.NullInt64
+			maxCost     sql.NullFloat64
+			priceRef    sql.NullFloat64
 		)
 		if err := rows.Scan(
 			&p.ID, &p.SKUCode, &p.Name, &p.DefaultPriceCNY, &supplierID, &p.UpstreamSKU,
 			&p.MarginGuard, &p.MinProfitCNY, &maxCost, &p.AutoDownshelfOnOOS,
-			&p.OOSStrategy, &p.OOSHikePriceCNY,
+			&p.OOSStrategy, &p.OOSHikePriceCNY, &priceRef,
 		); err != nil {
 			return nil, fmt.Errorf("scan product: %w", err)
 		}
@@ -154,6 +166,10 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 		if maxCost.Valid {
 			v := maxCost.Float64
 			p.MaxCostCNY = &v
+		}
+		if priceRef.Valid {
+			v := priceRef.Float64
+			p.PriceRefCostCNY = &v
 		}
 		products = append(products, p)
 	}
@@ -267,10 +283,20 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			}
 		}
 
+		// Baseline price_ref_cost_cny on healthy probes when not yet set (allowed even in ProbeOnly).
+		if probe.OK && up != nil && up.PriceCNY != nil && *up.PriceCNY > 0 && prod.PriceRefCostCNY == nil {
+			_, _ = w.Store.DB.ExecContext(ctx, `
+				UPDATE products SET price_ref_cost_cny = ? WHERE id = ? AND price_ref_cost_cny IS NULL
+			`, *up.PriceCNY, prod.ID)
+		}
+
 		if !probe.OK {
 			report.Alerted++
 			if !runOpts.ProbeOnly {
-				if probe.AlertReason != "lookup_failed" {
+				isOOSReason := probe.AlertReason == "out_of_stock" || probe.AlertReason == "not_found"
+				isCostReason := probe.AlertReason == "max_cost_breached" || probe.AlertReason == "min_profit_breached"
+
+				if isOOSReason {
 					// Permanent 404 with auto_downshelf_on_oos falls back to downshelf even under price_hike.
 					shouldDownshelf := effectiveStrategy == "downshelf" ||
 						(effectiveStrategy == "price_hike" && probe.AlertReason == "not_found" && prod.AutoDownshelfOnOOS)
@@ -314,10 +340,100 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 							}
 						}
 					}
-				}
-				if w.NotifyFn != nil {
-					md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
-						prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
+					if w.NotifyFn != nil {
+						md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
+							prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
+						_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
+					}
+				} else if isCostReason {
+					if (effectiveStrategy == "price_hike" || effectiveStrategy == "downshelf") && up != nil && up.PriceCNY != nil && *up.PriceCNY > 0 {
+						newCost := *up.PriceCNY
+						newPrice, ratio, newMaxCost, ok, reason := computeFollowPrice(
+							prod.DefaultPriceCNY, newCost, prod.MinProfitCNY,
+							prod.PriceRefCostCNY, prod.MaxCostCNY, followMaxRatio,
+						)
+						if ok {
+							nowFollow := db.FormatUTCTime(db.NowUTC())
+							if newMaxCost != nil {
+								_, _ = w.Store.DB.ExecContext(ctx, `
+									UPDATE products
+									SET default_price_cny = ?, max_cost_cny = ?, price_ref_cost_cny = ?, updated_at = ?
+									WHERE id = ?
+								`, newPrice, *newMaxCost, newCost, nowFollow, prod.ID)
+							} else {
+								_, _ = w.Store.DB.ExecContext(ctx, `
+									UPDATE products
+									SET default_price_cny = ?, price_ref_cost_cny = ?, updated_at = ?
+									WHERE id = ?
+								`, newPrice, newCost, nowFollow, prod.ID)
+							}
+
+							if w.RepriceFn != nil {
+								items, qErr := w.loadOnlineBoundItems(ctx, prod.ID)
+								if qErr == nil {
+									for i := range items {
+										item := items[i]
+										basePrice := item.PriceCNY
+										wasProtected := item.OOSProtected && item.PreOOSPriceCNY != nil && *item.PreOOSPriceCNY > 0
+										if wasProtected {
+											basePrice = *item.PreOOSPriceCNY
+										}
+										itemNew := roundPriceUp(basePrice * ratio)
+										if rpErr := w.RepriceFn(ctx, &item, itemNew); rpErr == nil {
+											nowItem := db.FormatUTCTime(db.NowUTC())
+											if wasProtected {
+												_, _ = w.Store.DB.ExecContext(ctx, `
+													UPDATE platform_items
+													SET price_cny = ?, oos_protected = 0, pre_oos_price_cny = NULL, oos_protected_at = NULL, updated_at = ?
+													WHERE id = ?
+												`, itemNew, nowItem, item.ID)
+											} else {
+												_, _ = w.Store.DB.ExecContext(ctx, `
+													UPDATE platform_items SET price_cny = ?, updated_at = ? WHERE id = ?
+												`, itemNew, nowItem, item.ID)
+											}
+											probe.PriceFollowedCount++
+											report.PriceFollowed++
+										}
+									}
+								}
+							}
+
+							fp := newPrice
+							probe.FollowPriceCNY = &fp
+							probe.FollowRatio = ratio
+							probe.DefaultPriceCNY = newPrice
+							probe.AlertMessage = fmt.Sprintf("%s → 已按进货价涨幅自动跟价至 ¥%.2f", probe.AlertMessage, newPrice)
+							if w.NotifyFn != nil {
+								oldCostStr := "基准"
+								if prod.PriceRefCostCNY != nil && *prod.PriceRefCostCNY > 0 {
+									oldCostStr = fmt.Sprintf("¥%.2f", *prod.PriceRefCostCNY)
+								} else if prod.MaxCostCNY != nil && *prod.MaxCostCNY > 0 {
+									oldCostStr = fmt.Sprintf("¥%.2f", *prod.MaxCostCNY)
+								}
+								md := fmt.Sprintf("**成本上涨自动跟价**\n- SKU：`%s` (%s)\n- 进货价：%s → ¥%.2f\n- 售价：¥%.2f → ¥%.2f（涨幅 +%.1f%%）\n- 同步改价在售商品数：%d",
+									prod.SKUCode, prod.Name, oldCostStr, newCost, prod.DefaultPriceCNY, newPrice, (ratio-1)*100, probe.PriceFollowedCount)
+								_ = w.NotifyFn(ctx, "watchdog_alert", "成本上涨自动跟价", md)
+							}
+						} else {
+							if reason != "" {
+								probe.AlertMessage = fmt.Sprintf("%s（%s）", probe.AlertMessage, reason)
+							}
+							if w.NotifyFn != nil {
+								md := fmt.Sprintf("**上游成本异常告警（未自动改价）**\n- SKU：`%s` (%s)\n- 原因：%s",
+									prod.SKUCode, prod.Name, probe.AlertMessage)
+								_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
+							}
+						}
+					} else if w.NotifyFn != nil {
+						md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s",
+							prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage)
+						_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
+					}
+				} else if w.NotifyFn != nil {
+					// lookup_failed
+					md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s",
+						prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage)
 					_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
 				}
 			}
@@ -402,6 +518,66 @@ func computeHikePrice(currentPrice, prodHikePrice, globalHikePrice float64) floa
 		return globalHikePrice
 	}
 	return math.Max(math.Round(currentPrice*5), currentPrice+90)
+}
+
+// roundPriceUp rounds price p up to the nearest value ending in .9 that is >= p.
+func roundPriceUp(p float64) float64 {
+	if p <= 0 {
+		return 0.9
+	}
+	return math.Round((math.Ceil(p-0.9-1e-9)+0.9)*10) / 10
+}
+
+// computeFollowPrice scales selling price proportionally to the upstream cost rise,
+// ensuring at least newCost+minProfit, rounding up to .9, and capping at maxRatio.
+func computeFollowPrice(defaultPrice, newCost, minProfit float64, refCost, maxCost *float64, maxRatio float64) (newPrice, ratio float64, newMaxCost *float64, ok bool, reason string) {
+	if defaultPrice <= 0 || newCost <= 0 {
+		return 0, 0, nil, false, "售价或成本无效"
+	}
+	if maxRatio <= 1.0 {
+		maxRatio = 1.6
+	}
+
+	var ref float64
+	if refCost != nil && *refCost > 0 {
+		ref = *refCost
+	} else {
+		var candidates []float64
+		if maxCost != nil && *maxCost > 0 {
+			candidates = append(candidates, *maxCost)
+		}
+		if defaultPrice-minProfit > 0 {
+			candidates = append(candidates, defaultPrice-minProfit)
+		}
+		if len(candidates) > 0 {
+			ref = candidates[0]
+			for _, c := range candidates[1:] {
+				if c < ref {
+					ref = c
+				}
+			}
+		} else {
+			ref = newCost
+		}
+	}
+
+	raw := defaultPrice * newCost / ref
+	if floor := newCost + minProfit; floor > raw {
+		raw = floor
+	}
+	newPrice = roundPriceUp(raw)
+	ratio = newPrice / defaultPrice
+	if ratio <= 1.0001 {
+		return 0, ratio, nil, false, "无需调价"
+	}
+	if ratio > maxRatio+1e-9 {
+		return 0, ratio, nil, false, fmt.Sprintf("涨幅 %.1f%% 超过自动跟价上限 %.0f%%，请人工确认", (ratio-1)*100, (maxRatio-1)*100)
+	}
+	if maxCost != nil && *maxCost > 0 {
+		mc := suppliers.Round2(math.Max(*maxCost*ratio, newCost))
+		newMaxCost = &mc
+	}
+	return newPrice, ratio, newMaxCost, true, ""
 }
 
 func (w *Watchdog) loadSupplier(ctx context.Context, id int64) (*db.Supplier, error) {

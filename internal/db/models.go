@@ -76,6 +76,7 @@ type Product struct {
 	AutoDownshelfOnOOS   bool       `json:"auto_downshelf_on_oos"`
 	OOSStrategy          string     `json:"oos_strategy"`
 	OOSHikePriceCNY      float64    `json:"oos_hike_price_cny"`
+	PriceRefCostCNY      *float64   `json:"price_ref_cost_cny"`
 	UpstreamStock        *int       `json:"upstream_stock"`
 	UpstreamCostCNY      *float64   `json:"upstream_cost_cny"`
 	UpstreamCheckedAt    *time.Time `json:"upstream_checked_at"`
