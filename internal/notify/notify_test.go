@@ -449,6 +449,7 @@ func TestWeComBotDaemon_SingleConnectionReuseAndCallback(t *testing.T) {
 
 	_ = store.SetSetting(ctx, "notify_wecom_bot_id", "bot-single")
 	_ = store.SetSetting(ctx, "notify_wecom_secret", "sec-single")
+	_ = store.SetSetting(ctx, "notify_wecom_chat_ids", "1:boss_01")
 
 	svc := NewService(store)
 	svc.WeComWSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -467,12 +468,6 @@ func TestWeComBotDaemon_SingleConnectionReuseAndCallback(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for WeCom bot reply")
-	}
-
-	// Verify auto-saved notify_wecom_chat_ids
-	savedChats, _, _ := store.GetSetting(ctx, "notify_wecom_chat_ids", "")
-	if savedChats != "1:boss_01" {
-		t.Fatalf("expected auto-saved chat_ids=1:boss_01, got %q", savedChats)
 	}
 
 	// Now send a notification via svc.Send — it MUST reuse the single daemon connection!
@@ -833,5 +828,253 @@ func TestLegacyHydration_AndHelpers(t *testing.T) {
 	mimeRaw := string(BuildMIMEMessage("from@qq.com", []string{"to@qq.com"}, "闲鱼告警", "纯文本", "<p>HTML</p>"))
 	if !strings.Contains(mimeRaw, "Content-Type: multipart/alternative;") || !strings.Contains(mimeRaw, "Subject: =?utf-8?b?") {
 		t.Fatalf("unexpected MIME output: %s", mimeRaw)
+	}
+}
+
+func TestWeComBotDaemon_RejectsUnauthorizedAndDoesNotAutoRegister(t *testing.T) {
+	gotReplyCh := make(chan string, 4)
+	var (
+		mu             sync.Mutex
+		handlerCalls   int
+		inboundTrigger = make(chan map[string]any, 4)
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "ok")
+
+		ctx := r.Context()
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var sub map[string]any
+		_ = json.Unmarshal(data, &sub)
+		reqID := sub["headers"].(map[string]any)["req_id"].(string)
+		resp, _ := json.Marshal(map[string]any{
+			"headers": map[string]any{"req_id": reqID},
+			"errcode": 0,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, resp)
+
+		go func() {
+			for frame := range inboundTrigger {
+				raw, _ := json.Marshal(frame)
+				if wErr := conn.Write(ctx, websocket.MessageText, raw); wErr != nil {
+					return
+				}
+			}
+		}()
+
+		for {
+			_, msgData, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var frame map[string]any
+			_ = json.Unmarshal(msgData, &frame)
+			if frame["cmd"] == "aibot_send_msg" {
+				rid := frame["headers"].(map[string]any)["req_id"].(string)
+				ack, _ := json.Marshal(map[string]any{
+					"headers": map[string]any{"req_id": rid},
+					"body":    map[string]any{"errcode": 0},
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ack)
+				if body, ok := frame["body"].(map[string]any); ok {
+					if md, ok := body["markdown"].(map[string]any); ok {
+						gotReplyCh <- md["content"].(string)
+					}
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	_ = store.SetSetting(ctx, "notify_wecom_bot_id", "bot-auth")
+	_ = store.SetSetting(ctx, "notify_wecom_secret", "sec-auth")
+
+	svc := NewService(store)
+	svc.WeComWSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+	svc.StartWeComBotDaemon(ctx, func(ctx context.Context, chatType int, chatID, userID, text string, reply func(md string)) string {
+		mu.Lock()
+		handlerCalls++
+		mu.Unlock()
+		return "executed:" + text
+	})
+
+	// 1. Empty whitelist: single chat sender must be rejected and NOT auto-saved.
+	inboundTrigger <- map[string]any{
+		"cmd": "aibot_msg_callback",
+		"body": map[string]any{
+			"chattype": "single",
+			"msgtype":  "text",
+			"from":     map[string]any{"userid": "stranger_01"},
+			"text":     map[string]any{"content": "重登"},
+		},
+	}
+
+	select {
+	case reply := <-gotReplyCh:
+		if !strings.Contains(reply, "白名单") || !strings.Contains(reply, "stranger_01") {
+			t.Fatalf("expected polite rejection reply with userID, got: %s", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for unauthorized single chat reply")
+	}
+
+	savedChats, _, _ := store.GetSetting(ctx, "notify_wecom_chat_ids", "")
+	if strings.TrimSpace(savedChats) != "" {
+		t.Fatalf("expected notify_wecom_chat_ids to remain empty, got %q", savedChats)
+	}
+
+	// 2. Group chat not in whitelist: must be rejected and include both userID and chatID.
+	_ = store.SetSetting(ctx, "notify_wecom_chat_ids", `["1:boss_01","2:ops_group"]`)
+	inboundTrigger <- map[string]any{
+		"cmd": "aibot_msg_callback",
+		"body": map[string]any{
+			"chattype": "group",
+			"chatid":   "evil_group",
+			"msgtype":  "text",
+			"from":     map[string]any{"userid": "mallory"},
+			"text":     map[string]any{"content": "待发货"},
+		},
+	}
+
+	select {
+	case reply := <-gotReplyCh:
+		if !strings.Contains(reply, "mallory") || !strings.Contains(reply, "evil_group") {
+			t.Fatalf("expected group rejection reply with userID & chatID, got: %s", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for unauthorized group reply")
+	}
+
+	mu.Lock()
+	if handlerCalls != 0 {
+		t.Fatalf("expected 0 handler calls for unauthorized messages, got %d", handlerCalls)
+	}
+	mu.Unlock()
+
+	// 3. Authorized group chat must execute handler.
+	inboundTrigger <- map[string]any{
+		"cmd": "aibot_msg_callback",
+		"body": map[string]any{
+			"chattype": "group",
+			"chatid":   "ops_group",
+			"msgtype":  "text",
+			"from":     map[string]any{"userid": "ops_member"},
+			"text":     map[string]any{"content": "状态"},
+		},
+	}
+
+	select {
+	case reply := <-gotReplyCh:
+		if reply != "executed:状态" {
+			t.Fatalf("expected authorized group command to execute, got: %s", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for authorized group reply")
+	}
+	close(inboundTrigger)
+}
+
+func TestWeComBotDaemon_DisablingChannelDisconnectsWebSocket(t *testing.T) {
+	connectedCh := make(chan struct{}, 4)
+	disconnectedCh := make(chan struct{}, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() {
+			conn.Close(websocket.StatusNormalClosure, "bye")
+			disconnectedCh <- struct{}{}
+		}()
+
+		ctx := r.Context()
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var sub map[string]any
+		_ = json.Unmarshal(data, &sub)
+		reqID := sub["headers"].(map[string]any)["req_id"].(string)
+		resp, _ := json.Marshal(map[string]any{
+			"headers": map[string]any{"req_id": reqID},
+			"errcode": 0,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, resp)
+		connectedCh <- struct{}{}
+
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	svc := NewService(store)
+	svc.WeComWSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+	svc.wecomCheckInterval = 100 * time.Millisecond
+
+	enTrue := true
+	_, _, err = svc.UpdateChannel(ctx, "wecom_bot", &enTrue, map[string]any{
+		"bot_id":   "bot-toggle",
+		"secret":   "sec-toggle",
+		"chat_ids": []string{"1:boss_01"},
+	}, false)
+	if err != nil {
+		t.Fatalf("enable wecom_bot: %v", err)
+	}
+
+	svc.StartWeComBotDaemon(ctx, nil)
+
+	select {
+	case <-connectedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial WeCom bot connection")
+	}
+
+	// Disable wecom_bot via UpdateChannel: active WS must close promptly and NOT reconnect.
+	enFalse := false
+	_, _, err = svc.UpdateChannel(ctx, "wecom_bot", &enFalse, nil, false)
+	if err != nil {
+		t.Fatalf("disable wecom_bot: %v", err)
+	}
+
+	select {
+	case <-disconnectedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for WeCom bot WS disconnect after disabling channel")
+	}
+
+	// Ensure daemon does not reconnect while disabled.
+	select {
+	case <-connectedCh:
+		t.Fatal("expected WeCom bot daemon NOT to reconnect while disabled")
+	case <-time.After(400 * time.Millisecond):
 	}
 }

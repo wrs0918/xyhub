@@ -312,6 +312,16 @@ func (s *Service) UpdateChannel(
 				slog.Warn("sync notify_wecom_chat_ids failed", "error", err)
 			}
 		}
+		if !cur.Enabled {
+			s.disconnectActiveWeComConn("channel disabled")
+		} else {
+			s.wecomMu.Lock()
+			active := s.wecomActive
+			s.wecomMu.Unlock()
+			if active != nil && (active.botID != botID || active.secret != secret) {
+				s.disconnectActiveWeComConn("credentials changed")
+			}
+		}
 	}
 
 	snap := buildChannelsSnapshot(records)

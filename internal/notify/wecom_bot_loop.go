@@ -137,6 +137,112 @@ func (s *Service) clearActiveWeComConn(active *wecomActiveConn) {
 	}
 }
 
+func (s *Service) disconnectActiveWeComConn(reason string) {
+	s.wecomMu.Lock()
+	active := s.wecomActive
+	s.wecomMu.Unlock()
+	if active != nil && active.conn != nil {
+		if err := active.conn.Close(websocket.StatusNormalClosure, reason); err != nil {
+			slog.Debug("wecom bot disconnect active conn", "reason", reason, "error", err)
+		}
+	}
+}
+
+func (s *Service) wecomBotDaemonConfig(ctx context.Context) (botID, secret string, enabled bool) {
+	if s == nil || s.Store == nil {
+		return "", "", false
+	}
+	if s.HasExplicitChannels(ctx) {
+		records := s.LoadChannels(ctx)
+		rec := records["wecom_bot"]
+		if !rec.Enabled {
+			return "", "", false
+		}
+		botID = cfgString(rec.Config, "bot_id")
+		secret = cfgString(rec.Config, "secret")
+		return botID, secret, botID != "" && secret != ""
+	}
+	rawBotID, _, _ := s.Store.GetSetting(ctx, "notify_wecom_bot_id", "")
+	rawSecret, _, _ := s.Store.GetSetting(ctx, "notify_wecom_secret", "")
+	botID = strings.TrimSpace(rawBotID)
+	secret = strings.TrimSpace(rawSecret)
+	return botID, secret, botID != "" && secret != ""
+}
+
+func (s *Service) wecomAllowedChatIDs(ctx context.Context) []string {
+	if s == nil || s.Store == nil {
+		return nil
+	}
+	if s.HasExplicitChannels(ctx) {
+		records := s.LoadChannels(ctx)
+		return cfgStringSlice(records["wecom_bot"].Config, "chat_ids")
+	}
+	raw, _, _ := s.Store.GetSetting(ctx, "notify_wecom_chat_ids", "")
+	return parseListSetting(raw)
+}
+
+func isWeComSenderAllowed(allowed []string, chatType int, chatID, userID string) bool {
+	if len(allowed) == 0 {
+		return false
+	}
+	chatID = strings.TrimSpace(chatID)
+	userID = strings.TrimSpace(userID)
+	for _, raw := range allowed {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if idx := strings.IndexByte(trimmed, ':'); idx > 0 {
+			prefix := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
+			rest := strings.TrimSpace(trimmed[idx+1:])
+			if rest == "" {
+				continue
+			}
+			switch prefix {
+			case "1", "single", "user":
+				if (userID != "" && rest == userID) || (chatType == 1 && chatID != "" && rest == chatID) {
+					return true
+				}
+				continue
+			case "2", "group":
+				if chatType == 2 && chatID != "" && rest == chatID {
+					return true
+				}
+				continue
+			}
+		}
+		if (chatID != "" && trimmed == chatID) || (userID != "" && trimmed == userID) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildWeComUnauthorizedReply(chatType int, chatID, userID string) string {
+	displayUser := userID
+	if displayUser == "" {
+		displayUser = "未知"
+	}
+	if chatType == 2 {
+		hint := fmt.Sprintf("`2:%s`（授权本群）", chatID)
+		if userID != "" {
+			hint = fmt.Sprintf("`2:%s`（授权本群）或 `1:%s`（仅授权本人）", chatID, userID)
+		}
+		return fmt.Sprintf(
+			"当前会话尚未加入企微机器人白名单，已拒绝执行运维指令。\n> 发送者 UserID：`%s`\n> 群会话 ChatID：`%s`\n\n如需授权，请管理员在后台【系统设置 → 消息通知 → 企业微信智能机器人】将 %s 加入会话白名单。",
+			displayUser, chatID, hint,
+		)
+	}
+	target := userID
+	if target == "" {
+		target = chatID
+	}
+	return fmt.Sprintf(
+		"当前会话尚未加入企微机器人白名单，已拒绝执行运维指令。\n> 发送者 UserID：`%s`\n> 会话 ChatID：`%s`\n\n如需授权，请管理员在后台【系统设置 → 消息通知 → 企业微信智能机器人】将 `1:%s` 加入会话白名单。",
+		displayUser, chatID, target,
+	)
+}
+
 func (s *Service) sendWeComViaActiveOrEphemeral(ctx context.Context, botID, secret string, chatIDs []string, markdown string) (bool, string) {
 	botID = strings.TrimSpace(botID)
 	secret = strings.TrimSpace(secret)
@@ -204,6 +310,10 @@ func (s *Service) StartWeComBotDaemon(ctx context.Context, handler func(ctx cont
 
 func (s *Service) runWeComBotLoop(ctx context.Context, handler WeComBotHandler) {
 	backoff := 2 * time.Second
+	idlePoll := 15 * time.Second
+	if s.wecomCheckInterval > 0 {
+		idlePoll = s.wecomCheckInterval
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -211,12 +321,9 @@ func (s *Service) runWeComBotLoop(ctx context.Context, handler WeComBotHandler) 
 		default:
 		}
 
-		botID, _, _ := s.Store.GetSetting(ctx, "notify_wecom_bot_id", "")
-		secret, _, _ := s.Store.GetSetting(ctx, "notify_wecom_secret", "")
-		botID = strings.TrimSpace(botID)
-		secret = strings.TrimSpace(secret)
-		if botID == "" || secret == "" {
-			timer := time.NewTimer(15 * time.Second)
+		botID, secret, enabled := s.wecomBotDaemonConfig(ctx)
+		if !enabled {
+			timer := time.NewTimer(idlePoll)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -311,18 +418,21 @@ func (s *Service) runWeComBotSession(ctx context.Context, botID, secret string, 
 	slog.Info("wecom bot persistent WebSocket connected", "bot_id", botID)
 
 	// Heartbeat + settings change monitor goroutine.
+	heartbeatInterval := 30 * time.Second
+	if s.wecomCheckInterval > 0 {
+		heartbeatInterval = s.wecomCheckInterval
+	}
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-sessionCtx.Done():
 				return
 			case <-ticker.C:
-				curBot, _, _ := s.Store.GetSetting(sessionCtx, "notify_wecom_bot_id", "")
-				curSec, _, _ := s.Store.GetSetting(sessionCtx, "notify_wecom_secret", "")
-				if strings.TrimSpace(curBot) != botID || strings.TrimSpace(curSec) != secret {
-					if cErr := conn.Close(websocket.StatusNormalClosure, "config changed"); cErr != nil {
+				curBot, curSec, curEnabled := s.wecomBotDaemonConfig(sessionCtx)
+				if !curEnabled || curBot != botID || curSec != secret {
+					if cErr := conn.Close(websocket.StatusNormalClosure, "config changed or disabled"); cErr != nil {
 						slog.Debug("wecom bot close on config change", "error", cErr)
 					}
 					return
@@ -415,17 +525,23 @@ func (s *Service) handleWeComMsgCallback(ctx context.Context, botID, secret stri
 		if userID != "" {
 			chatID = userID
 		}
-		// Auto-save 1:<userid> into notify_wecom_chat_ids if empty.
-		if userID != "" && s.Store != nil {
-			existing, _, _ := s.Store.GetSetting(ctx, "notify_wecom_chat_ids", "")
-			if strings.TrimSpace(existing) == "" {
-				if err := s.Store.SetSetting(ctx, "notify_wecom_chat_ids", "1:"+userID); err != nil {
-					slog.Warn("wecom bot save notify_wecom_chat_ids failed", "error", err)
-				}
-			}
-		}
 	}
 	if chatID == "" {
+		return
+	}
+
+	allowed := s.wecomAllowedChatIDs(ctx)
+	if !isWeComSenderAllowed(allowed, chatType, chatID, userID) {
+		slog.Warn("wecom bot command rejected: sender/chat not in whitelist",
+			"chat_type", chatType,
+			"chat_id", chatID,
+			"user_id", userID,
+		)
+		go func() {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer rCancel()
+			s.sendWeComReply(rCtx, botID, secret, chatType, chatID, buildWeComUnauthorizedReply(chatType, chatID, userID))
+		}()
 		return
 	}
 	if handler == nil {

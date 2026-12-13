@@ -37,8 +37,9 @@ type Service struct {
 	guardMu sync.Mutex
 	guard   *AlertGuard
 
-	wecomMu     sync.Mutex
-	wecomActive *wecomActiveConn
+	wecomMu            sync.Mutex
+	wecomActive        *wecomActiveConn
+	wecomCheckInterval time.Duration // optional override for tests; defaults to 30s heartbeat / 15s idle poll
 }
 
 // NewService constructs a notification Service with sensible defaults.
