@@ -3,7 +3,9 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,12 +76,48 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	sqlDB.SetMaxIdleConns(1)
 	sqlDB.SetConnMaxLifetime(0)
 
-	if err := sqlDB.PingContext(ctx); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("ping sqlite: %w", err)
+	if err := PingAndMigrate(ctx, sqlDB); err != nil {
+		return nil, errors.Join(err, sqlDB.Close())
 	}
 
-	// Ensure pragmas are active on the writer connection.
+	readDB := sqlDB
+	if !isMemory {
+		readDSN := buildSQLiteDSN(trimmed, true)
+		rdb, err := sql.Open("sqlite", readDSN)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("open sqlite read pool: %w", err), sqlDB.Close())
+		}
+		maxReaders := runtime.NumCPU() * 2
+		if maxReaders < 8 {
+			maxReaders = 8
+		}
+		if maxReaders > 32 {
+			maxReaders = 32
+		}
+		rdb.SetMaxOpenConns(maxReaders)
+		rdb.SetMaxIdleConns(maxReaders)
+		rdb.SetConnMaxLifetime(0)
+		readDB = rdb
+		readDB.SetConnMaxIdleTime(2 * time.Minute)
+		if err := readDB.PingContext(ctx); err != nil {
+			return nil, errors.Join(fmt.Errorf("ping sqlite read pool: %w", err), readDB.Close(), sqlDB.Close())
+		}
+	}
+
+	return &Store{
+		DB:            sqlDB,
+		ReadDB:        readDB,
+		settingsCache: make(map[string]cachedSetting, 16),
+	}, nil
+}
+
+// PingAndMigrate configures writer pragmas, runs all idempotent schema migrations
+// (including EnsureRefactorMigrations), and deduplicates float64-corrupted 19-digit orders.
+func PingAndMigrate(ctx context.Context, sqlDB *sql.DB) error {
+	if err := sqlDB.PingContext(ctx); err != nil {
+		return fmt.Errorf("ping sqlite: %w", err)
+	}
+
 	writerPragmas := []string{
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA busy_timeout=15000",
@@ -92,56 +130,37 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	}
 	for _, pragma := range writerPragmas {
 		if _, err := sqlDB.ExecContext(ctx, pragma); err != nil {
-			_ = sqlDB.Close()
-			return nil, fmt.Errorf("exec %s: %w", pragma, err)
+			return fmt.Errorf("exec %s: %w", pragma, err)
 		}
 	}
 
 	if err := Migrate(ctx, sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate sqlite: %w", err)
+		return fmt.Errorf("migrate sqlite: %w", err)
 	}
 	if err := EnsureAICSMigrations(ctx, sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate ai cs: %w", err)
+		return fmt.Errorf("migrate ai cs: %w", err)
 	}
 	if err := EnsureStockOpsMigrations(ctx, sqlDB); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate stock ops: %w", err)
+		return fmt.Errorf("migrate stock ops: %w", err)
 	}
-	_, _ = DedupFloat64CorruptedOrders(ctx, sqlDB)
-
-	readDB := sqlDB
-	if !isMemory {
-		readDSN := buildSQLiteDSN(trimmed, true)
-		rdb, err := sql.Open("sqlite", readDSN)
-		if err != nil {
-			_ = sqlDB.Close()
-			return nil, fmt.Errorf("open sqlite read pool: %w", err)
-		}
-		maxReaders := runtime.NumCPU() * 2
-		if maxReaders < 8 {
-			maxReaders = 8
-		}
-		if maxReaders > 32 {
-			maxReaders = 32
-		}
-		rdb.SetMaxOpenConns(maxReaders)
-		rdb.SetMaxIdleConns(maxReaders)
-		rdb.SetConnMaxLifetime(0)
-		if err := rdb.PingContext(ctx); err != nil {
-			_ = rdb.Close()
-			_ = sqlDB.Close()
-			return nil, fmt.Errorf("ping sqlite read pool: %w", err)
-		}
-		readDB = rdb
+	if err := EnsureKeepAliveMigrations(ctx, sqlDB); err != nil {
+		return fmt.Errorf("migrate keepalive: %w", err)
 	}
-
-	return &Store{
-		DB:            sqlDB,
-		ReadDB:        readDB,
-		settingsCache: make(map[string]cachedSetting, 16),
-	}, nil
+	if err := EnsurePhase2Migrations(ctx, sqlDB); err != nil {
+		return fmt.Errorf("migrate phase2: %w", err)
+	}
+	if err := EnsurePerfMigrations(ctx, sqlDB); err != nil {
+		return fmt.Errorf("migrate perf indexes: %w", err)
+	}
+	if err := EnsureRefactorMigrations(ctx, sqlDB); err != nil {
+		return fmt.Errorf("migrate refactor schema: %w", err)
+	}
+	if merged, err := DedupFloat64CorruptedOrders(ctx, sqlDB); err != nil {
+		return fmt.Errorf("dedup float64 corrupted orders: %w", err)
+	} else if merged > 0 {
+		slog.Info("deduplicated float64-corrupted orders on startup", "merged", merged)
+	}
+	return nil
 }
 
 // Close closes both the read and write SQLite connection pools.
@@ -156,10 +175,7 @@ func (s *Store) Close() error {
 	if s.DB != nil {
 		err2 = s.DB.Close()
 	}
-	if err2 != nil {
-		return err2
-	}
-	return err1
+	return errors.Join(err2, err1)
 }
 
 func buildSQLiteDSN(path string, readOnly bool) string {
@@ -255,7 +271,7 @@ func (s *Store) GetSetting(ctx context.Context, key, defaultVal string) (string,
 
 	var val string
 	err := s.Reader().QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		s.settingsMu.Lock()
 		if s.settingsCache == nil {
 			s.settingsCache = make(map[string]cachedSetting, 16)

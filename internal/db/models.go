@@ -13,9 +13,13 @@ type Account struct {
 	WSConnected  bool       `json:"ws_connected"`
 	Status       string     `json:"status"`
 	CookieStatus string     `json:"cookie_status"`
-	LastError    string     `json:"last_error"`
-	LastSeenAt   *time.Time `json:"last_seen_at"`
-	AutoReply    bool       `json:"auto_reply"`
+	LastError       string     `json:"last_error"`
+	LastSeenAt      *time.Time `json:"last_seen_at"`
+	DeviceID        string     `json:"device_id"`
+	LastKeepaliveAt *time.Time `json:"last_keepalive_at"`
+	KeepaliveStatus string     `json:"keepalive_status"`
+	KeepaliveError  string     `json:"keepalive_error"`
+	AutoReply       bool       `json:"auto_reply"`
 	AutoDelivery bool       `json:"auto_delivery"`
 	AutoPolish   bool       `json:"auto_polish"`
 	AutoRate     bool       `json:"auto_rate"`
@@ -70,6 +74,8 @@ type Product struct {
 	Active               bool       `json:"active"`
 	WarrantyType         string     `json:"warranty_type"` // first_login | full_period | none
 	AutoDownshelfOnOOS   bool       `json:"auto_downshelf_on_oos"`
+	OOSStrategy          string     `json:"oos_strategy"`
+	OOSHikePriceCNY      float64    `json:"oos_hike_price_cny"`
 	UpstreamStock        *int       `json:"upstream_stock"`
 	UpstreamCostCNY      *float64   `json:"upstream_cost_cny"`
 	UpstreamCheckedAt    *time.Time `json:"upstream_checked_at"`
@@ -95,6 +101,9 @@ type PlatformItem struct {
 	ViewCount      int        `json:"view_count"`
 	PolishedAt     *time.Time `json:"polished_at"`
 	RelistedItemID string     `json:"relisted_item_id"`
+	OOSProtected   bool       `json:"oos_protected"`
+	PreOOSPriceCNY *float64   `json:"pre_oos_price_cny"`
+	OOSProtectedAt *time.Time `json:"oos_protected_at"`
 	SyncedAt       time.Time  `json:"synced_at"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
@@ -119,6 +128,7 @@ type Listing struct {
 	Status          string     `json:"status"`
 	IsPreset        bool       `json:"is_preset"`
 	SourceListingID *int64     `json:"source_listing_id"`
+	SourceItemID    string     `json:"source_item_id"`
 	ScheduledAt     *time.Time `json:"scheduled_at"`
 	PublishedAt     *time.Time `json:"published_at"`
 	LastError       string     `json:"last_error"`
@@ -227,6 +237,7 @@ type Order struct {
 	Status         string     `json:"status"`
 	Source         string     `json:"source"`
 	Channel        string     `json:"channel"` // xianyu | sellauth | digiseller | inbound | redeem
+	SKUSpec        string     `json:"sku_spec"`
 	IsHistory      bool       `json:"is_history"`
 	OrderCreatedAt *time.Time `json:"order_created_at"`
 	PaidAt         *time.Time `json:"paid_at"`
@@ -235,6 +246,7 @@ type Order struct {
 	RefundAt       *time.Time `json:"refund_at"`
 	ClosedAt       *time.Time `json:"closed_at"`
 	RatedAt        *time.Time `json:"rated_at"`
+	NudgeSentAt    *time.Time `json:"nudge_sent_at"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
@@ -264,32 +276,65 @@ type SyncState struct {
 
 // InventoryItem mirrors the `inventory_items` table.
 type InventoryItem struct {
-	ID          int64      `json:"id"`
-	ProductID   int64      `json:"product_id"`
-	Content     string     `json:"content"`
-	ContentHash string     `json:"content_hash"`
-	OrderID     *int64     `json:"order_id"`
-	OrderNo     string     `json:"order_no"`
-	ConsumedAt  *time.Time `json:"consumed_at"`
-	CreatedAt   time.Time  `json:"created_at"`
+	ID            int64      `json:"id"`
+	ProductID     int64      `json:"product_id"`
+	Content       string     `json:"content"`
+	ContentHash   string     `json:"content_hash"`
+	OrderID       *int64     `json:"order_id"`
+	OrderNo       string     `json:"order_no"`
+	ConsumedAt    *time.Time `json:"consumed_at"`
+	ExpiresAt     *time.Time `json:"expires_at"`
+	BatchTag      string     `json:"batch_tag"`
+	Status        string     `json:"status"` // available | locked | consumed | expired
+	LockedOrderID *int64     `json:"locked_order_id"`
+	LockedOrderNo string     `json:"locked_order_no"`
+	LockedSKUKey  string     `json:"locked_sku_key"`
+	LockedAt      *time.Time `json:"locked_at"`
+	LockExpiresAt *time.Time `json:"lock_expires_at"`
+	CreatedAt     time.Time  `json:"created_at"`
 }
 
 // Fulfillment mirrors the `fulfillments` table.
 type Fulfillment struct {
-	ID               int64     `json:"id"`
-	OrderID          int64     `json:"order_id"`
-	Status           string    `json:"status"`
-	Mode             string    `json:"mode"`
-	ExternalOrderID  string    `json:"external_order_id"`
-	DeliveredContent string    `json:"delivered_content"`
-	ShipConfirmed    bool      `json:"ship_confirmed"`
-	MsgSent          bool      `json:"msg_sent"`
-	Error            string    `json:"error"`
-	SupplierID       *int64    `json:"supplier_id"`
-	CostCNY          *float64  `json:"cost_cny"`
-	UpstreamStatus   string    `json:"upstream_status"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	ID                int64      `json:"id"`
+	OrderID           int64      `json:"order_id"`
+	OrderNo           string     `json:"order_no"`
+	SKUKey            string     `json:"sku_key"`
+	Status            string     `json:"status"`
+	Mode              string     `json:"mode"`
+	ExternalOrderID   string     `json:"external_order_id"`
+	DeliveredContent  string     `json:"delivered_content"`
+	ShipConfirmed     bool       `json:"ship_confirmed"`
+	MsgSent           bool       `json:"msg_sent"`
+	Error             string     `json:"error"`
+	ErrorCategory     string     `json:"error_category"`
+	ErrorCode         string     `json:"error_code"`
+	Retryable         bool       `json:"retryable"`
+	FailedStage       string     `json:"failed_stage"`
+	RetryCount        int        `json:"retry_count"`
+	LastErrorAt       *time.Time `json:"last_error_at"`
+	SupplierID        *int64     `json:"supplier_id"`
+	CostCNY           *float64   `json:"cost_cny"`
+	UpstreamStatus    string     `json:"upstream_status"`
+	SubDeliveriesJSON string     `json:"sub_deliveries_json,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+// FulfillmentSlot mirrors the `fulfillment_slots` per-unit slot ledger table.
+type FulfillmentSlot struct {
+	ID                  int64     `json:"id"`
+	FulfillmentID       int64     `json:"fulfillment_id"`
+	OrderNo             string    `json:"order_no"`
+	SKUKey              string    `json:"sku_key"`
+	SlotIndex           int       `json:"slot_index"`
+	State               string    `json:"state"` // claimed | locked | delivered | rolled_back
+	InventoryItemID     *int64    `json:"inventory_item_id"`
+	UpstreamOrderID     string    `json:"upstream_order_id"`
+	ContentCipherOrText string    `json:"content_cipher_or_text"`
+	CostCNY             *float64  `json:"cost_cny"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // AdminSession mirrors the `admin_sessions` table.

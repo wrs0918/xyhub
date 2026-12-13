@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
 )
+
+var aicsMigratedDBs sync.Map // map[*sql.DB]struct{}
 
 // DefaultAICSSystemPrompt is the built-in system prompt seeded for AI Smart Customer Service.
 const DefaultAICSSystemPrompt = "你是闲鱼数字商品店铺的智能客服助手。请用礼貌、自然、简洁的中文在闲鱼站内回复买家咨询（一般控制在 1~3 句话）。" +
@@ -34,10 +37,15 @@ func EnsureAICSMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if sqlDB == nil {
 		return fmt.Errorf("sqlDB is nil")
 	}
+	if _, ok := aicsMigratedDBs.Load(sqlDB); ok {
+		return nil
+	}
 
+	readyCount := 0
 	if cols, err := tableColumns(ctx, sqlDB, "chat_conversations"); err != nil {
 		return fmt.Errorf("inspect chat_conversations: %w", err)
 	} else if len(cols) > 0 {
+		readyCount++
 		if _, ok := cols["ai_paused_until"]; !ok {
 			if _, err := sqlDB.ExecContext(ctx, `ALTER TABLE chat_conversations ADD COLUMN ai_paused_until DATETIME`); err != nil {
 				return fmt.Errorf("alter chat_conversations.ai_paused_until: %w", err)
@@ -51,6 +59,7 @@ func EnsureAICSMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if cols, err := tableColumns(ctx, sqlDB, "products"); err != nil {
 		return fmt.Errorf("inspect products: %w", err)
 	} else if len(cols) > 0 {
+		readyCount++
 		if _, ok := cols["min_price_cny"]; !ok {
 			if _, err := sqlDB.ExecContext(ctx, `ALTER TABLE products ADD COLUMN min_price_cny REAL NOT NULL DEFAULT 0`); err != nil {
 				return fmt.Errorf("alter products.min_price_cny: %w", err)
@@ -61,6 +70,7 @@ func EnsureAICSMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if cols, err := tableColumns(ctx, sqlDB, "settings"); err != nil {
 		return fmt.Errorf("inspect settings: %w", err)
 	} else if len(cols) > 0 {
+		readyCount++
 		for _, kv := range defaultAICSSettings {
 			if _, err := sqlDB.ExecContext(ctx, `INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)`, kv.key, kv.val); err != nil {
 				return fmt.Errorf("seed setting %s: %w", kv.key, err)
@@ -68,5 +78,8 @@ func EnsureAICSMigrations(ctx context.Context, sqlDB *sql.DB) error {
 		}
 	}
 
+	if readyCount == 3 {
+		aicsMigratedDBs.Store(sqlDB, struct{}{})
+	}
 	return nil
 }

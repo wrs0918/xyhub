@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -75,6 +76,8 @@ type dedupOrderRow struct {
 type dedupFulfillmentRow struct {
 	ID               int64
 	OrderID          int64
+	OrderNo          string
+	SKUKey           string
 	Status           string
 	Mode             string
 	ExternalOrderID  string
@@ -82,6 +85,10 @@ type dedupFulfillmentRow struct {
 	ShipConfirmed    bool
 	MsgSent          bool
 	Error            string
+	ErrorCategory    string
+	ErrorCode        string
+	Retryable        bool
+	FailedStage      string
 	SupplierID       sql.NullInt64
 	CostCNY          sql.NullFloat64
 	UpstreamStatus   string
@@ -189,7 +196,11 @@ func isSameOrderTwin(exact, corrupted dedupOrderRow) bool {
 }
 
 func isNoSuchTableErr(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "no such table")
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "no such table") || strings.Contains(lower, "no such column")
 }
 
 // DedupFloat64CorruptedOrders safely and idempotently detects and merges
@@ -220,6 +231,7 @@ func DedupFloat64CorruptedOrders(ctx context.Context, sqlDB *sql.DB) (int, error
 		}
 		return 0, fmt.Errorf("dedup scan orders: %w", err)
 	}
+	defer rows.Close()
 
 	type accOrderKey struct {
 		accountID int64
@@ -242,7 +254,15 @@ func DedupFloat64CorruptedOrders(ctx context.Context, sqlDB *sql.DB) (int, error
 		allOrders = append(allOrders, r)
 		byKey[accOrderKey{accountID: r.AccountID, orderNo: r.OrderNo}] = r
 	}
-	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		if closeErr := rows.Close(); closeErr != nil {
+			return 0, fmt.Errorf("dedup iterate orders: %w", err)
+		}
+		return 0, fmt.Errorf("dedup iterate orders: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("dedup close orders rows: %w", err)
+	}
 
 	merged := 0
 	consumedCorrupted := make(map[int64]bool)
@@ -283,6 +303,7 @@ func DedupFloat64CorruptedOrders(ctx context.Context, sqlDB *sql.DB) (int, error
 		}
 		return merged, fmt.Errorf("dedup scan chat_conversations: %w", err)
 	}
+	defer convRows.Close()
 	type convFix struct {
 		orderID  int64
 		accID    int64
@@ -299,7 +320,15 @@ func DedupFloat64CorruptedOrders(ctx context.Context, sqlDB *sql.DB) (int, error
 			fixes = append(fixes, f)
 		}
 	}
-	_ = convRows.Close()
+	if err := convRows.Err(); err != nil {
+		if closeErr := convRows.Close(); closeErr != nil {
+			return merged, fmt.Errorf("dedup iterate chat_conversations: %w", err)
+		}
+		return merged, fmt.Errorf("dedup iterate chat_conversations: %w", err)
+	}
+	if err := convRows.Close(); err != nil {
+		return merged, fmt.Errorf("dedup close chat_conversations rows: %w", err)
+	}
 
 	for _, f := range fixes {
 		if consumedCorrupted[f.orderID] {
@@ -384,8 +413,8 @@ func mergeOrderTwinTx(ctx context.Context, sqlDB *sql.DB, exact, corrupted dedup
 		return fmt.Errorf("merge order %d<-%d: %w", exact.ID, corrupted.ID, err)
 	}
 
-	// 2. Merge fulfillments (unique on order_id).
-	if err := mergeFulfillmentTx(ctx, tx, exact.ID, corrupted.ID, nowStr); err != nil {
+	// 2. Merge fulfillments (unique on order_id and (order_no, sku_key)) + fulfillment_slots.
+	if err := mergeFulfillmentTx(ctx, tx, exact.ID, exact.OrderNo, corrupted.ID, corrupted.OrderNo, nowStr); err != nil {
 		return err
 	}
 
@@ -394,6 +423,20 @@ func mergeOrderTwinTx(ctx context.Context, sqlDB *sql.DB, exact, corrupted dedup
 		UPDATE inventory_items SET order_id = ?, order_no = ? WHERE order_id = ? OR order_no = ?
 	`, exact.ID, exact.OrderNo, corrupted.ID, corrupted.OrderNo); err != nil && !isNoSuchTableErr(err) {
 		return fmt.Errorf("repoint inventory_items: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE inventory_items
+		SET locked_order_id = ?, locked_order_no = ?
+		WHERE locked_order_id = ? OR locked_order_no = ?
+	`, exact.ID, exact.OrderNo, corrupted.ID, corrupted.OrderNo); err != nil && !isNoSuchTableErr(err) {
+		return fmt.Errorf("repoint locked inventory_items: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE order_operation_logs
+		SET order_id = ?, order_no = ?
+		WHERE order_id = ? OR order_no = ?
+	`, exact.ID, exact.OrderNo, corrupted.ID, corrupted.OrderNo); err != nil && !isNoSuchTableErr(err) {
+		return fmt.Errorf("repoint order_operation_logs: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE redeem_codes SET order_id = ? WHERE order_id = ?
@@ -417,14 +460,32 @@ func mergeOrderTwinTx(ctx context.Context, sqlDB *sql.DB, exact, corrupted dedup
 func loadFulfillmentTx(ctx context.Context, tx *sql.Tx, orderID int64) (*dedupFulfillmentRow, error) {
 	var f dedupFulfillmentRow
 	err := tx.QueryRowContext(ctx, `
-		SELECT id, order_id, status, mode, external_order_id, delivered_content,
-		       ship_confirmed, msg_sent, error, supplier_id, cost_cny, upstream_status
+		SELECT id, order_id, COALESCE(order_no, ''), COALESCE(NULLIF(TRIM(sku_key), ''), 'default'),
+		       status, mode, external_order_id, delivered_content,
+		       ship_confirmed, msg_sent, error,
+		       COALESCE(error_category, ''), COALESCE(error_code, ''), COALESCE(retryable, 0), COALESCE(failed_stage, ''),
+		       supplier_id, cost_cny, upstream_status
 		FROM fulfillments WHERE order_id = ?
 	`, orderID).Scan(
-		&f.ID, &f.OrderID, &f.Status, &f.Mode, &f.ExternalOrderID, &f.DeliveredContent,
-		&f.ShipConfirmed, &f.MsgSent, &f.Error, &f.SupplierID, &f.CostCNY, &f.UpstreamStatus,
+		&f.ID, &f.OrderID, &f.OrderNo, &f.SKUKey,
+		&f.Status, &f.Mode, &f.ExternalOrderID, &f.DeliveredContent,
+		&f.ShipConfirmed, &f.MsgSent, &f.Error,
+		&f.ErrorCategory, &f.ErrorCode, &f.Retryable, &f.FailedStage,
+		&f.SupplierID, &f.CostCNY, &f.UpstreamStatus,
 	)
-	if err == sql.ErrNoRows {
+	if err != nil && isNoSuchTableErr(err) {
+		// Fallback for legacy unmigrated tables lacking refactor columns.
+		err = tx.QueryRowContext(ctx, `
+			SELECT id, order_id, status, mode, external_order_id, delivered_content,
+			       ship_confirmed, msg_sent, error, supplier_id, cost_cny, upstream_status
+			FROM fulfillments WHERE order_id = ?
+		`, orderID).Scan(
+			&f.ID, &f.OrderID, &f.Status, &f.Mode, &f.ExternalOrderID, &f.DeliveredContent,
+			&f.ShipConfirmed, &f.MsgSent, &f.Error, &f.SupplierID, &f.CostCNY, &f.UpstreamStatus,
+		)
+		f.SKUKey = "default"
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -436,28 +497,144 @@ func loadFulfillmentTx(ctx context.Context, tx *sql.Tx, orderID int64) (*dedupFu
 	return &f, nil
 }
 
-func mergeFulfillmentTx(ctx context.Context, tx *sql.Tx, exactOrderID, corruptedOrderID int64, nowStr string) error {
+func mergeFulfillmentSlotsTx(ctx context.Context, tx *sql.Tx, targetFulfillmentID int64, exactOrderNo string, sourceFulfillmentID int64, corruptedOrderNo, nowStr string) error {
+	// Remove conflicting corrupted slots where target already holds (exactOrderNo, sku_key, slot_index),
+	// first backfilling any missing deliverable fields onto the exact slot.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE fulfillment_slots
+		SET state = CASE
+		        WHEN state = 'delivered' THEN state
+		        WHEN EXISTS (
+		            SELECT 1 FROM fulfillment_slots cs
+		            WHERE (cs.fulfillment_id = ? OR cs.order_no = ?)
+		              AND cs.sku_key = fulfillment_slots.sku_key
+		              AND cs.slot_index = fulfillment_slots.slot_index
+		              AND cs.state = 'delivered'
+		        ) THEN 'delivered'
+		        ELSE state
+		    END,
+		    inventory_item_id = COALESCE(inventory_item_id, (
+		        SELECT cs.inventory_item_id FROM fulfillment_slots cs
+		        WHERE (cs.fulfillment_id = ? OR cs.order_no = ?)
+		          AND cs.sku_key = fulfillment_slots.sku_key
+		          AND cs.slot_index = fulfillment_slots.slot_index
+		          AND cs.inventory_item_id IS NOT NULL
+		        LIMIT 1
+		    )),
+		    upstream_order_id = CASE
+		        WHEN TRIM(upstream_order_id) != '' THEN upstream_order_id
+		        ELSE COALESCE((
+		            SELECT cs.upstream_order_id FROM fulfillment_slots cs
+		            WHERE (cs.fulfillment_id = ? OR cs.order_no = ?)
+		              AND cs.sku_key = fulfillment_slots.sku_key
+		              AND cs.slot_index = fulfillment_slots.slot_index
+		              AND TRIM(cs.upstream_order_id) != ''
+		            LIMIT 1
+		        ), '')
+		    END,
+		    content_cipher_or_text = CASE
+		        WHEN TRIM(content_cipher_or_text) != '' THEN content_cipher_or_text
+		        ELSE COALESCE((
+		            SELECT cs.content_cipher_or_text FROM fulfillment_slots cs
+		            WHERE (cs.fulfillment_id = ? OR cs.order_no = ?)
+		              AND cs.sku_key = fulfillment_slots.sku_key
+		              AND cs.slot_index = fulfillment_slots.slot_index
+		              AND TRIM(cs.content_cipher_or_text) != ''
+		            LIMIT 1
+		        ), '')
+		    END,
+		    cost_cny = COALESCE(cost_cny, (
+		        SELECT cs.cost_cny FROM fulfillment_slots cs
+		        WHERE (cs.fulfillment_id = ? OR cs.order_no = ?)
+		          AND cs.sku_key = fulfillment_slots.sku_key
+		          AND cs.slot_index = fulfillment_slots.slot_index
+		          AND cs.cost_cny IS NOT NULL
+		        LIMIT 1
+		    )),
+		    updated_at = ?
+		WHERE order_no = ?
+	`,
+		sourceFulfillmentID, corruptedOrderNo,
+		sourceFulfillmentID, corruptedOrderNo,
+		sourceFulfillmentID, corruptedOrderNo,
+		sourceFulfillmentID, corruptedOrderNo,
+		sourceFulfillmentID, corruptedOrderNo,
+		nowStr, exactOrderNo,
+	); err != nil && !isNoSuchTableErr(err) {
+		return fmt.Errorf("merge overlapping fulfillment_slots: %w", err)
+	}
+
+	// Delete overlapping corrupted slots before re-pointing remaining corrupted slots.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM fulfillment_slots
+		WHERE (fulfillment_id = ? OR order_no = ?)
+		  AND order_no != ?
+		  AND EXISTS (
+			SELECT 1 FROM fulfillment_slots es
+			WHERE es.order_no = ?
+			  AND es.sku_key = fulfillment_slots.sku_key
+			  AND es.slot_index = fulfillment_slots.slot_index
+		  )
+	`, sourceFulfillmentID, corruptedOrderNo, exactOrderNo, exactOrderNo); err != nil && !isNoSuchTableErr(err) {
+		return fmt.Errorf("delete overlapping corrupted fulfillment_slots: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE fulfillment_slots
+		SET fulfillment_id = ?, order_no = ?, updated_at = ?
+		WHERE fulfillment_id = ? OR order_no = ?
+	`, targetFulfillmentID, exactOrderNo, nowStr, sourceFulfillmentID, corruptedOrderNo); err != nil && !isNoSuchTableErr(err) {
+		return fmt.Errorf("repoint fulfillment_slots: %w", err)
+	}
+	return nil
+}
+
+func mergeFulfillmentTx(ctx context.Context, tx *sql.Tx, exactOrderID int64, exactOrderNo string, corruptedOrderID int64, corruptedOrderNo, nowStr string) error {
 	corF, err := loadFulfillmentTx(ctx, tx, corruptedOrderID)
 	if err != nil {
 		return fmt.Errorf("load corrupted fulfillment: %w", err)
-	}
-	if corF == nil {
-		return nil
 	}
 	exF, err := loadFulfillmentTx(ctx, tx, exactOrderID)
 	if err != nil {
 		return fmt.Errorf("load exact fulfillment: %w", err)
 	}
+	if corF == nil {
+		if exF != nil && strings.TrimSpace(exF.OrderNo) != exactOrderNo {
+			if _, uErr := tx.ExecContext(ctx, `UPDATE fulfillments SET order_no = ?, updated_at = ? WHERE id = ?`, exactOrderNo, nowStr, exF.ID); uErr != nil && !isNoSuchTableErr(uErr) {
+				return fmt.Errorf("backfill exact fulfillment order_no: %w", uErr)
+			}
+		}
+		return nil
+	}
 	if exF == nil {
-		// Re-point corrupted fulfillment directly to exact order.
-		_, err = tx.ExecContext(ctx, `UPDATE fulfillments SET order_id = ?, updated_at = ? WHERE id = ?`, exactOrderID, nowStr, corF.ID)
+		// Re-point corrupted fulfillment and its slots directly to exact order.
+		if err := mergeFulfillmentSlotsTx(ctx, tx, corF.ID, exactOrderNo, corF.ID, corruptedOrderNo, nowStr); err != nil {
+			return err
+		}
+		if _, uErr := tx.ExecContext(ctx, `UPDATE fulfillments SET order_id = ?, order_no = ?, updated_at = ? WHERE id = ?`, exactOrderID, exactOrderNo, nowStr, corF.ID); uErr != nil {
+			if isNoSuchTableErr(uErr) {
+				_, uErr = tx.ExecContext(ctx, `UPDATE fulfillments SET order_id = ?, updated_at = ? WHERE id = ?`, exactOrderID, nowStr, corF.ID)
+			}
+			return uErr
+		}
+		return nil
+	}
+
+	// Both exist: move slots to exact fulfillment BEFORE deleting corrupted fulfillment (protecting ON DELETE CASCADE).
+	if err := mergeFulfillmentSlotsTx(ctx, tx, exF.ID, exactOrderNo, corF.ID, corruptedOrderNo, nowStr); err != nil {
 		return err
 	}
 
-	// Both exist: merge richest fields into exact fulfillment, then delete corrupted fulfillment.
 	mergedStatus := exF.Status
 	if fulfillmentStatusRank(corF.Status) > fulfillmentStatusRank(exF.Status) {
 		mergedStatus = corF.Status
+	}
+	mergedSKUKey := strings.TrimSpace(exF.SKUKey)
+	if (mergedSKUKey == "" || mergedSKUKey == "default") && strings.TrimSpace(corF.SKUKey) != "" && strings.TrimSpace(corF.SKUKey) != "default" {
+		mergedSKUKey = strings.TrimSpace(corF.SKUKey)
+	}
+	if mergedSKUKey == "" {
+		mergedSKUKey = "default"
 	}
 	mergedMode := firstNonEmptyStr(exF.Mode, corF.Mode)
 	mergedExtID := firstNonEmptyStr(exF.ExternalOrderID, corF.ExternalOrderID)
@@ -465,29 +642,58 @@ func mergeFulfillmentTx(ctx context.Context, tx *sql.Tx, exactOrderID, corrupted
 	mergedShipConfirmed := exF.ShipConfirmed || corF.ShipConfirmed
 	mergedMsgSent := exF.MsgSent || corF.MsgSent
 	mergedErr := exF.Error
+	mergedErrCat := firstNonEmptyStr(exF.ErrorCategory, corF.ErrorCategory)
+	mergedErrCode := firstNonEmptyStr(exF.ErrorCode, corF.ErrorCode)
+	mergedRetryable := exF.Retryable || corF.Retryable
+	mergedStage := firstNonEmptyStr(exF.FailedStage, corF.FailedStage)
 	if mergedStatus == "delivered" || strings.Contains(mergedErr, "ORDER_NOT_EXIST") {
 		mergedErr = ""
+		mergedErrCat = ""
+		mergedErrCode = ""
+		mergedRetryable = false
+		mergedStage = ""
 	}
 	mergedSupID := firstValidNullInt64(exF.SupplierID, corF.SupplierID)
 	mergedCost := firstPositiveNullFloat64(exF.CostCNY, corF.CostCNY)
 	mergedUpStatus := firstNonEmptyStr(exF.UpstreamStatus, corF.UpstreamStatus)
 
+	// Delete corrupted fulfillment first so uq_fulfillments_order_no_sku never collides.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM fulfillments WHERE id = ?`, corF.ID); err != nil {
+		return fmt.Errorf("delete duplicate fulfillment %d: %w", corF.ID, err)
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE fulfillments
-		SET status = ?, mode = ?, external_order_id = ?, delivered_content = ?,
+		SET order_no = ?, sku_key = ?, status = ?, mode = ?, external_order_id = ?, delivered_content = ?,
 		    ship_confirmed = ?, msg_sent = ?, error = ?,
+		    error_category = ?, error_code = ?, retryable = ?, failed_stage = ?,
 		    supplier_id = ?, cost_cny = ?, upstream_status = ?, updated_at = ?
 		WHERE id = ?
 	`,
-		mergedStatus, mergedMode, mergedExtID, mergedContent,
+		exactOrderNo, mergedSKUKey, mergedStatus, mergedMode, mergedExtID, mergedContent,
 		mergedShipConfirmed, mergedMsgSent, mergedErr,
+		mergedErrCat, mergedErrCode, mergedRetryable, mergedStage,
 		mergedSupID, mergedCost, mergedUpStatus, nowStr,
 		exF.ID,
 	); err != nil {
+		if isNoSuchTableErr(err) {
+			if _, fbErr := tx.ExecContext(ctx, `
+				UPDATE fulfillments
+				SET status = ?, mode = ?, external_order_id = ?, delivered_content = ?,
+				    ship_confirmed = ?, msg_sent = ?, error = ?,
+				    supplier_id = ?, cost_cny = ?, upstream_status = ?, updated_at = ?
+				WHERE id = ?
+			`,
+				mergedStatus, mergedMode, mergedExtID, mergedContent,
+				mergedShipConfirmed, mergedMsgSent, mergedErr,
+				mergedSupID, mergedCost, mergedUpStatus, nowStr,
+				exF.ID,
+			); fbErr != nil {
+				return fmt.Errorf("merge fulfillment %d: %w", exF.ID, fbErr)
+			}
+			return nil
+		}
 		return fmt.Errorf("merge fulfillment %d: %w", exF.ID, err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM fulfillments WHERE id = ?`, corF.ID); err != nil {
-		return fmt.Errorf("delete duplicate fulfillment %d: %w", corF.ID, err)
 	}
 	return nil
 }
@@ -502,22 +708,40 @@ func repairLoneOrderNoTx(ctx context.Context, sqlDB *sql.DB, orderID int64, oldO
 	var exists int
 	if qErr := tx.QueryRowContext(ctx, `SELECT 1 FROM orders WHERE order_no = ? LIMIT 1`, exactOrderNo).Scan(&exists); qErr == nil && exists == 1 {
 		return false, nil
+	} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+		return false, fmt.Errorf("check exact order existence: %w", qErr)
 	}
 
 	nowStr := FormatUTCTime(NowUTC())
 	if _, err := tx.ExecContext(ctx, `UPDATE orders SET order_no = ?, updated_at = ? WHERE id = ?`, exactOrderNo, nowStr, orderID); err != nil {
 		return false, err
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE fulfillments SET order_no = ?, updated_at = ? WHERE order_id = ? OR order_no = ?`, exactOrderNo, nowStr, orderID, oldOrderNo); err != nil && !isNoSuchTableErr(err) {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE fulfillment_slots SET order_no = ?, updated_at = ? WHERE order_no = ?`, exactOrderNo, nowStr, oldOrderNo); err != nil && !isNoSuchTableErr(err) {
+		return false, err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE inventory_items SET order_no = ? WHERE order_id = ? OR order_no = ?`, exactOrderNo, orderID, oldOrderNo); err != nil && !isNoSuchTableErr(err) {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE inventory_items SET locked_order_no = ? WHERE locked_order_id = ? OR locked_order_no = ?`, exactOrderNo, orderID, oldOrderNo); err != nil && !isNoSuchTableErr(err) {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE order_operation_logs SET order_id = COALESCE(order_id, ?), order_no = ? WHERE order_id = ? OR order_no = ?`, orderID, exactOrderNo, orderID, oldOrderNo); err != nil && !isNoSuchTableErr(err) {
 		return false, err
 	}
 	st := strings.ToLower(strings.TrimSpace(status))
 	if st == "shipped" || st == "completed" {
-		_, _ = tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE fulfillments
-			SET status = 'delivered', ship_confirmed = 1, msg_sent = 1, error = '', updated_at = ?
+			SET status = 'delivered', ship_confirmed = 1, msg_sent = 1, error = '',
+			    error_category = '', error_code = '', retryable = 0, failed_stage = '',
+			    updated_at = ?
 			WHERE order_id = ? AND status = 'failed' AND error LIKE '%ORDER_NOT_EXIST%'
-		`, nowStr, orderID)
+		`, nowStr, orderID); err != nil && !isNoSuchTableErr(err) {
+			return false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err

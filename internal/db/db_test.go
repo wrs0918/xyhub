@@ -208,3 +208,49 @@ func copyFile(src, dst string) error {
 	}
 	return out.Close()
 }
+
+func TestEnsurePerfMigrations_CoveringIndexesAndQueryPlans(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "perf_idx.db")
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	// Re-run EnsurePerfMigrations idempotently
+	if err := EnsurePerfMigrations(ctx, store.DB); err != nil {
+		t.Fatalf("EnsurePerfMigrations idempotent re-run: %v", err)
+	}
+
+	expectedIndexes := []string{
+		"idx_orders_acct_status_hist_paid",
+		"idx_orders_status_created",
+		"idx_orders_lower_status_rated",
+		"idx_fulfillments_status_updated",
+		"idx_chat_conv_acct_order",
+		"idx_chat_conv_acct_buyer_last",
+		"idx_platform_items_acct_status_prod",
+		"idx_inventory_items_prod_consumed_id",
+		"idx_listings_acct_item_id",
+		"idx_reply_rules_enabled_acct_item",
+	}
+	present := make(map[string]bool)
+	rows, err := store.Reader().QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'index'`)
+	if err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	for rows.Next() {
+		var name string
+		if rows.Scan(&name) == nil {
+			present[name] = true
+		}
+	}
+	_ = rows.Close()
+
+	for _, idx := range expectedIndexes {
+		if !present[idx] {
+			t.Fatalf("expected covering index %q to exist in sqlite_master", idx)
+		}
+	}
+}

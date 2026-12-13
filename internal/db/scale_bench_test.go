@@ -118,3 +118,56 @@ func BenchmarkDB_ConcurrentReadWrite_1000(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkDB_HotOrderSweepCoveringIndex(b *testing.B) {
+	store, cleanup := seedBenchDB(b)
+	defer cleanup()
+	ctx := context.Background()
+	cutoff := FormatUTCTime(time.Now().UTC().Add(-24 * time.Hour))
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			rows, err := store.Reader().QueryContext(ctx, `
+				SELECT o.id
+				FROM orders o
+				LEFT JOIN fulfillments f ON f.order_id = o.id
+				WHERE o.account_id = 1 AND o.status = 'paid' AND o.is_history = 0
+				  AND (o.paid_at IS NULL OR o.paid_at >= ?)
+				  AND (f.id IS NULL OR f.status IN ('pending', 'delivery_pending'))
+				LIMIT 20
+			`, cutoff)
+			if err != nil {
+				b.Errorf("sweep query: %v", err)
+				return
+			}
+			for rows.Next() {
+				var id int64
+				_ = rows.Scan(&id)
+			}
+			_ = rows.Close()
+		}
+	})
+}
+
+func BenchmarkDB_StockAvailabilityLookup(b *testing.B) {
+	store, cleanup := seedBenchDB(b)
+	defer cleanup()
+	ctx := context.Background()
+	nowStr := FormatUTCTime(time.Now().UTC())
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			var avail int
+			if err := store.Reader().QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM inventory_items
+				WHERE product_id = 1 AND consumed_at IS NULL AND `+StockUnexpiredCond,
+				nowStr,
+			).Scan(&avail); err != nil {
+				b.Errorf("stock count: %v", err)
+				return
+			}
+		}
+	})
+}

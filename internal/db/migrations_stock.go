@@ -45,10 +45,12 @@ func EnsureStockOpsMigrations(ctx context.Context, sqlDB *sql.DB) error {
 			}
 			// Backfill from existing per-product low_stock_alert when positive, else default 5.
 			if _, hasLegacy := prodCols["low_stock_alert"]; hasLegacy {
-				_, _ = sqlDB.ExecContext(ctx, `
+				if _, err := sqlDB.ExecContext(ctx, `
 					UPDATE products
 					SET low_stock_threshold = CASE WHEN low_stock_alert > 0 THEN low_stock_alert ELSE 5 END
-				`)
+				`); err != nil {
+					return fmt.Errorf("backfill products.low_stock_threshold: %w", err)
+				}
 			}
 		}
 		if _, ok := prodCols["min_price_cny"]; !ok {
