@@ -175,12 +175,18 @@ export function StockTab({ initialProductId }: StockTabProps) {
   }, [products])
 
   const stockModeProducts = React.useMemo(
-    () => products.filter((p) => p.delivery_mode === 'stock' && p.active !== false),
+    () =>
+      products.filter(
+        (p) =>
+          (p.delivery_mode === 'stock' || p.delivery_mode === 'supplier') &&
+          p.active !== false
+      ),
     [products]
   )
 
   const lowStockRules = React.useMemo<DeliveryProduct[]>(() => {
     return stockModeProducts.filter((p) => {
+      if (p.delivery_mode !== 'stock') return false
       const threshold = p.low_stock_threshold ?? p.low_stock_alert ?? 5
       return p.stock_available <= Math.max(1, threshold)
     })
@@ -192,7 +198,9 @@ export function StockTab({ initialProductId }: StockTabProps) {
   )
 
   const openImport = (targetProductId?: number) => {
-    const stockProd = products.find((p) => p.delivery_mode === 'stock')
+    const stockProd = products.find(
+      (p) => p.delivery_mode === 'stock' || p.delivery_mode === 'supplier'
+    )
     const defaultId = targetProductId
       ? String(targetProductId)
       : selectedProductId !== 'all'
@@ -218,7 +226,9 @@ export function StockTab({ initialProductId }: StockTabProps) {
   )
 
   const isNonStockTarget = Boolean(
-    selectedImportProduct && selectedImportProduct.delivery_mode !== 'stock'
+    selectedImportProduct &&
+      selectedImportProduct.delivery_mode !== 'stock' &&
+      selectedImportProduct.delivery_mode !== 'supplier'
   )
 
   const dedupedLines = React.useMemo(() => {
@@ -270,8 +280,12 @@ export function StockTab({ initialProductId }: StockTabProps) {
 
   const importMutation = useMutation({
     mutationFn: async () => {
-      if (!selectedImportProduct || selectedImportProduct.delivery_mode !== 'stock') {
-        throw new Error('所选发货规则不是「卡密库存」模式，无法导入卡密')
+      if (
+        !selectedImportProduct ||
+        (selectedImportProduct.delivery_mode !== 'stock' &&
+          selectedImportProduct.delivery_mode !== 'supplier')
+      ) {
+        throw new Error('所选发货规则不支持卡密库存，请选择卡密或货源代发规则')
       }
       let expiresIso: string | undefined
       if (importExpiresAt.trim()) {
@@ -932,7 +946,9 @@ export function StockTab({ initialProductId }: StockTabProps) {
                       {p.name}
                       {p.delivery_mode === 'stock'
                         ? `（当前可用 ${p.stock_available} 个）`
-                        : '（非卡密模式）'}
+                        : p.delivery_mode === 'supplier'
+                          ? `（货源代发 · 卡密优先，当前 ${p.stock_available} 个）`
+                          : '（不支持卡密）'}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -972,7 +988,7 @@ export function StockTab({ initialProductId }: StockTabProps) {
                       onClick={() => fileInputRef.current?.click()}
                     >
                       <FileUp className="size-3.5" />
-                      从 TXT 文件读取
+                      或从 TXT 文件读取
                     </Button>
                   </div>
                 </div>

@@ -151,7 +151,7 @@ export function StockPasteAnalyzer({
   batchTag,
   expiresAt,
   onStatsChange,
-  placeholder = '每行一条卡密，例如：\nVIP-CODE-1111-AAAA\nVIP-CODE-2222-BBBB\naccount_01----pass_123456',
+  placeholder = '直接粘贴，每行一条卡密，例如：\nVIP-CODE-1111-AAAA\nVIP-CODE-2222-BBBB\naccount_01----pass_123456',
   rows = 7,
   textareaId = 'import-lines',
   headerExtra,
@@ -161,7 +161,9 @@ export function StockPasteAnalyzer({
   const local = React.useMemo(() => analyzePastedText(deferredValue), [deferredValue])
 
   const normalizedMode = (deliveryMode ?? '').trim().toLowerCase()
-  const isBlockedByRuleMode = Boolean(normalizedMode && normalizedMode !== 'stock')
+  const isBlockedByRuleMode = Boolean(
+    normalizedMode && normalizedMode !== 'stock' && normalizedMode !== 'supplier'
+  )
 
   const numericProductId = React.useMemo(() => {
     if (productId === null || productId === undefined || productId === '') return 0
@@ -326,18 +328,16 @@ export function StockPasteAnalyzer({
         >
           <div className="flex items-center gap-1.5 font-semibold">
             <ShieldAlert className="size-4 shrink-0" />
-            <span>目标规则非「一单一码卡密」模式，已拦截导入</span>
+            <span>目标规则不支持卡密库存，已拦截导入</span>
           </div>
           <p className="leading-relaxed opacity-95">
             当前规则{productName ? `「${productName}」` : ''}为{' '}
             <strong>
               {normalizedMode === 'text'
                 ? '固定内容 (text)'
-                : normalizedMode === 'supplier'
-                  ? '上游货源代发 (supplier)'
-                  : `外部接口 (${normalizedMode})`}
+                : `外部接口 (${normalizedMode})`}
             </strong>{' '}
-            模式，发货时不读取本地卡密池。请切换为卡密模式规则后再导入。
+            模式，不支持导入卡密库存。请选择「卡密库存」或「上游货源代发」规则后再粘贴导入。
           </p>
         </div>
       )}

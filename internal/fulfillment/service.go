@@ -913,6 +913,13 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 	if mode == "" {
 		mode = "stock"
 	}
+	hybridPickedStock := false
+	if mode == "supplier" && product != nil {
+		mode = s.resolveHybridMode(ctx, rec, product, canonicalOrderNo, qty)
+		if mode == "stock" {
+			hybridPickedStock = true
+		}
+	}
 	if mode != "text" && mode != "stock" && mode != "webhook" && mode != "supplier" {
 		fe := &FulfillmentError{
 			Category:  INTERNAL_ERR,
@@ -1163,8 +1170,47 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 		MetadataJSON: fmt.Sprintf(`{"fulfillment_id":%d,"idem_key":%q,"quantity":%d,"resumed":%v}`, rec.ID, ComposeIdempotencyKey(canonicalOrderNo, effSKUKey), qty, strings.TrimSpace(rec.DeliveredContent) != ""),
 	})
 
+	if hybridPickedStock {
+		s.appendOrderLogSafe(ctx, db.OrderOperationLog{
+			OrderID:    order.ID,
+			OrderNo:    canonicalOrderNo,
+			SKUKey:     effSKUKey,
+			EventType:  db.OrderEventSKUMatched,
+			Stage:      "match",
+			Actor:      effActor,
+			Status:     "ok",
+			DurationMs: 0,
+			Summary:    "已优先使用本地卡密发货（规则为货源代发）",
+		})
+	}
 	supplierOpts := append([]suppliers.BuildOption{}, s.SupplierOpts...)
 	supplierOpts = append(supplierOpts, opts.SupplierOpts...)
+
+	runSupplierAcquire := func() (string, *db.Fulfillment, error) {
+		if recoveredItems, ok, rErr := s.recoverCompletedSlotsOrSubs(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, qty); rErr != nil {
+			return "", nil, rErr
+		} else if ok {
+			return RenderMultiDeliveryTemplate(product.DeliveryTemplate, recoveredItems, order, product, skuSpec), nil, nil
+		}
+		supStart := time.Now()
+		if product.SupplierID == nil {
+			f, fErr := s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, 0, "match", nil, "supplier 模式规则未绑定有效供货商")
+			return "", f, fErr
+		}
+		sup, err := s.loadSupplier(ctx, *product.SupplierID)
+		if err != nil {
+			f, fErr := s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, time.Since(supStart).Milliseconds(), "match", err, err.Error())
+			return "", f, fErr
+		}
+		delItems, sErr := s.fulfillSupplierItems(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, sup, product, order, account, qty, supplierOpts)
+		supDurMs := time.Since(supStart).Milliseconds()
+		if sErr != nil {
+			f, fErr := s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, supDurMs, "supplier", sErr, security.Redact(sErr.Error(), sup.APIKey))
+			return "", f, fErr
+		}
+		s.logSupplierPurchased(ctx, order.ID, canonicalOrderNo, effSKUKey, effActor, "supplier", sup.Name, rec.ExternalOrderID, rec.CostCNY, delItems, supDurMs)
+		return RenderMultiDeliveryTemplate(product.DeliveryTemplate, delItems, order, product, skuSpec), nil, nil
+	}
 
 	// Step 1: Acquire content (reuse previously persisted delivered_content, fulfillment_slots, or sub_deliveries_json!).
 	renderedText := rec.DeliveredContent
@@ -1193,36 +1239,45 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 			lockStart := time.Now()
 			lockedItems, err := s.lockStockBatchWithActor(ctx, rec.ID, product.ID, order.ID, canonicalOrderNo, effSKUKey, qty, DefaultStockLockLeaseTTL, effActor)
 			if err != nil {
-				return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, time.Since(lockStart).Milliseconds(), "stock", err, err.Error())
+				var fe *FulfillmentError
+				isStockShort := errors.As(err, &fe) && fe.Code == "STOCK_INSUFFICIENT"
+				if isStockShort && strings.EqualFold(strings.TrimSpace(product.DeliveryMode), "supplier") && len(lockedItems) == 0 {
+					mode = "supplier"
+					rec.Mode = "supplier"
+					_, _ = s.Store.DB.ExecContext(ctx, `UPDATE fulfillments SET mode = 'supplier', updated_at = ? WHERE id = ?`, db.FormatUTCTime(db.NowUTC()), rec.ID)
+					s.appendOrderLogSafe(ctx, db.OrderOperationLog{
+						OrderID:    order.ID,
+						OrderNo:    canonicalOrderNo,
+						SKUKey:     effSKUKey,
+						EventType:  db.OrderEventSKUMatched,
+						Stage:      "stock",
+						Actor:      effActor,
+						Status:     "ok",
+						DurationMs: time.Since(lockStart).Milliseconds(),
+						Summary:    "订单优先卡密不足，自动转上游货源",
+					})
+					text, failRec, failErr := runSupplierAcquire()
+					if failRec != nil || failErr != nil {
+						return failRec, failErr
+					}
+					renderedText = text
+				} else {
+					return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, time.Since(lockStart).Milliseconds(), "stock", err, err.Error())
+				}
+			} else {
+				claimedContents := make([]string, 0, len(lockedItems))
+				for _, it := range lockedItems {
+					claimedContents = append(claimedContents, it.Content)
+				}
+				renderedText = RenderMultiDeliveryTemplate(product.DeliveryTemplate, claimedContents, order, product, skuSpec)
 			}
-			claimedContents := make([]string, 0, len(lockedItems))
-			for _, it := range lockedItems {
-				claimedContents = append(claimedContents, it.Content)
-			}
-			renderedText = RenderMultiDeliveryTemplate(product.DeliveryTemplate, claimedContents, order, product, skuSpec)
 
 		case "supplier":
-			if recoveredItems, ok, rErr := s.recoverCompletedSlotsOrSubs(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, qty); rErr != nil {
-				return nil, rErr
-			} else if ok {
-				renderedText = RenderMultiDeliveryTemplate(product.DeliveryTemplate, recoveredItems, order, product, skuSpec)
-			} else {
-				supStart := time.Now()
-				if product.SupplierID == nil {
-					return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, 0, "match", nil, "supplier 模式规则未绑定有效供货商")
-				}
-				sup, err := s.loadSupplier(ctx, *product.SupplierID)
-				if err != nil {
-					return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, time.Since(supStart).Milliseconds(), "match", err, err.Error())
-				}
-				delItems, sErr := s.fulfillSupplierItems(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, sup, product, order, account, qty, supplierOpts)
-				supDurMs := time.Since(supStart).Milliseconds()
-				if sErr != nil {
-					return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, supDurMs, "supplier", sErr, security.Redact(sErr.Error(), sup.APIKey))
-				}
-				s.logSupplierPurchased(ctx, order.ID, canonicalOrderNo, effSKUKey, effActor, "supplier", sup.Name, rec.ExternalOrderID, rec.CostCNY, delItems, supDurMs)
-				renderedText = RenderMultiDeliveryTemplate(product.DeliveryTemplate, delItems, order, product, skuSpec)
+			text, failRec, failErr := runSupplierAcquire()
+			if failRec != nil || failErr != nil {
+				return failRec, failErr
 			}
+			renderedText = text
 
 		case "webhook":
 			if recoveredItems, ok, rErr := s.recoverCompletedSlotsOrSubs(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, qty); rErr != nil {
@@ -2899,4 +2954,44 @@ func (s *Service) loadSupplier(ctx context.Context, supplierID int64) (*db.Suppl
 		return nil, fmt.Errorf("decrypt supplier config_json: %w", err)
 	}
 	return &sup, nil
+}
+
+// resolveHybridMode implements stock-first hybrid delivery for supplier-mode rules:
+// - If an existing non-delivered fulfillment already used stock, keep "stock" so locked cards are reused.
+// - If an existing fulfillment already purchased from upstream, keep "supplier" (never double-buy).
+// - Otherwise, if available unexpired local cards >= qty, pick "stock"; else "supplier".
+func (s *Service) resolveHybridMode(
+	ctx context.Context,
+	rec *db.Fulfillment,
+	product *db.Product,
+	canonicalOrderNo string,
+	qty int,
+) string {
+	if product == nil || !strings.EqualFold(strings.TrimSpace(product.DeliveryMode), "supplier") {
+		if product != nil {
+			return strings.ToLower(strings.TrimSpace(product.DeliveryMode))
+		}
+		return "supplier"
+	}
+	if rec != nil {
+		if strings.EqualFold(strings.TrimSpace(rec.Mode), "stock") && rec.Status != "delivered" {
+			return "stock"
+		}
+		if strings.TrimSpace(rec.ExternalOrderID) != "" || s.orderHasUpstreamFulfillmentSlot(ctx, canonicalOrderNo) {
+			return "supplier"
+		}
+	}
+	if qty < 1 {
+		qty = 1
+	}
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	var avail int
+	if err := s.Store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM inventory_items
+		WHERE product_id = ? AND status = 'available' AND consumed_at IS NULL AND `+db.StockUnexpiredCond,
+		product.ID, nowStr,
+	).Scan(&avail); err == nil && avail >= qty {
+		return "stock"
+	}
+	return "supplier"
 }

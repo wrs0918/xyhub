@@ -7,8 +7,11 @@ import (
 	"github.com/wrs0918/xyhub/internal/db"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 )
+
+var recentCompletedRecheck sync.Map // map[string]time.Time (order_no -> last recheck time)
 
 // SyncAccountSellerOrders performs multi-tab, multi-page, and multi-source seller order
 // discovery & hydration for an account, strictly enforcing is_history / source="history"
@@ -384,10 +387,13 @@ func SyncAccountSellerOrders(
 
 	// 3. Filter candidate IDs and batch-hydrate via HydrateOrdersByIDs
 	terminalInDB := make(map[string]bool)
+	recentCompletedInDB := make(map[string]bool)
 	if !fullHistory {
+		cutoff15d := db.FormatUTCTime(db.NowUTC().Add(-15 * 24 * time.Hour))
 		func() {
 			tRows, tErr := rdb.QueryContext(ctx, `
-				SELECT order_no FROM orders
+				SELECT order_no, LOWER(status), COALESCE(paid_at, created_at, '')
+				FROM orders
 				WHERE account_id = ? AND LOWER(status) IN ('completed', 'closed', 'refunded')
 			`, accountDBID)
 			if tErr != nil {
@@ -395,9 +401,17 @@ func SyncAccountSellerOrders(
 			}
 			defer tRows.Close()
 			for tRows.Next() {
-				var ono string
-				if tRows.Scan(&ono) == nil && ono != "" {
-					terminalInDB[ono] = true
+				var ono, st, ts string
+				if tRows.Scan(&ono, &st, &ts) == nil && ono != "" {
+					if st == "closed" || st == "refunded" {
+						terminalInDB[ono] = true
+					} else if st == "completed" {
+						if ts != "" && ts < cutoff15d {
+							terminalInDB[ono] = true
+						} else {
+							recentCompletedInDB[ono] = true
+						}
+					}
 				}
 			}
 			if rErr := tRows.Err(); rErr != nil {
@@ -407,12 +421,28 @@ func SyncAccountSellerOrders(
 	}
 
 	var candidates []string
+	nowCheck := time.Now()
+	recentCompletedCount := 0
+	const maxRecentCompletedRechecks = 10
+	const recentCompletedCooldown = 30 * time.Minute
 	for ono := range convMap {
 		if _, already := byOrderNo[ono]; already {
 			continue
 		}
 		if !fullHistory && terminalInDB[ono] {
 			continue
+		}
+		if !fullHistory && recentCompletedInDB[ono] {
+			if recentCompletedCount >= maxRecentCompletedRechecks {
+				continue
+			}
+			if prev, ok := recentCompletedRecheck.Load(ono); ok {
+				if prevTime, ok2 := prev.(time.Time); ok2 && nowCheck.Sub(prevTime) < recentCompletedCooldown {
+					continue
+				}
+			}
+			recentCompletedRecheck.Store(ono, nowCheck)
+			recentCompletedCount++
 		}
 		candidates = append(candidates, ono)
 	}

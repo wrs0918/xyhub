@@ -215,3 +215,74 @@ func TestWatchdog_DownshelfMarkerAndAutoRelistOnlyMarkedItems(t *testing.T) {
 		t.Fatalf("item-manual-offline must remain untouched: status=%q oos_downshelved=%d", status2, marked2)
 	}
 }
+
+func TestWatchdog_UpstreamOOSWithLocalCardsSkipsProtection(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"sku-oos-cards","name":"Framer","price":3.0,"stock":0,"inStock":false}`))
+	}))
+	defer srv.Close()
+
+	nowStr := db.FormatUTCTime(time.Now().UTC())
+	res, _ := store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, created_at, updated_at) VALUES ('acc1', 'Shop', ?, ?)`, nowStr, nowStr)
+	accID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO suppliers (name, adapter, base_url, api_key, config_json, enabled, created_at, updated_at)
+		VALUES ('HTTP-Upstream', 'generic_http', ?, 'sk_cards', '{"fx":7.0,"currency":"USD","product":{"path":"/products/{upstream_sku}"}}', 1, ?, ?)
+	`, srv.URL+"/v1", nowStr, nowStr)
+	supID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, supplier_id, upstream_sku, margin_guard, min_profit_cny, active, oos_strategy, oos_hike_price_cny, created_at, updated_at)
+		VALUES ('P-CARDS', 'Framer', 45.9, 'supplier', ?, 'sku-oos-cards', 1, 5, 1, 'price_hike', 999, ?, ?)
+	`, supID, nowStr, nowStr)
+	prodID, _ := res.LastInsertId()
+
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, created_at, updated_at)
+		VALUES (?, ?, 'item-with-cards', 'Framer', 45.9, 1, 'online', ?, ?)
+	`, accID, prodID, nowStr, nowStr)
+
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO inventory_items (product_id, content, status, created_at) VALUES
+		(?, 'CARD-A', 'available', ?),
+		(?, 'CARD-B', 'available', ?)
+	`, prodID, nowStr, prodID, nowStr)
+
+	repriceCalls, downshelfCalls, notifyCalls := 0, 0, 0
+	wd := &Watchdog{
+		Store:        store,
+		SupplierOpts: []suppliers.BuildOption{suppliers.WithHTTPClient(srv.Client()), suppliers.WithAllowPrivate(true)},
+		RepriceFn: func(ctx context.Context, item *db.PlatformItem, newPriceCNY float64) error {
+			repriceCalls++
+			return nil
+		},
+		DownshelfFn: func(ctx context.Context, item *db.PlatformItem) error {
+			downshelfCalls++
+			return nil
+		},
+		NotifyFn: func(ctx context.Context, event, title, markdown string) error {
+			notifyCalls++
+			return nil
+		},
+	}
+
+	rep, err := wd.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	if repriceCalls != 0 || downshelfCalls != 0 || rep.PriceProtected != 0 || rep.Downshelved != 0 {
+		t.Fatalf("expected 0 protection calls when local cards exist, got reprice=%d down=%d rep=%+v", repriceCalls, downshelfCalls, rep)
+	}
+	if notifyCalls != 1 {
+		t.Fatalf("expected 1 notify call, got %d", notifyCalls)
+	}
+}

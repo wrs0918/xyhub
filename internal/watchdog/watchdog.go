@@ -297,45 +297,51 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 				isCostReason := probe.AlertReason == "max_cost_breached" || probe.AlertReason == "min_profit_breached"
 
 				if isOOSReason {
-					// Permanent 404 with auto_downshelf_on_oos falls back to downshelf even under price_hike.
-					shouldDownshelf := effectiveStrategy == "downshelf" ||
-						(effectiveStrategy == "price_hike" && probe.AlertReason == "not_found" && prod.AutoDownshelfOnOOS)
+					// If local unexpired cards are available, keep selling from local stock instead of 999 hike / downshelf.
+					localCards := w.countAvailableLocalCards(ctx, prod.ID)
+					if localCards > 0 {
+						probe.AlertMessage = fmt.Sprintf("%s（本地卡密余 %d 张，继续使用卡密发货）", probe.AlertMessage, localCards)
+					} else {
+						// Permanent 404 with auto_downshelf_on_oos falls back to downshelf even under price_hike.
+						shouldDownshelf := effectiveStrategy == "downshelf" ||
+							(effectiveStrategy == "price_hike" && probe.AlertReason == "not_found" && prod.AutoDownshelfOnOOS)
 
-					if effectiveStrategy == "price_hike" && !shouldDownshelf && w.RepriceFn != nil {
-						items, qErr := w.loadOnlineBoundItems(ctx, prod.ID)
-						if qErr == nil {
-							for i := range items {
-								item := items[i]
-								if item.OOSProtected {
-									continue
-								}
-								hikePrice := computeHikePrice(item.PriceCNY, prod.OOSHikePriceCNY, globalHikePrice)
-								if rpErr := w.RepriceFn(ctx, &item, hikePrice); rpErr == nil {
-									nowProtect := db.FormatUTCTime(db.NowUTC())
-									_, _ = w.Store.DB.ExecContext(ctx, `
-										UPDATE platform_items
-										SET price_cny = ?, oos_protected = 1, pre_oos_price_cny = ?, oos_protected_at = ?, updated_at = ?
-										WHERE id = ?
-									`, hikePrice, item.PriceCNY, nowProtect, nowProtect, item.ID)
-									probe.PriceProtectedCount++
-									report.PriceProtected++
+						if effectiveStrategy == "price_hike" && !shouldDownshelf && w.RepriceFn != nil {
+							items, qErr := w.loadOnlineBoundItems(ctx, prod.ID)
+							if qErr == nil {
+								for i := range items {
+									item := items[i]
+									if item.OOSProtected {
+										continue
+									}
+									hikePrice := computeHikePrice(item.PriceCNY, prod.OOSHikePriceCNY, globalHikePrice)
+									if rpErr := w.RepriceFn(ctx, &item, hikePrice); rpErr == nil {
+										nowProtect := db.FormatUTCTime(db.NowUTC())
+										_, _ = w.Store.DB.ExecContext(ctx, `
+											UPDATE platform_items
+											SET price_cny = ?, oos_protected = 1, pre_oos_price_cny = ?, oos_protected_at = ?, updated_at = ?
+											WHERE id = ?
+										`, hikePrice, item.PriceCNY, nowProtect, nowProtect, item.ID)
+										probe.PriceProtectedCount++
+										report.PriceProtected++
+									}
 								}
 							}
-						}
-					} else if shouldDownshelf && w.DownshelfFn != nil {
-						items, qErr := w.loadOnlineBoundItems(ctx, prod.ID)
-						if qErr == nil {
-							for i := range items {
-								item := items[i]
-								if dsErr := w.DownshelfFn(ctx, &item); dsErr == nil {
-									probe.DownshelfCount++
-									report.Downshelved++
-									nowDown := db.FormatUTCTime(db.NowUTC())
-									_, _ = w.Store.DB.ExecContext(ctx, `
-										UPDATE platform_items
-										SET status = 'offline', oos_downshelved = 1, oos_downshelved_at = ?, updated_at = ?
-										WHERE id = ?
-									`, nowDown, nowDown, item.ID)
+						} else if shouldDownshelf && w.DownshelfFn != nil {
+							items, qErr := w.loadOnlineBoundItems(ctx, prod.ID)
+							if qErr == nil {
+								for i := range items {
+									item := items[i]
+									if dsErr := w.DownshelfFn(ctx, &item); dsErr == nil {
+										probe.DownshelfCount++
+										report.Downshelved++
+										nowDown := db.FormatUTCTime(db.NowUTC())
+										_, _ = w.Store.DB.ExecContext(ctx, `
+											UPDATE platform_items
+											SET status = 'offline', oos_downshelved = 1, oos_downshelved_at = ?, updated_at = ?
+											WHERE id = ?
+										`, nowDown, nowDown, item.ID)
+									}
 								}
 							}
 						}
@@ -720,4 +726,18 @@ func (w *Watchdog) loadOOSDownshelvedItems(ctx context.Context, productID int64)
 		items = append(items, it)
 	}
 	return items, rows.Err()
+}
+
+func (w *Watchdog) countAvailableLocalCards(ctx context.Context, productID int64) int {
+	if w == nil || w.Store == nil || productID <= 0 {
+		return 0
+	}
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	var cnt int
+	_ = w.Store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM inventory_items
+		WHERE product_id = ? AND status = 'available' AND consumed_at IS NULL AND `+db.StockUnexpiredCond,
+		productID, nowStr,
+	).Scan(&cnt)
+	return cnt
 }

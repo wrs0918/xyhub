@@ -121,6 +121,14 @@ export function RulesListView({
                       ) : (
                         <span>(未填编号)</span>
                       )}
+                      {p.stock_available > 0 && (
+                        <StatusBadge
+                          tone="success"
+                          dot
+                          label={`卡密优先 · 余 ${p.stock_available}`}
+                          className="text-[11px]"
+                        />
+                      )}
                       {p.upstream_stock !== null && p.upstream_stock !== undefined && (
                         <StatusBadge
                           tone={p.upstream_stock === 0 ? 'danger' : 'success'}
@@ -317,6 +325,14 @@ export function RulesListView({
                       })()
                     ) : p.delivery_mode === 'supplier' ? (
                       <div className="inline-flex flex-col items-center gap-1">
+                        {p.stock_available > 0 && (
+                          <StatusBadge
+                            tone="success"
+                            dot
+                            label={`卡密优先 · 余 ${p.stock_available}`}
+                            className="text-[10px]"
+                          />
+                        )}
                         <StatusBadge
                           tone={
                             p.upstream_stock === 0

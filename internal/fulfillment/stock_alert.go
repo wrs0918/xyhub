@@ -207,18 +207,23 @@ func EvaluateStockAlert(
 		var (
 			skuCode         string
 			prodName        string
+			deliveryMode    string
 			prodThreshold   int
 			legacyThreshold int
 		)
 		err := store.DB.QueryRowContext(ctx, `
-			SELECT sku_code, name, COALESCE(low_stock_threshold, 0), COALESCE(low_stock_alert, 0)
+			SELECT sku_code, name, COALESCE(delivery_mode, 'stock'), COALESCE(low_stock_threshold, 0), COALESCE(low_stock_alert, 0)
 			FROM products WHERE id = ?
-		`, productID).Scan(&skuCode, &prodName, &prodThreshold, &legacyThreshold)
+		`, productID).Scan(&skuCode, &prodName, &deliveryMode, &prodThreshold, &legacyThreshold)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("query product for stock alert: %w", err)
+		}
+		// Non-stock rules (e.g. supplier hybrid stock-first) fall back automatically when local cards run out; skip low-stock alerts.
+		if !strings.EqualFold(strings.TrimSpace(deliveryMode), "stock") {
+			return nil
 		}
 
 		threshold := resolveLowStockThreshold(ctx, store, prodThreshold, legacyThreshold)

@@ -212,7 +212,7 @@ func resolveUpsertOrderStatus(existingStatus, incomingStatus string) string {
 	}
 	if exBucket == "completed" || exBucket == "pending_rate" {
 		switch incBucket {
-		case "completed", "pending_rate", "refunding", "refunded":
+		case "completed", "pending_rate", "refunding", "refunded", "closed":
 			return incomingStatus
 		default:
 			return existingStatus
@@ -372,6 +372,10 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 	completedAt := ParseOrderTime(node.CompletedTime)
 	closedAt := ParseOrderTime(node.ClosedTime)
 	refundAt := ParseOrderTime(node.RefundTime)
+	if ClassifyOrderStatusBucket(incomingStatus) == "closed" &&
+		(refundAt != nil || strings.Contains(node.StatusText, "退款")) {
+		incomingStatus = "refunded"
+	}
 
 	if paidAt == nil && (incomingStatus == "paid" || incomingStatus == "shipped" || incomingStatus == "completed") {
 		if orderCreatedAt != nil {
@@ -492,6 +496,9 @@ func UpsertSyncedOrder(ctx context.Context, store *db.Store, accountDBID int64, 
 		effStatus := incomingStatus
 		if qErr == nil {
 			effStatus = resolveUpsertOrderStatus(existingStatus, incomingStatus)
+			if effStatus == existingStatus && ClassifyOrderStatusBucket(existingStatus) != ClassifyOrderStatusBucket(incomingStatus) {
+				slog.Info("order status transition ignored", "order_no", node.OrderNo, "existing", existingStatus, "incoming", incomingStatus)
+			}
 		}
 
 		var productID *int64
