@@ -297,10 +297,16 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 				isCostReason := probe.AlertReason == "max_cost_breached" || probe.AlertReason == "min_profit_breached"
 
 				if isOOSReason {
-					// If local unexpired cards are available, keep selling from local stock instead of 999 hike / downshelf.
+					// If local unexpired cards are available, keep selling from local stock instead of 999 hike / downshelf,
+					// and restore any items that were previously OOS-protected / OOS-downshelved.
 					localCards := w.countAvailableLocalCards(ctx, prod.ID)
 					if localCards > 0 {
-						probe.AlertMessage = fmt.Sprintf("%s（本地卡密余 %d 张，继续使用卡密发货）", probe.AlertMessage, localCards)
+						w.runRecovery(ctx, prod, &probe, report)
+						if probe.PriceRestoredCount > 0 || probe.RelistedCount > 0 {
+							probe.AlertMessage = fmt.Sprintf("%s（本地卡密余 %d 张，继续使用卡密发货，已恢复原价）", probe.AlertMessage, localCards)
+						} else {
+							probe.AlertMessage = fmt.Sprintf("%s（本地卡密余 %d 张，继续使用卡密发货）", probe.AlertMessage, localCards)
+						}
 					} else {
 						// Permanent 404 with auto_downshelf_on_oos falls back to downshelf even under price_hike.
 						shouldDownshelf := effectiveStrategy == "downshelf" ||
@@ -445,62 +451,66 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			}
 		} else if !runOpts.ProbeOnly {
 			// Upstream back in stock & cost healthy: auto-restore OOS price-protected items and re-shelve watchdog-downshelved items.
-			if w.RepriceFn != nil {
-				protectedItems, qErr := w.loadOOSProtectedOnlineItems(ctx, prod.ID)
-				if qErr == nil {
-					for i := range protectedItems {
-						item := protectedItems[i]
-						if item.PreOOSPriceCNY == nil || *item.PreOOSPriceCNY <= 0 {
-							continue
-						}
-						origPrice := *item.PreOOSPriceCNY
-						if rpErr := w.RepriceFn(ctx, &item, origPrice); rpErr == nil {
-							nowRestore := db.FormatUTCTime(db.NowUTC())
-							_, _ = w.Store.DB.ExecContext(ctx, `
-								UPDATE platform_items
-								SET price_cny = ?, oos_protected = 0, pre_oos_price_cny = NULL, oos_protected_at = NULL, updated_at = ?
-								WHERE id = ?
-							`, origPrice, nowRestore, item.ID)
-							probe.PriceRestoredCount++
-							report.PriceRestored++
-						}
-					}
-				}
-				if probe.PriceRestoredCount > 0 && w.NotifyFn != nil {
-					md := fmt.Sprintf("**上游补货自动恢复原价**\n- SKU：`%s` (%s)\n- 恢复原价闲鱼商品数：%d",
-						prod.SKUCode, prod.Name, probe.PriceRestoredCount)
-					_ = w.NotifyFn(ctx, "watchdog_restored", "上游补货自动恢复原价", md)
-				}
-			}
-			if w.ShelveFn != nil {
-				downshelvedItems, qErr := w.loadOOSDownshelvedItems(ctx, prod.ID)
-				if qErr == nil {
-					for i := range downshelvedItems {
-						item := downshelvedItems[i]
-						if shErr := w.ShelveFn(ctx, &item); shErr == nil {
-							nowRelist := db.FormatUTCTime(db.NowUTC())
-							_, _ = w.Store.DB.ExecContext(ctx, `
-								UPDATE platform_items
-								SET status = 'online', oos_downshelved = 0, oos_downshelved_at = NULL, updated_at = ?
-								WHERE id = ?
-							`, nowRelist, item.ID)
-							probe.RelistedCount++
-							report.Relisted++
-						}
-					}
-				}
-				if probe.RelistedCount > 0 && w.NotifyFn != nil {
-					md := fmt.Sprintf("**上游补货自动重新上架**\n- SKU：`%s` (%s)\n- 重新上架闲鱼商品数：%d",
-						prod.SKUCode, prod.Name, probe.RelistedCount)
-					_ = w.NotifyFn(ctx, "watchdog_restored", "上游补货自动重新上架", md)
-				}
-			}
+			w.runRecovery(ctx, prod, &probe, report)
 		}
 
 		report.Results = append(report.Results, probe)
 	}
 
 	return report, nil
+}
+
+func (w *Watchdog) runRecovery(ctx context.Context, prod db.Product, probe *ProductProbeResult, report *RunReport) {
+	if w.RepriceFn != nil {
+		protectedItems, qErr := w.loadOOSProtectedOnlineItems(ctx, prod.ID)
+		if qErr == nil {
+			for i := range protectedItems {
+				item := protectedItems[i]
+				if item.PreOOSPriceCNY == nil || *item.PreOOSPriceCNY <= 0 {
+					continue
+				}
+				origPrice := *item.PreOOSPriceCNY
+				if rpErr := w.RepriceFn(ctx, &item, origPrice); rpErr == nil {
+					nowRestore := db.FormatUTCTime(db.NowUTC())
+					_, _ = w.Store.DB.ExecContext(ctx, `
+						UPDATE platform_items
+						SET price_cny = ?, oos_protected = 0, pre_oos_price_cny = NULL, oos_protected_at = NULL, updated_at = ?
+						WHERE id = ?
+					`, origPrice, nowRestore, item.ID)
+					probe.PriceRestoredCount++
+					report.PriceRestored++
+				}
+			}
+		}
+		if probe.PriceRestoredCount > 0 && w.NotifyFn != nil {
+			md := fmt.Sprintf("**库存可用自动恢复原价**\n- SKU：`%s` (%s)\n- 恢复原价闲鱼商品数：%d",
+				prod.SKUCode, prod.Name, probe.PriceRestoredCount)
+			_ = w.NotifyFn(ctx, "watchdog_restored", "库存可用自动恢复原价", md)
+		}
+	}
+	if w.ShelveFn != nil {
+		downshelvedItems, qErr := w.loadOOSDownshelvedItems(ctx, prod.ID)
+		if qErr == nil {
+			for i := range downshelvedItems {
+				item := downshelvedItems[i]
+				if shErr := w.ShelveFn(ctx, &item); shErr == nil {
+					nowRelist := db.FormatUTCTime(db.NowUTC())
+					_, _ = w.Store.DB.ExecContext(ctx, `
+						UPDATE platform_items
+						SET status = 'online', oos_downshelved = 0, oos_downshelved_at = NULL, updated_at = ?
+						WHERE id = ?
+					`, nowRelist, item.ID)
+					probe.RelistedCount++
+					report.Relisted++
+				}
+			}
+		}
+		if probe.RelistedCount > 0 && w.NotifyFn != nil {
+			md := fmt.Sprintf("**库存可用自动重新上架**\n- SKU：`%s` (%s)\n- 重新上架闲鱼商品数：%d",
+				prod.SKUCode, prod.Name, probe.RelistedCount)
+			_ = w.NotifyFn(ctx, "watchdog_restored", "库存可用自动重新上架", md)
+		}
+	}
 }
 
 func resolveOOSStrategy(prod db.Product, globalStrategy string) string {

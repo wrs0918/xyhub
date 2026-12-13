@@ -33,6 +33,7 @@ type exposureItemDTO struct {
 	AccountID      int64    `json:"account_id"`
 	Title          string   `json:"title"`
 	PriceCNY       float64  `json:"price_cny"`
+	ExposureCount  int      `json:"exposure_count"`
 	ViewCount      int      `json:"view_count"`
 	WantCount      int      `json:"want_count"`
 	WantRate       float64  `json:"want_rate"`
@@ -110,13 +111,14 @@ func diagnosisRank(d string) int {
 
 func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	_ = db.EnsurePhase2Migrations(ctx, s.Store.DB)
 	polishHours := "9,13,20"
 	if raw, found, _ := s.Store.GetSetting(ctx, "polish_hours", ""); found && strings.TrimSpace(raw) != "" {
 		polishHours = strings.TrimSpace(raw)
 	}
 
 	rows, err := s.Store.Reader().QueryContext(ctx, `
-		SELECT item_id, account_id, title, price_cny, view_count, want_count, polished_at, created_at,
+		SELECT item_id, account_id, title, price_cny, COALESCE(exposure_count, 0), view_count, want_count, polished_at, created_at,
 		       COALESCE(oos_protected, 0), pre_oos_price_cny
 		FROM platform_items
 		WHERE LOWER(status) = 'online'
@@ -142,6 +144,7 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 			accountID       int64
 			title           string
 			priceCNY        float64
+			exposureCount   int
 			viewCount       int
 			wantCount       int
 			polishedAt      sql.NullString
@@ -149,7 +152,7 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 			oosProtectedInt int
 			preOOSPrice     sql.NullFloat64
 		)
-		if scanErr := rows.Scan(&itemID, &accountID, &title, &priceCNY, &viewCount, &wantCount, &polishedAt, &createdAt, &oosProtectedInt, &preOOSPrice); scanErr != nil {
+		if scanErr := rows.Scan(&itemID, &accountID, &title, &priceCNY, &exposureCount, &viewCount, &wantCount, &polishedAt, &createdAt, &oosProtectedInt, &preOOSPrice); scanErr != nil {
 			continue
 		}
 
@@ -215,6 +218,7 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 			AccountID:      accountID,
 			Title:          title,
 			PriceCNY:       priceCNY,
+			ExposureCount:  exposureCount,
 			ViewCount:      viewCount,
 			WantCount:      wantCount,
 			WantRate:       wantRate,

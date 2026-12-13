@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Eye,
+  Flame,
   Heart,
   Image as ImageIcon,
   Link2,
@@ -772,7 +773,7 @@ export function ItemsPage() {
                             <span>{accName}</span>
                             <span>·</span>
                             <span className="tabular-nums">
-                              浏览 {item.view_count ?? 0} / 想要 {item.want_count ?? 0}
+                              曝光 {item.exposure_count ?? 0} / 浏览 {item.view_count ?? 0} / 想要 {item.want_count ?? 0}
                             </span>
                             {item.item_id && (
                               <>
@@ -968,7 +969,7 @@ export function ItemsPage() {
                       </TableHead>
                       <TableHead>状态</TableHead>
                       <TableHead>自动发货规则</TableHead>
-                      <TableHead>浏览 / 想要</TableHead>
+                      <TableHead>曝光 / 浏览 / 想要</TableHead>
                       <TableHead className="text-right">操作</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -1122,6 +1123,10 @@ export function ItemsPage() {
                           </TableCell>
                           <TableCell className="whitespace-nowrap">
                             <div className="flex items-center gap-2.5 text-xs text-muted-foreground tabular-nums">
+                              <span className="inline-flex items-center gap-1" title="曝光次数">
+                                <Flame className="size-3.5" />
+                                {item.exposure_count ?? 0}
+                              </span>
                               <span className="inline-flex items-center gap-1" title="浏览人数">
                                 <Eye className="size-3.5" />
                                 {item.view_count ?? 0}

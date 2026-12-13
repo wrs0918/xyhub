@@ -629,6 +629,10 @@ func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Reques
 
 	switch strings.ToLower(prod.DeliveryMode) {
 	case "supplier":
+		if avail := s.countAvailableLocalCards(r.Context(), prod.ID); avail > 0 {
+			s.writeStockDryRun(w, r, prod, amount, true)
+			return
+		}
 		var sup *db.Supplier
 		if prod.SupplierID != nil {
 			sup, _ = s.loadSupplierRow(r.Context(), *prod.SupplierID)
@@ -641,47 +645,7 @@ func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Reques
 	case "webhook":
 		s.runTestProductWebhook(w, r, prod, amount)
 	case "stock":
-		nowStr := db.FormatUTCTime(db.NowUTC())
-		var avail, locked, expired int
-		if qErr := s.Store.Reader().QueryRowContext(r.Context(), `
-			SELECT
-				COALESCE(SUM(CASE WHEN COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available' AND consumed_at IS NULL AND `+db.StockUnexpiredCond+` THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN status = 'locked' AND consumed_at IS NULL THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN consumed_at IS NULL AND COALESCE(status, 'available') NOT IN ('locked', 'consumed') AND (status = 'expired' OR (`+db.StockExpiredCond+`)) THEN 1 ELSE 0 END), 0)
-			FROM inventory_items
-			WHERE product_id = ?
-		`, nowStr, nowStr, prod.ID).Scan(&avail, &locked, &expired); qErr != nil {
-			slog.Warn("query dry-run stock counts failed", "product_id", prod.ID, "err", qErr)
-		}
-		var nextMasked string
-		var rawNext string
-		if avail > 0 {
-			if err := s.Store.Reader().QueryRowContext(r.Context(), `
-				SELECT content FROM inventory_items
-				WHERE product_id = ?
-				  AND COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available'
-				  AND consumed_at IS NULL
-				  AND `+db.StockUnexpiredCond+`
-				ORDER BY id ASC LIMIT 1
-			`, prod.ID, nowStr).Scan(&rawNext); err == nil && strings.TrimSpace(rawNext) != "" {
-				nextMasked = maskCardContent(rawNext)
-			}
-		}
-		sampleMsg := ""
-		if nextMasked != "" {
-			sampleMsg = renderProductDryRunPreview(prod, nextMasked, amount)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":             avail > 0,
-			"mode":           "stock",
-			"dry_run":        true,
-			"spent":          false,
-			"available":      avail,
-			"locked":         locked,
-			"expired":        expired,
-			"sample_content": sampleMsg,
-			"message":        fmt.Sprintf("本地库存试运行：当前可用卡密 %d 条（锁定 %d 条，已过期 %d 条，未消耗）", avail, locked, expired),
-		})
+		s.writeStockDryRun(w, r, prod, amount, false)
 	default:
 		preview := renderProductDryRunPreview(prod, "", amount)
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -694,4 +658,69 @@ func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Reques
 			"message":        "固定话术模式预览成功",
 		})
 	}
+}
+
+func (s *Server) countAvailableLocalCards(ctx context.Context, productID int64) int {
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	var avail int
+	if err := s.Store.Reader().QueryRowContext(ctx, `
+		SELECT COALESCE(COUNT(*), 0)
+		FROM inventory_items
+		WHERE product_id = ?
+		  AND COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available'
+		  AND consumed_at IS NULL
+		  AND `+db.StockUnexpiredCond+`
+	`, productID, nowStr).Scan(&avail); err != nil {
+		slog.Warn("count available local cards for dry-run failed", "product_id", productID, "err", err)
+		return 0
+	}
+	return avail
+}
+
+func (s *Server) writeStockDryRun(w http.ResponseWriter, r *http.Request, prod *db.Product, amount float64, hybrid bool) {
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	var avail, locked, expired int
+	if qErr := s.Store.Reader().QueryRowContext(r.Context(), `
+		SELECT
+			COALESCE(SUM(CASE WHEN COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available' AND consumed_at IS NULL AND `+db.StockUnexpiredCond+` THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'locked' AND consumed_at IS NULL THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN consumed_at IS NULL AND COALESCE(status, 'available') NOT IN ('locked', 'consumed') AND (status = 'expired' OR (`+db.StockExpiredCond+`)) THEN 1 ELSE 0 END), 0)
+		FROM inventory_items
+		WHERE product_id = ?
+	`, nowStr, nowStr, prod.ID).Scan(&avail, &locked, &expired); qErr != nil {
+		slog.Warn("query dry-run stock counts failed", "product_id", prod.ID, "err", qErr)
+	}
+	var nextMasked string
+	var rawNext string
+	if avail > 0 {
+		if err := s.Store.Reader().QueryRowContext(r.Context(), `
+			SELECT content FROM inventory_items
+			WHERE product_id = ?
+			  AND COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available'
+			  AND consumed_at IS NULL
+			  AND `+db.StockUnexpiredCond+`
+			ORDER BY id ASC LIMIT 1
+		`, prod.ID, nowStr).Scan(&rawNext); err == nil && strings.TrimSpace(rawNext) != "" {
+			nextMasked = maskCardContent(rawNext)
+		}
+	}
+	sampleMsg := ""
+	if nextMasked != "" {
+		sampleMsg = renderProductDryRunPreview(prod, nextMasked, amount)
+	}
+	msg := fmt.Sprintf("本地库存试运行：当前可用卡密 %d 条（锁定 %d 条，已过期 %d 条，未消耗）", avail, locked, expired)
+	if hybrid {
+		msg = fmt.Sprintf("货源代发规则·卡密优先：当前可用卡密 %d 条，实际发货将优先使用本地卡密（不调用上游、不扣费）", avail)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             avail > 0,
+		"mode":           "stock",
+		"dry_run":        true,
+		"spent":          false,
+		"available":      avail,
+		"locked":         locked,
+		"expired":        expired,
+		"sample_content": sampleMsg,
+		"message":        msg,
+	})
 }

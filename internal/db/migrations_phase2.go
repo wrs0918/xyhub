@@ -53,6 +53,7 @@ func EnsurePhase2Migrations(ctx context.Context, sqlDB *sql.DB) error {
 				{name: "oos_protected_at", ddl: `ALTER TABLE platform_items ADD COLUMN oos_protected_at TEXT`},
 				{name: "oos_downshelved", ddl: `ALTER TABLE platform_items ADD COLUMN oos_downshelved INTEGER NOT NULL DEFAULT 0`},
 				{name: "oos_downshelved_at", ddl: `ALTER TABLE platform_items ADD COLUMN oos_downshelved_at TEXT`},
+				{name: "exposure_count", ddl: `ALTER TABLE platform_items ADD COLUMN exposure_count INTEGER NOT NULL DEFAULT 0`},
 			},
 		},
 		{

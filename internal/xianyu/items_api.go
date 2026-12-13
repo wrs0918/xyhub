@@ -80,6 +80,7 @@ func FetchAllSellerItems(ctx context.Context, cookie, status string, maxPages in
 	var orderIDs []string
 	pagesFetched := 0
 	partialError := false
+	loggedMetricCards := 0
 
 	absorb := func(cards []any, defStatus, source string) int {
 		added := 0
@@ -87,6 +88,17 @@ func FetchAllSellerItems(ctx context.Context, cookie, status string, maxPages in
 			parsed := NormalizeSellerItem(entry, defStatus, source)
 			if parsed == nil {
 				continue
+			}
+			if loggedMetricCards < 2 {
+				loggedMetricCards++
+				slog.Info("item metrics raw keys",
+					"item_id", parsed.ItemID,
+					"source", source,
+					"view", parsed.ViewCount,
+					"want", parsed.WantCount,
+					"exposure", parsed.ExposureCount,
+					"keys", ExtractItemMetricRawKeys(entry),
+				)
 			}
 			if prev, exists := byID[parsed.ItemID]; exists {
 				byID[parsed.ItemID] = mergeSellerItem(prev, *parsed)

@@ -484,6 +484,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/orders/history-sync", s.handleOrdersHistorySync)
 			priv.Get("/orders/history-sync/status", s.handleOrdersHistorySyncStatus)
 			priv.Get("/orders/{id}", s.handleGetOrder)
+			priv.Post("/orders/{id}/refresh", s.handleRefreshOrder)
 			priv.Get("/orders/{id}/logs", s.handleGetOrderLogs)
 			priv.Post("/orders/{id}/release-stock", s.handleReleaseOrderStock)
 			priv.Patch("/orders/{id}/cost", s.handleUpdateOrderCost)

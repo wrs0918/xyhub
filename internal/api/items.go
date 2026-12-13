@@ -31,6 +31,7 @@ type itemDTO struct {
 	VideoURL        *string  `json:"video_url"`
 	WantCount       int      `json:"want_count"`
 	ViewCount       int      `json:"view_count"`
+	ExposureCount   int      `json:"exposure_count"`
 	PolishedAt      *string  `json:"polished_at"`
 	SyncedAt        *string  `json:"synced_at"`
 }
@@ -102,6 +103,7 @@ func (s *Server) handleItemsSummary(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	_ = db.EnsurePhase2Migrations(ctx, s.Store.DB)
 	accID := parseQueryInt64Ptr(r, "account_id")
 	prodID := parseQueryInt64Ptr(r, "product_id")
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
@@ -141,7 +143,7 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT pi.id, pi.item_id, pi.account_id, COALESCE(a.nickname, ''), pi.product_id, p.name,
 		       pi.title, pi.description, pi.price_cny, pi.quantity, pi.status, pi.category_id,
-		       pi.image_urls_json, pi.video_url, pi.want_count, pi.view_count, pi.polished_at, pi.synced_at
+		       pi.image_urls_json, pi.video_url, pi.want_count, pi.view_count, COALESCE(pi.exposure_count, 0), pi.polished_at, pi.synced_at
 		FROM platform_items pi
 		LEFT JOIN accounts a ON a.id = pi.account_id
 		LEFT JOIN products p ON p.id = pi.product_id
@@ -168,7 +170,7 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(
 			&it.ID, &it.ItemID, &it.AccountID, &it.AccountNickname, &pID, &pName,
 			&it.Title, &it.Description, &it.PriceCNY, &it.Quantity, &it.Status, &it.CategoryID,
-			&imgJSON, &videoURL, &it.WantCount, &it.ViewCount, &polishedAt, &syncedAt,
+			&imgJSON, &videoURL, &it.WantCount, &it.ViewCount, &it.ExposureCount, &polishedAt, &syncedAt,
 		); err != nil {
 			continue
 		}

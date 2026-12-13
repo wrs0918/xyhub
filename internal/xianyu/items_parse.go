@@ -4,23 +4,28 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
 // SellerItem is a normalized seller item returned from Goofish MTOP item APIs.
 type SellerItem struct {
-	ItemID      string   `json:"item_id"`
-	Title       string   `json:"title"`
-	Description string   `json:"description"`
-	PriceCNY    float64  `json:"price_cny"`
-	Quantity    int      `json:"quantity"`
-	Status      string   `json:"status"` // online | auditing | offline | sold | draft
-	CategoryID  string   `json:"category_id"`
-	ImageURLs   []string `json:"image_urls"`
-	VideoURL    string   `json:"video_url"`
-	WantCount   int      `json:"want_count"`
-	ViewCount   int      `json:"view_count"`
+	ItemID           string   `json:"item_id"`
+	Title            string   `json:"title"`
+	Description      string   `json:"description"`
+	PriceCNY         float64  `json:"price_cny"`
+	Quantity         int      `json:"quantity"`
+	Status           string   `json:"status"` // online | auditing | offline | sold | draft
+	CategoryID       string   `json:"category_id"`
+	ImageURLs        []string `json:"image_urls"`
+	VideoURL         string   `json:"video_url"`
+	WantCount        int      `json:"want_count"`
+	ViewCount        int      `json:"view_count"`
+	ExposureCount    int      `json:"exposure_count"`
+	HasWantCount     bool     `json:"-"`
+	HasViewCount     bool     `json:"-"`
+	HasExposureCount bool     `json:"-"`
 }
 
 // ItemListResult is returned by ListSellerItems and FetchAllSellerItems.
@@ -416,8 +421,13 @@ func NormalizeSellerItem(rawEntry any, defaultStatus, source string) *SellerItem
 		}
 	}
 
-	wantCount := ParseCount(firstNonNil(card["wantCnt"], card["wantCount"], card["favorNum"], card["collectNum"]))
-	if wantCount == 0 {
+	wantCount, hasWant := extractMetricCount(card, []string{
+		"wantCnt", "wantCount", "wantNum", "want", "favorNum", "favorCnt", "collectNum", "collectCount", "likeCnt",
+	})
+	exposureCount, hasExposure := extractMetricCount(card, []string{
+		"exposureCnt", "exposureCount", "exposureNum", "exposure", "expoCnt", "showCnt", "impressionCnt", "impressions",
+	})
+	if wantCount == 0 || exposureCount == 0 {
 		if fishTags := asMap(card["fishTags"]); fishTags != nil {
 			for _, tg := range fishTags {
 				if tgm := asMap(tg); tgm != nil {
@@ -425,9 +435,13 @@ func NormalizeSellerItem(rawEntry any, defaultStatus, source string) *SellerItem
 						if tm := asMap(tag); tm != nil {
 							if dm := asMap(tm["data"]); dm != nil {
 								c := asString(dm["content"])
-								if strings.Contains(c, "想要") {
+								if wantCount == 0 && strings.Contains(c, "想要") {
 									wantCount = ParseCount(c)
-									break
+									hasWant = true
+								}
+								if exposureCount == 0 && strings.Contains(c, "曝光") {
+									exposureCount = ParseCount(c)
+									hasExposure = true
 								}
 							}
 						}
@@ -437,7 +451,9 @@ func NormalizeSellerItem(rawEntry any, defaultStatus, source string) *SellerItem
 		}
 	}
 
-	viewCount := ParseCount(firstNonNil(card["browseCnt"], card["browseCount"], card["viewCount"], card["pvCount"]))
+	viewCount, hasView := extractMetricCount(card, []string{
+		"browseCnt", "browseCount", "viewCount", "pvCount", "viewNum", "browseNum",
+	})
 	qty := 1
 	if card["quantity"] != nil {
 		qty = asInt(card["quantity"])
@@ -452,18 +468,105 @@ func NormalizeSellerItem(rawEntry any, defaultStatus, source string) *SellerItem
 	}
 
 	return &SellerItem{
-		ItemID:      itemID,
-		Title:       title,
-		Description: desc,
-		PriceCNY:    ParsePriceCNY(card),
-		Quantity:    qty,
-		Status:      ParseItemStatus(card, defaultStatus, source),
-		CategoryID:  categoryID,
-		ImageURLs:   imageURLs,
-		VideoURL:    videoURL,
-		WantCount:   wantCount,
-		ViewCount:   viewCount,
+		ItemID:           itemID,
+		Title:            title,
+		Description:      desc,
+		PriceCNY:         ParsePriceCNY(card),
+		Quantity:         qty,
+		Status:           ParseItemStatus(card, defaultStatus, source),
+		CategoryID:       categoryID,
+		ImageURLs:        imageURLs,
+		VideoURL:         videoURL,
+		WantCount:        wantCount,
+		ViewCount:        viewCount,
+		ExposureCount:    exposureCount,
+		HasWantCount:     hasWant,
+		HasViewCount:     hasView,
+		HasExposureCount: hasExposure,
 	}
+}
+
+var itemMetricKeyRe = regexp.MustCompile(`(?i)(want|expo|show|impress|browse|view|pv|collect|favor|like)`)
+
+func extractMetricCount(card map[string]any, keys []string) (int, bool) {
+	if card == nil {
+		return 0, false
+	}
+	bestVal := 0
+	found := false
+	checkMap := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		for _, k := range keys {
+			if raw, ok := m[k]; ok && raw != nil {
+				v := ParseCount(raw)
+				if !found || v > bestVal {
+					bestVal = v
+					found = true
+				}
+			}
+		}
+	}
+	checkMap(card)
+	priorityNested := []string{"itemData", "data", "detailParams", "statistics", "itemStat", "stat", "trackParams"}
+	visited := make(map[string]bool, len(priorityNested))
+	for _, nk := range priorityNested {
+		visited[nk] = true
+		if sub := asMap(card[nk]); sub != nil {
+			checkMap(sub)
+		}
+	}
+	for k, v := range card {
+		if visited[k] {
+			continue
+		}
+		if sub := asMap(v); sub != nil {
+			checkMap(sub)
+		}
+	}
+	return bestVal, found
+}
+
+// ExtractItemMetricRawKeys collects flattened metric-like keys (depth <= 3) from a raw MTOP item card for diagnostics.
+func ExtractItemMetricRawKeys(rawEntry any) map[string]any {
+	out := make(map[string]any)
+	var walk func(prefix string, node any, depth int)
+	walk = func(prefix string, node any, depth int) {
+		if depth > 3 || node == nil {
+			return
+		}
+		switch x := node.(type) {
+		case map[string]any:
+			for k, v := range x {
+				path := k
+				if prefix != "" {
+					path = prefix + "." + k
+				}
+				switch vv := v.(type) {
+				case map[string]any, []any:
+					walk(path, vv, depth+1)
+				default:
+					if itemMetricKeyRe.MatchString(k) {
+						s := strings.TrimSpace(asString(vv))
+						if len([]rune(s)) <= 80 {
+							out[path] = vv
+						}
+					}
+				}
+			}
+		case []any:
+			limit := len(x)
+			if limit > 8 {
+				limit = 8
+			}
+			for i := 0; i < limit; i++ {
+				walk(prefix, x[i], depth+1)
+			}
+		}
+	}
+	walk("", rawEntry, 0)
+	return out
 }
 
 func mergeSellerItem(existing, incoming SellerItem) SellerItem {
@@ -505,11 +608,23 @@ func mergeSellerItem(existing, incoming SellerItem) SellerItem {
 	if incoming.VideoURL != "" && merged.VideoURL == "" {
 		merged.VideoURL = incoming.VideoURL
 	}
+	if incoming.HasWantCount {
+		merged.HasWantCount = true
+	}
 	if incoming.WantCount > merged.WantCount {
 		merged.WantCount = incoming.WantCount
 	}
+	if incoming.HasViewCount {
+		merged.HasViewCount = true
+	}
 	if incoming.ViewCount > merged.ViewCount {
 		merged.ViewCount = incoming.ViewCount
+	}
+	if incoming.HasExposureCount {
+		merged.HasExposureCount = true
+	}
+	if incoming.ExposureCount > merged.ExposureCount {
+		merged.ExposureCount = incoming.ExposureCount
 	}
 	return merged
 }

@@ -1440,3 +1440,82 @@ func (s *Server) handleOrderEvidencePack(w http.ResponseWriter, r *http.Request)
 		"markdown_summary":         pack.MarkdownSummary,
 	})
 }
+
+func (s *Server) handleRefreshOrder(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的订单 ID")
+		return
+	}
+	ctx := r.Context()
+
+	var (
+		accountID int64
+		orderNo   string
+		source    string
+		channel   string
+		isHistInt int
+	)
+	qErr := s.Store.Reader().QueryRowContext(ctx, `
+		SELECT account_id, order_no, COALESCE(source, 'poll'), COALESCE(NULLIF(channel, ''), 'xianyu'), COALESCE(is_history, 0)
+		FROM orders WHERE id = ?
+	`, id).Scan(&accountID, &orderNo, &source, &channel, &isHistInt)
+	if errors.Is(qErr, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "订单不存在")
+		return
+	}
+	if qErr != nil {
+		writeInternalError(w, r, "api", qErr)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(channel), "xianyu") {
+		writeError(w, http.StatusBadRequest, "仅闲鱼订单支持从平台刷新状态")
+		return
+	}
+
+	cookie, cErr := s.getAccountCookie(ctx, accountID)
+	if cErr != nil {
+		writeError(w, http.StatusBadRequest, "获取账号登录态失败："+cErr.Error())
+		return
+	}
+
+	det := xianyu.FetchOrderDetail(ctx, cookie, orderNo, &xianyu.MTOPOptions{
+		OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accountID),
+		RiskGuard:      s.RiskGuard,
+		AccountDBID:    accountID,
+	})
+	if det == nil || !det.Success {
+		msg := "从闲鱼查询订单详情失败"
+		if det != nil && strings.TrimSpace(det.Message) != "" {
+			msg = det.Message
+		}
+		writeError(w, http.StatusBadGateway, msg)
+		return
+	}
+
+	ord, _, uErr := xianyu.UpsertSyncedOrder(ctx, s.Store, accountID, det.OrderNode, source, isHistInt != 0)
+	if uErr != nil {
+		writeInternalError(w, r, "api", uErr)
+		return
+	}
+	status := ""
+	if ord != nil {
+		status = ord.Status
+	}
+	s.EmitEvent("order.updated", map[string]any{
+		"order_id": id,
+		"order_no": orderNo,
+		"status":   status,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": status,
+		"raw": map[string]any{
+			"status_text":    det.StatusText,
+			"is_completed":   det.IsCompleted,
+			"refund_time":    det.RefundTime,
+			"closed_time":    det.ClosedTime,
+			"completed_time": det.CompletedTime,
+		},
+	})
+}

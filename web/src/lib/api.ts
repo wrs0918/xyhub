@@ -850,6 +850,21 @@ export const apiClient = {
       method: 'POST',
       body: account_id ? { account_id } : {},
     }),
+  refreshOrder: (id: number) =>
+    api<{
+      ok: boolean
+      status: string
+      raw?: {
+        status_text?: string
+        is_completed?: boolean
+        refund_time?: string
+        closed_time?: string
+        completed_time?: string
+      }
+    }>(`/orders/${id}/refresh`, {
+      method: 'POST',
+      body: {},
+    }),
   syncOrdersCost: (body: { supplier_id?: number; fx_rate?: number } = {}) =>
     api<SyncOrdersCostResponse>('/orders/sync-cost', {
       method: 'POST',

@@ -313,6 +313,7 @@ export interface ExposureItemInsight {
   account_id: number
   title: string
   price_cny: number
+  exposure_count?: number
   view_count: number
   want_count: number
   want_rate: number
@@ -471,6 +472,7 @@ export interface XianyuItem {
   video_url?: string | null
   want_count?: number
   view_count?: number
+  exposure_count?: number
   polished_at?: string | null
   synced_at?: string | null
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -284,5 +285,84 @@ func TestWatchdog_UpstreamOOSWithLocalCardsSkipsProtection(t *testing.T) {
 	}
 	if notifyCalls != 1 {
 		t.Fatalf("expected 1 notify call, got %d", notifyCalls)
+	}
+}
+
+func TestWatchdog_RestoresOOSProtectedPriceWhenLocalCardsExist(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "wd_restore_cards.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+	if err := db.EnsurePhase2Migrations(ctx, store.DB); err != nil {
+		t.Fatalf("EnsurePhase2Migrations: %v", err)
+	}
+	if err := db.EnsureStockOpsMigrations(ctx, store.DB); err != nil {
+		t.Fatalf("EnsureStockOpsMigrations: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"sku-oos-restore","name":"Framer","price":3.9,"stock":0,"in_stock":false}`))
+	}))
+	defer srv.Close()
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	res, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO accounts (account_id, nickname, cookie, cookie_status, enabled, seller_type, created_at, updated_at)
+		VALUES ('acc-restore', 'Shop', 'cookie2=ok; unb=1', 'valid', 1, 'personal', ?, ?)
+	`, nowStr, nowStr)
+	accID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO suppliers (name, adapter, base_url, api_key, config_json, enabled, created_at, updated_at)
+		VALUES ('HTTP-Upstream', 'generic_http', ?, 'sk_restore', '{"fx":7.0,"currency":"USD","product":{"path":"/products/{upstream_sku}"}}', 1, ?, ?)
+	`, srv.URL+"/v1", nowStr, nowStr)
+	supID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, supplier_id, upstream_sku, margin_guard, min_profit_cny, active, oos_strategy, oos_hike_price_cny, created_at, updated_at)
+		VALUES ('P-RESTORE', 'Framer', 45.9, 'supplier', ?, 'sku-oos-restore', 1, 5, 1, 'price_hike', 999, ?, ?)
+	`, supID, nowStr, nowStr)
+	prodID, _ := res.LastInsertId()
+
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, oos_protected, pre_oos_price_cny, oos_protected_at, created_at, updated_at)
+		VALUES (?, ?, '1104254962536', 'Framer', 999, 1, 'online', 1, 45.9, ?, ?, ?)
+	`, accID, prodID, nowStr, nowStr, nowStr)
+
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO inventory_items (product_id, content, status, created_at)
+		VALUES (?, 'FRAMER-CARD-1', 'available', ?)
+	`, prodID, nowStr)
+
+	var repricedTo []float64
+	wd := &Watchdog{
+		Store:        store,
+		SupplierOpts: []suppliers.BuildOption{suppliers.WithHTTPClient(srv.Client()), suppliers.WithAllowPrivate(true)},
+		RepriceFn: func(ctx context.Context, item *db.PlatformItem, newPriceCNY float64) error {
+			repricedTo = append(repricedTo, newPriceCNY)
+			return nil
+		},
+	}
+
+	rep, err := wd.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	if len(repricedTo) != 1 || repricedTo[0] != 45.9 {
+		t.Fatalf("expected single reprice to 45.9, got %v", repricedTo)
+	}
+	if rep.PriceRestored != 1 || rep.PriceProtected != 0 {
+		t.Fatalf("unexpected report counts: %+v", rep)
+	}
+	var price float64
+	var protected int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT price_cny, oos_protected FROM platform_items WHERE item_id = '1104254962536'`).Scan(&price, &protected); err != nil {
+		t.Fatalf("query restored item: %v", err)
+	}
+	if price != 45.9 || protected != 0 {
+		t.Fatalf("expected price=45.9 protected=0, got price=%v protected=%d", price, protected)
 	}
 }

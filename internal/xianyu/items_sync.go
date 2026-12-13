@@ -18,6 +18,7 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 	if store == nil || store.DB == nil {
 		return nil, fmt.Errorf("database store is nil")
 	}
+	_ = db.EnsurePhase2Migrations(ctx, store.DB)
 	var acctCookie, acctID, nickname string
 	err := store.Reader().QueryRowContext(ctx, `SELECT cookie, account_id, nickname FROM accounts WHERE id = ?`, accountDBID).
 		Scan(&acctCookie, &acctID, &nickname)
@@ -82,19 +83,19 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 		var existingProdID sql.NullInt64
 		var existingTitle, existingDesc, existingCat, existingImgs, existingVid string
 		var existingPrice float64
-		var existingWant, existingView int
+		var existingWant, existingView, existingExpo int
 		err := store.DB.QueryRowContext(ctx, `
-			SELECT id, product_id, title, description, price_cny, category_id, image_urls_json, video_url, want_count, view_count
+			SELECT id, product_id, title, description, price_cny, category_id, image_urls_json, video_url, want_count, view_count, COALESCE(exposure_count, 0)
 			FROM platform_items WHERE account_id = ? AND item_id = ?
-		`, accountDBID, iid).Scan(&existingID, &existingProdID, &existingTitle, &existingDesc, &existingPrice, &existingCat, &existingImgs, &existingVid, &existingWant, &existingView)
+		`, accountDBID, iid).Scan(&existingID, &existingProdID, &existingTitle, &existingDesc, &existingPrice, &existingCat, &existingImgs, &existingVid, &existingWant, &existingView, &existingExpo)
 
 		if errors.Is(err, sql.ErrNoRows) {
 			matchedPID := MatchProductIDForItem(ctx, store, accountDBID, iid, entry.Title)
 			_, err = store.DB.ExecContext(ctx, `
 				INSERT INTO platform_items
-				(account_id, product_id, item_id, title, description, price_cny, quantity, status, category_id, image_urls_json, video_url, want_count, view_count, relisted_item_id, synced_at, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
-			`, accountDBID, matchedPID, iid, truncateRunes(entry.Title, 200), entry.Description, entry.PriceCNY, entry.Quantity, entry.Status, entry.CategoryID, string(imgsJSON), entry.VideoURL, entry.WantCount, entry.ViewCount, nowStr, nowStr, nowStr)
+				(account_id, product_id, item_id, title, description, price_cny, quantity, status, category_id, image_urls_json, video_url, want_count, view_count, exposure_count, relisted_item_id, synced_at, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+			`, accountDBID, matchedPID, iid, truncateRunes(entry.Title, 200), entry.Description, entry.PriceCNY, entry.Quantity, entry.Status, entry.CategoryID, string(imgsJSON), entry.VideoURL, entry.WantCount, entry.ViewCount, entry.ExposureCount, nowStr, nowStr, nowStr)
 			if err != nil {
 				return nil, err
 			}
@@ -115,21 +116,25 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 				imgs = existingImgs
 			}
 			vid := firstNonEmpty(entry.VideoURL, existingVid)
-			wantC := entry.WantCount
-			if existingWant > wantC {
-				wantC = existingWant
+			wantC := existingWant
+			if entry.HasWantCount && entry.WantCount > wantC {
+				wantC = entry.WantCount
 			}
-			viewC := entry.ViewCount
-			if existingView > viewC {
-				viewC = existingView
+			viewC := existingView
+			if entry.HasViewCount && entry.ViewCount > viewC {
+				viewC = entry.ViewCount
+			}
+			expoC := existingExpo
+			if entry.HasExposureCount && entry.ExposureCount > expoC {
+				expoC = entry.ExposureCount
 			}
 			_, err = store.DB.ExecContext(ctx, `
 				UPDATE platform_items
 				SET title = ?, description = ?, price_cny = ?, quantity = ?, status = ?,
-				    category_id = ?, image_urls_json = ?, video_url = ?, want_count = ?, view_count = ?,
+				    category_id = ?, image_urls_json = ?, video_url = ?, want_count = ?, view_count = ?, exposure_count = ?,
 				    synced_at = ?, updated_at = ?
 				WHERE id = ?
-			`, title, desc, price, entry.Quantity, entry.Status, cat, imgs, vid, wantC, viewC, nowStr, nowStr, existingID)
+			`, title, desc, price, entry.Quantity, entry.Status, cat, imgs, vid, wantC, viewC, expoC, nowStr, nowStr, existingID)
 			if err != nil {
 				return nil, err
 			}

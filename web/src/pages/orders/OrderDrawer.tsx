@@ -246,6 +246,16 @@ export function OrderDrawer({
     onError: (err) => toast.error(errorMessage(err, '释放锁定卡密失败')),
   })
 
+  const refreshOrderMutation = useMutation({
+    mutationFn: (id: number) => apiClient.refreshOrder(id),
+    onSuccess: (res, id) => {
+      invalidateOrdersAndLogs(id)
+      const rawText = res.raw?.status_text ? `（平台：${res.raw.status_text}）` : ''
+      toast.success(`订单状态已同步：${res.status}${rawText}`)
+    },
+    onError: (err) => toast.error(errorMessage(err, '刷新订单状态失败')),
+  })
+
   const amount = order ? (order.amount_cny ?? order.amount ?? 0) : 0
   const effectiveCost = savedCostCny ?? order?.cost_cny ?? null
   const estimatedNetProfit =
@@ -778,6 +788,24 @@ export function OrderDrawer({
                     >
                       <Scale className="size-3.5" />
                       举证包
+                    </Button>
+                  )}
+
+                  {channelKey === 'xianyu' && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 px-2.5 text-xs"
+                      disabled={refreshOrderMutation.isPending}
+                      onClick={() => refreshOrderMutation.mutate(order.id)}
+                    >
+                      {refreshOrderMutation.isPending ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="size-3.5" />
+                      )}
+                      刷新状态
                     </Button>
                   )}
                 </div>

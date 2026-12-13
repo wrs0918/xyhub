@@ -508,5 +508,84 @@ func SyncAccountSellerOrders(
 		}
 	}
 
+	// 5. Chat-independent periodic recheck for recent completed/pending_rate/shipped/refunding orders
+	// that were not covered by merchant.sold.get or active chat conversations (e.g. after-sale refund).
+	if !riskStopped && ctx.Err() == nil && recentCompletedCount < maxRecentCompletedRechecks {
+		cutoff15d := db.FormatUTCTime(db.NowUTC().Add(-15 * 24 * time.Hour))
+		type recheckRow struct {
+			orderNo   string
+			source    string
+			isHistory bool
+		}
+		var dbRechecks []recheckRow
+		func() {
+			rRows, rErr := rdb.QueryContext(ctx, `
+				SELECT order_no, COALESCE(source, 'poll'), COALESCE(is_history, 0)
+				FROM orders
+				WHERE account_id = ?
+				  AND LOWER(COALESCE(channel, 'xianyu')) IN ('', 'xianyu')
+				  AND LOWER(status) IN ('completed', 'pending_rate', 'shipped', 'refunding')
+				  AND (COALESCE(paid_at, created_at, '') = '' OR COALESCE(paid_at, created_at, '') >= ?)
+				ORDER BY COALESCE(paid_at, created_at, '') DESC
+				LIMIT 50
+			`, accountDBID, cutoff15d)
+			if rErr != nil {
+				return
+			}
+			defer rRows.Close()
+			for rRows.Next() {
+				var row recheckRow
+				var isHistInt int
+				if rRows.Scan(&row.orderNo, &row.source, &isHistInt) == nil {
+					row.orderNo = strings.TrimSpace(row.orderNo)
+					row.isHistory = isHistInt != 0
+					if row.orderNo != "" {
+						dbRechecks = append(dbRechecks, row)
+					}
+				}
+			}
+		}()
+
+		for _, row := range dbRechecks {
+			if ctx.Err() != nil || riskStopped || recentCompletedCount >= maxRecentCompletedRechecks {
+				break
+			}
+			if _, already := byOrderNo[row.orderNo]; already {
+				continue
+			}
+			if prev, ok := recentCompletedRecheck.Load(row.orderNo); ok {
+				if prevTime, ok2 := prev.(time.Time); ok2 && nowCheck.Sub(prevTime) < recentCompletedCooldown {
+					continue
+				}
+			}
+			recentCompletedRecheck.Store(row.orderNo, nowCheck)
+			recentCompletedCount++
+
+			det := FetchOrderDetail(ctx, currentCookie, row.orderNo, mtopOpts)
+			if !det.Success {
+				if det.Raw != nil && (det.Raw.RGV587 || det.Raw.RiskBlocked || det.Raw.SessionExpired) {
+					riskStopped = true
+					if guard != nil && (det.Raw.RGV587 || det.Raw.RiskBlocked) {
+						guard.OpenCircuit(accountDBID)
+					}
+					break
+				}
+				continue
+			}
+			if !det.IsSeller {
+				continue
+			}
+			node := det.OrderNode
+			if node.ConversationID == "" {
+				if cid := convMap[node.OrderNo]; cid != "" {
+					node.ConversationID = cid
+				}
+			}
+			if _, _, uErr := UpsertSyncedOrder(ctx, store, accountDBID, node, row.source, row.isHistory); uErr == nil {
+				fetched++
+			}
+		}
+	}
+
 	return fetched, inserted, autoFulfillCandidates, nil
 }

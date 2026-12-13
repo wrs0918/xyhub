@@ -293,7 +293,11 @@ func NormalizeOrderNode(data map[string]any, fallbackOrderNo string) OrderNode {
 	if statusText == "" && len(walked.titles) > 0 {
 		statusText = walked.titles[0]
 	}
-	if inRefund && !strings.Contains(statusText, "退款") {
+	if containsAny(statusText, []string{"已关闭", "交易关闭", "TRADE_CLOSED"}) {
+		if inRefund || containsAny(combinedTitles, []string{"退款", "退货", "REFUND"}) {
+			statusText = "已退款"
+		}
+	} else if inRefund && !strings.Contains(statusText, "退款") {
 		statusText = "退款中"
 	}
 	if itemTitle == "" && len(walked.titles) > 1 {
@@ -387,6 +391,11 @@ func walkOrderComponents(root any) walkedOrder {
 						acc.primaryStatus = st
 					}
 					acc.titles = append(acc.titles, st)
+				}
+				for _, subKey := range []string{"subTitle", "desc", "subStatus", "description"} {
+					if sub := mapStr(statusInfo, subKey); sub != "" && strings.Contains(sub, "退款") {
+						acc.titles = append(acc.titles, sub)
+					}
 				}
 			}
 			for _, rawStep := range asSlice(x["orderStatusNodeList"]) {
@@ -654,6 +663,9 @@ func mapOrderStatusText(n OrderNode) string {
 	case containsAny(st, []string{"退款", "退货", "REFUND"}):
 		return "refunded"
 	case containsAny(st, []string{"已关闭", "交易关闭", "TRADE_CLOSED"}):
+		if strings.TrimSpace(n.RefundTime) != "" {
+			return "refunded"
+		}
 		return "closed"
 	case n.IsCompleted:
 		return "completed"
