@@ -383,3 +383,114 @@ func TestReloginTokenHardening(t *testing.T) {
 		t.Fatalf("legacy plaintext token expected 200, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestSupplierAndSettingsRedactionContract(t *testing.T) {
+	srv, router, cfg := newHardeningTestServer(t)
+	headers := map[string]string{"Authorization": "Bearer " + cfg.APIToken}
+	ctx := context.Background()
+
+	// 1. Supplier headers redaction & merge preservation
+	rec := doTestJSON(t, router, http.MethodPost, "/api/suppliers", map[string]any{
+		"name":     "SecretSupplier",
+		"adapter":  "generic_http",
+		"base_url": "https://api.example.com",
+		"api_key":  "sup_secret_123",
+		"config": map[string]any{
+			"headers": map[string]any{
+				"X-API-Key":  "static_header_secret",
+				"X-Template": "Bearer {api_key}",
+				"X-Public":   "hello",
+			},
+		},
+	}, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/suppliers = %d %s", rec.Code, rec.Body.String())
+	}
+	var supResp struct {
+		ID     int64          `json:"id"`
+		Config map[string]any `json:"config"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &supResp)
+	hdrs, _ := supResp.Config["headers"].(map[string]any)
+	if hdrs["X-API-Key"] != security.Mask {
+		t.Fatalf("expected X-API-Key redacted to %q, got %v", security.Mask, hdrs["X-API-Key"])
+	}
+	if hdrs["X-Template"] != "Bearer {api_key}" || hdrs["X-Public"] != "hello" {
+		t.Fatalf("unexpected non-secret headers: %+v", hdrs)
+	}
+
+	// PATCH supplier with "***" placeholder must preserve stored secret in DB
+	rec = doTestJSON(t, router, http.MethodPatch, "/api/suppliers/1", map[string]any{
+		"api_key": security.Mask,
+		"config": map[string]any{
+			"headers": map[string]any{
+				"X-API-Key": security.Mask,
+				"X-Public":  "updated",
+			},
+		},
+	}, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/suppliers/1 = %d %s", rec.Code, rec.Body.String())
+	}
+	storedSup, err := srv.loadSupplierRow(ctx, supResp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedSup.APIKey != "sup_secret_123" {
+		t.Fatalf("api_key overwritten by mask: got %q", storedSup.APIKey)
+	}
+	if !strings.Contains(storedSup.ConfigJSON, "static_header_secret") || !strings.Contains(storedSup.ConfigJSON, "updated") {
+		t.Fatalf("config_json lost secret or update: %s", storedSup.ConfigJSON)
+	}
+
+	// 2. Settings GET redacts api_token & notify_webhook_url; PATCH ignores placeholders; regenerate reveals once
+	origWebhook := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=supersecretkey999"
+	_ = srv.Store.SetSetting(ctx, "notify_webhook_url", origWebhook)
+
+	rec = doTestJSON(t, router, http.MethodGet, "/api/settings", nil, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/settings = %d %s", rec.Code, rec.Body.String())
+	}
+	var setGet struct {
+		APIToken            string `json:"api_token"`
+		APITokenSet         bool   `json:"api_token_set"`
+		APITokenMasked      bool   `json:"api_token_masked"`
+		NotifyWebhookURL    string `json:"notify_webhook_url"`
+		NotifyWebhookURLSet bool   `json:"notify_webhook_url_set"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &setGet)
+	if !setGet.APITokenSet || !setGet.APITokenMasked || setGet.APIToken == cfg.APIToken || !strings.Contains(setGet.APIToken, security.Mask) {
+		t.Fatalf("expected masked api_token on GET, got %+v", setGet)
+	}
+	if !setGet.NotifyWebhookURLSet || strings.Contains(setGet.NotifyWebhookURL, "supersecretkey999") {
+		t.Fatalf("expected redacted notify_webhook_url on GET, got %+v", setGet)
+	}
+
+	// PATCH with redacted webhook URL must NOT overwrite stored webhook URL
+	rec = doTestJSON(t, router, http.MethodPatch, "/api/settings", map[string]any{
+		"notify_webhook_url": setGet.NotifyWebhookURL,
+	}, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/settings = %d %s", rec.Code, rec.Body.String())
+	}
+	gotWebhook, _, _ := srv.Store.GetSetting(ctx, "notify_webhook_url", "")
+	if gotWebhook != origWebhook {
+		t.Fatalf("redacted placeholder overwrote notify_webhook_url: got %q", gotWebhook)
+	}
+
+	// PATCH with regenerate_api_token=true reveals brand-new plaintext token once
+	rec = doTestJSON(t, router, http.MethodPatch, "/api/settings", map[string]any{
+		"regenerate_api_token": true,
+	}, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH regenerate_api_token = %d %s", rec.Code, rec.Body.String())
+	}
+	var setRegen struct {
+		APIToken       string `json:"api_token"`
+		APITokenMasked bool   `json:"api_token_masked"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &setRegen)
+	if setRegen.APITokenMasked || !strings.HasPrefix(setRegen.APIToken, "xy_") || strings.Contains(setRegen.APIToken, security.Mask) {
+		t.Fatalf("expected one-time plaintext api_token on regenerate, got %+v", setRegen)
+	}
+}
