@@ -295,11 +295,15 @@ func (s *Server) handleEditItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_ = db.EnsurePhase2Migrations(ctx, s.Store.DB)
 	sets := []string{"updated_at = ?"}
 	args := []any{db.FormatUTCTime(db.NowUTC())}
 	if body.PriceCNY != nil {
 		sets = append(sets, "price_cny = ?")
 		args = append(args, *body.PriceCNY)
+		if *body.PriceCNY > 0 && *body.PriceCNY < 900 {
+			sets = append(sets, "oos_protected = 0", "pre_oos_price_cny = NULL", "oos_protected_at = NULL")
+		}
 	}
 	if body.Quantity != nil {
 		sets = append(sets, "quantity = ?")
@@ -315,6 +319,16 @@ func (s *Server) handleEditItem(w http.ResponseWriter, r *http.Request) {
 	}
 	args = append(args, itemID, accID)
 	_, _ = s.Store.DB.ExecContext(ctx, "UPDATE platform_items SET "+strings.Join(sets, ", ")+" WHERE item_id = ? AND account_id = ?", args...)
+
+	if body.PriceCNY != nil && *body.PriceCNY > 0 {
+		_, _ = s.Store.DB.ExecContext(ctx, `
+			UPDATE products
+			SET price_ref_cost_cny = upstream_cost_cny
+			WHERE id = (SELECT product_id FROM platform_items WHERE item_id = ? AND account_id = ?)
+			  AND upstream_cost_cny IS NOT NULL
+		`, itemID, accID)
+	}
+	s.invalidateReadCache()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -344,6 +358,7 @@ func (s *Server) handleShelveItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET status = 'online', updated_at = ? WHERE item_id = ? AND account_id = ?`, db.FormatUTCTime(db.NowUTC()), itemID, accID)
+	s.invalidateReadCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "online", "message": res.Message})
 }
 
@@ -367,6 +382,7 @@ func (s *Server) handleUnshelveItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET status = 'offline', updated_at = ? WHERE item_id = ? AND account_id = ?`, db.FormatUTCTime(db.NowUTC()), itemID, accID)
+	s.invalidateReadCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": "offline", "message": res.Message})
 }
 
@@ -417,6 +433,7 @@ func (s *Server) handleDeleteItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET status = 'deleted', updated_at = ? WHERE item_id = ? AND account_id = ?`, db.FormatUTCTime(db.NowUTC()), itemID, accID)
+	s.invalidateReadCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": res.Message})
 }
 
@@ -442,6 +459,7 @@ func (s *Server) handleBindItem(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, r, "api", err)
 		return
 	}
+	s.invalidateReadCache()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"item_id":    itemID,

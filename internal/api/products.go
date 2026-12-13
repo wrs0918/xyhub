@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 
@@ -54,6 +55,7 @@ type productDTO struct {
 	PriceRefCostCNY      *float64          `json:"price_ref_cost_cny,omitempty"`
 	UpstreamCheckedAt    *string           `json:"upstream_checked_at"`
 	ListingOnlineCount   int               `json:"listing_online_count"`
+	ListingTotalCount    int               `json:"listing_total_count"`
 	ListingMinPriceCNY   *float64          `json:"listing_min_price_cny"`
 	ListingMaxPriceCNY   *float64          `json:"listing_max_price_cny"`
 }
@@ -93,6 +95,7 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND (i.consumed_at IS NOT NULL OR i.status = 'consumed') THEN 1 ELSE 0 END), 0) AS stock_used,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL AND COALESCE(i.status, 'available') NOT IN ('locked', 'consumed') AND (i.status = 'expired' OR (i.expires_at IS NOT NULL AND TRIM(i.expires_at) != '' AND julianday(i.expires_at) <= julianday(?))) THEN 1 ELSE 0 END), 0) AS stock_expired,
 		       (SELECT COUNT(*) FROM platform_items pi WHERE pi.product_id = p.id AND LOWER(pi.status) = 'online') AS listing_online,
+		       (SELECT COUNT(*) FROM platform_items pi WHERE pi.product_id = p.id AND LOWER(COALESCE(pi.status, '')) != 'deleted') AS listing_total,
 		       (SELECT MIN(CASE WHEN COALESCE(pi.oos_protected, 0) = 1 AND COALESCE(pi.pre_oos_price_cny, 0) > 0 THEN pi.pre_oos_price_cny ELSE pi.price_cny END) FROM platform_items pi WHERE pi.product_id = p.id AND LOWER(pi.status) = 'online' AND pi.price_cny > 0) AS listing_min,
 		       (SELECT MAX(CASE WHEN COALESCE(pi.oos_protected, 0) = 1 AND COALESCE(pi.pre_oos_price_cny, 0) > 0 THEN pi.pre_oos_price_cny ELSE pi.price_cny END) FROM platform_items pi WHERE pi.product_id = p.id AND LOWER(pi.status) = 'online' AND pi.price_cny > 0) AS listing_max
 		FROM products p
@@ -138,7 +141,7 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			&d.OOSStrategy, &d.OOSHikePriceCNY,
 			&upStock, &upCost, &priceRefCost, &upChecked,
 			&d.StockAvailable, &d.StockLocked, &d.StockUsed, &d.StockExpired,
-			&d.ListingOnlineCount, &listingMin, &listingMax,
+			&d.ListingOnlineCount, &d.ListingTotalCount, &listingMin, &listingMax,
 		); err != nil {
 			continue
 		}
@@ -625,6 +628,7 @@ func (s *Server) handleTestProductWebhook(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Request) {
 	_ = db.EnsureStockOpsMigrations(r.Context(), s.Store.DB)
+	_ = db.EnsurePhase2Migrations(r.Context(), s.Store.DB)
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "无效的商品 ID")
@@ -639,9 +643,27 @@ func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusNotFound, "商品不存在")
 		return
 	}
-	amount := prod.DefaultPriceCNY
+	var amount float64
 	if body.AmountCNY != nil && *body.AmountCNY > 0 {
 		amount = *body.AmountCNY
+	} else {
+		var listingMin sql.NullFloat64
+		if qErr := s.Store.Reader().QueryRowContext(r.Context(), `
+			SELECT MIN(CASE WHEN COALESCE(oos_protected, 0) = 1 AND COALESCE(pre_oos_price_cny, 0) > 0 THEN pre_oos_price_cny ELSE price_cny END)
+			FROM platform_items
+			WHERE product_id = ? AND LOWER(status) = 'online' AND price_cny > 0
+		`, prod.ID).Scan(&listingMin); qErr == nil && listingMin.Valid && listingMin.Float64 > 0 {
+			amount = listingMin.Float64
+		} else if prod.DefaultPriceCNY > 0 {
+			amount = prod.DefaultPriceCNY
+		} else {
+			var upCost sql.NullFloat64
+			if qErr := s.Store.Reader().QueryRowContext(r.Context(), `
+				SELECT upstream_cost_cny FROM products WHERE id = ?
+			`, prod.ID).Scan(&upCost); qErr == nil && upCost.Valid && upCost.Float64 > 0 {
+				amount = upCost.Float64 + math.Max(0, prod.MinProfitCNY) + 2.0
+			}
+		}
 	}
 
 	switch strings.ToLower(prod.DeliveryMode) {

@@ -201,6 +201,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 		}
 
 		effectiveStrategy := resolveOOSStrategy(prod, globalStrategy)
+		effSell := w.effectiveSellPrice(ctx, prod.ID, prod.DefaultPriceCNY)
 
 		report.Checked++
 		probe := ProductProbeResult{
@@ -209,7 +210,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			ProductName:     prod.Name,
 			SupplierName:    sup.Name,
 			UpstreamSKU:     prod.UpstreamSKU,
-			DefaultPriceCNY: prod.DefaultPriceCNY,
+			DefaultPriceCNY: effSell,
 			OOSStrategy:     effectiveStrategy,
 			OK:              true,
 		}
@@ -276,12 +277,11 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 				probe.AlertReason = "max_cost_breached"
 				probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游成本 ¥%.2f 超过成本上限 ¥%.2f", prod.Name, prod.SKUCode, *up.PriceCNY, *prod.MaxCostCNY)
 			case up.PriceCNY != nil && prod.MarginGuard:
-				effPrice := w.effectiveSellPrice(ctx, prod.ID, prod.DefaultPriceCNY)
-				if effPrice > 0 && *up.PriceCNY > effPrice-prod.MinProfitCNY+1e-9 {
+				if effSell > 0 && *up.PriceCNY > effSell-prod.MinProfitCNY+1e-9 {
 					probe.OK = false
 					probe.AlertReason = "min_profit_breached"
 					probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游成本 ¥%.2f 击穿毛利底线（售价 ¥%.2f，最低毛利 ¥%.2f）",
-						prod.Name, prod.SKUCode, *up.PriceCNY, effPrice, prod.MinProfitCNY)
+						prod.Name, prod.SKUCode, *up.PriceCNY, effSell, prod.MinProfitCNY)
 				}
 			}
 		}
@@ -364,23 +364,39 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 					if (effectiveStrategy == "price_hike" || effectiveStrategy == "downshelf") && up != nil && up.PriceCNY != nil && *up.PriceCNY > 0 {
 						newCost := *up.PriceCNY
 						newPrice, ratio, newMaxCost, ok, reason := computeFollowPrice(
-							prod.DefaultPriceCNY, newCost, prod.MinProfitCNY,
+							effSell, newCost, prod.MinProfitCNY,
 							prod.PriceRefCostCNY, prod.MaxCostCNY, followMaxRatio,
 						)
 						if ok {
 							nowFollow := db.FormatUTCTime(db.NowUTC())
-							if newMaxCost != nil {
-								_, _ = w.Store.DB.ExecContext(ctx, `
-									UPDATE products
-									SET default_price_cny = ?, max_cost_cny = ?, price_ref_cost_cny = ?, updated_at = ?
-									WHERE id = ?
-								`, newPrice, *newMaxCost, newCost, nowFollow, prod.ID)
+							if prod.DefaultPriceCNY > 0 {
+								if newMaxCost != nil {
+									_, _ = w.Store.DB.ExecContext(ctx, `
+										UPDATE products
+										SET default_price_cny = ?, max_cost_cny = ?, price_ref_cost_cny = ?, updated_at = ?
+										WHERE id = ?
+									`, newPrice, *newMaxCost, newCost, nowFollow, prod.ID)
+								} else {
+									_, _ = w.Store.DB.ExecContext(ctx, `
+										UPDATE products
+										SET default_price_cny = ?, price_ref_cost_cny = ?, updated_at = ?
+										WHERE id = ?
+									`, newPrice, newCost, nowFollow, prod.ID)
+								}
 							} else {
-								_, _ = w.Store.DB.ExecContext(ctx, `
-									UPDATE products
-									SET default_price_cny = ?, price_ref_cost_cny = ?, updated_at = ?
-									WHERE id = ?
-								`, newPrice, newCost, nowFollow, prod.ID)
+								if newMaxCost != nil {
+									_, _ = w.Store.DB.ExecContext(ctx, `
+										UPDATE products
+										SET max_cost_cny = ?, price_ref_cost_cny = ?, updated_at = ?
+										WHERE id = ?
+									`, *newMaxCost, newCost, nowFollow, prod.ID)
+								} else {
+									_, _ = w.Store.DB.ExecContext(ctx, `
+										UPDATE products
+										SET price_ref_cost_cny = ?, updated_at = ?
+										WHERE id = ?
+									`, newCost, nowFollow, prod.ID)
+								}
 							}
 
 							if w.RepriceFn != nil {
@@ -393,7 +409,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 										if wasProtected {
 											basePrice = *item.PreOOSPriceCNY
 										}
-										itemNew := roundPriceUp(basePrice * ratio)
+										itemNew := roundPriceUp(math.Max(basePrice*ratio, newCost+prod.MinProfitCNY))
 										if rpErr := w.RepriceFn(ctx, &item, itemNew); rpErr == nil {
 											nowItem := db.FormatUTCTime(db.NowUTC())
 											if wasProtected {
@@ -427,7 +443,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 									oldCostStr = fmt.Sprintf("¥%.2f", *prod.MaxCostCNY)
 								}
 								md := fmt.Sprintf("**成本上涨自动跟价**\n- SKU：`%s` (%s)\n- 进货价：%s → ¥%.2f\n- 售价：¥%.2f → ¥%.2f（涨幅 +%.1f%%）\n- 同步改价在售商品数：%d",
-									prod.SKUCode, prod.Name, oldCostStr, newCost, prod.DefaultPriceCNY, newPrice, (ratio-1)*100, probe.PriceFollowedCount)
+									prod.SKUCode, prod.Name, oldCostStr, newCost, effSell, newPrice, (ratio-1)*100, probe.PriceFollowedCount)
 								_ = w.NotifyFn(ctx, "watchdog_alert", "成本上涨自动跟价", md)
 							}
 						} else {

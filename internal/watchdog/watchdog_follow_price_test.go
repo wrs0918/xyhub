@@ -242,3 +242,90 @@ func TestWatchdog_FollowPriceIntegration(t *testing.T) {
 		t.Fatalf("item-prot flags not cleared: oos_protected=%d pre_oos_price_cny=%v", protFlag, prePrice)
 	}
 }
+
+func TestWatchdog_FollowPrice_ZeroDefaultPrice(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/products/sku-zero-follow":
+			// 13.0 CNY (> 14.9 - 3.0 = 11.9, triggers min_profit_breached)
+			_, _ = w.Write([]byte(`{"id":"sku-zero-follow","name":"ZeroDefault","price":13.0,"stock":20,"inStock":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	nowStr := db.FormatUTCTime(time.Now().UTC())
+	res, _ := store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, created_at, updated_at) VALUES ('acc_zf', 'ShopZF', ?, ?)`, nowStr, nowStr)
+	accID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO suppliers (name, adapter, base_url, api_key, config_json, enabled, created_at, updated_at)
+		VALUES ('HTTP-ZF', 'generic_http', ?, 'sk_zf', '{"fx":1.0,"currency":"CNY","product":{"path":"/products/{upstream_sku}"}}', 1, ?, ?)
+	`, srv.URL+"/v1", nowStr, nowStr)
+	supID, _ := res.LastInsertId()
+
+	_ = store.SetSetting(ctx, "watchdog_oos_strategy", "price_hike")
+	_ = db.EnsurePhase2Migrations(ctx, store.DB)
+
+	// Rule with default_price_cny = 0, price_ref_cost_cny = 10, min_profit_cny = 3, bound to online item at 14.9
+	res, err = store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, supplier_id, upstream_sku, margin_guard, min_profit_cny, price_ref_cost_cny, active, oos_strategy, created_at, updated_at)
+		VALUES ('P-ZERO-FOLLOW', 'ZeroDefault', 0, 'supplier', ?, 'sku-zero-follow', 1, 3, 10, 1, 'price_hike', ?, ?)
+	`, supID, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert product: %v", err)
+	}
+	prodID, _ := res.LastInsertId()
+
+	_, err = store.DB.ExecContext(ctx, `
+		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, created_at, updated_at)
+		VALUES (?, ?, 'item-zero-follow', '在售14.9', 14.9, 1, 'online', ?, ?)
+	`, accID, prodID, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert item: %v", err)
+	}
+
+	repriced := map[string]float64{}
+	wd := &Watchdog{
+		Store:        store,
+		SupplierOpts: []suppliers.BuildOption{suppliers.WithHTTPClient(srv.Client()), suppliers.WithAllowPrivate(true)},
+		RepriceFn: func(ctx context.Context, item *db.PlatformItem, newPriceCNY float64) error {
+			repriced[item.ItemID] = newPriceCNY
+			return nil
+		},
+	}
+
+	rep, err := wd.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	// effSell = 14.9, ref = 10, newCost = 13 -> raw = max(14.9*13/10=19.37, 13+3=16) = 19.37 -> roundPriceUp = 19.9
+	if rep.PriceFollowed != 1 {
+		t.Fatalf("expected PriceFollowed=1, got %d (results=%+v)", rep.PriceFollowed, rep.Results)
+	}
+	if math.Abs(repriced["item-zero-follow"]-19.9) > 1e-6 {
+		t.Fatalf("item-zero-follow repriced to %v, want 19.9", repriced["item-zero-follow"])
+	}
+
+	var pDef, pRef, itemPrice float64
+	_ = store.Reader().QueryRowContext(ctx, `SELECT default_price_cny, price_ref_cost_cny FROM products WHERE id = ?`, prodID).Scan(&pDef, &pRef)
+	_ = store.Reader().QueryRowContext(ctx, `SELECT price_cny FROM platform_items WHERE item_id = 'item-zero-follow'`).Scan(&itemPrice)
+	if pDef != 0 {
+		t.Fatalf("expected products.default_price_cny to remain 0, got %v", pDef)
+	}
+	if math.Abs(pRef-13.0) > 1e-6 {
+		t.Fatalf("expected products.price_ref_cost_cny=13.0, got %v", pRef)
+	}
+	if math.Abs(itemPrice-19.9) > 1e-6 {
+		t.Fatalf("expected platform_items.price_cny=19.9, got %v", itemPrice)
+	}
+}
