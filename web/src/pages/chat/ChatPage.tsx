@@ -479,7 +479,6 @@ function ChatWorkspace(props: ChatPageProps) {
   const aiCsConfigQuery = useQuery({
     queryKey: ['ai-cs-config'],
     queryFn: () => apiClient.getAiCsConfig(),
-    retry: 1,
   })
 
   const syncStatusQuery = useQuery({
@@ -493,7 +492,6 @@ function ChatWorkspace(props: ChatPageProps) {
       if (running) return 3_000
       return sseConnected ? 120_000 : 15_000
     },
-    retry: 1,
   })
 
   const conversationsQuery = useQuery({

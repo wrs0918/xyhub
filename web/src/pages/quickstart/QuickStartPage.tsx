@@ -56,7 +56,7 @@ export function QuickStartPage() {
   const [qrOpen, setQrOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
 
-  const onboarding = useOnboarding()
+  const onboarding = useOnboarding({ forceFetch: true })
   const {
     step1Done,
     step2Done,

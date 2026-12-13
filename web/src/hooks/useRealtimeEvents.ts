@@ -54,11 +54,9 @@ function safeParseJson(raw: string): Record<string, unknown> {
 
 export function useRealtimeEvents(enabled: boolean): RealtimeState {
   const qc = useQueryClient()
-  const [state, setState] = React.useState<RealtimeState>({
-    connected: false,
-    lastEventAt: null,
-    lastEventType: null,
-  })
+  const [connected, setConnected] = React.useState(false)
+  const lastEventAtRef = React.useRef<number | null>(null)
+  const lastEventTypeRef = React.useRef<string | null>(null)
 
   const recentToastRef = React.useRef<Map<string, number>>(new Map())
 
@@ -77,8 +75,8 @@ export function useRealtimeEvents(enabled: boolean): RealtimeState {
   }, [])
 
   React.useEffect(() => {
-    setSharedRealtimeConnected(state.connected)
-  }, [state.connected])
+    setSharedRealtimeConnected(connected)
+  }, [connected])
 
   React.useEffect(() => {
     return () => {
@@ -88,7 +86,9 @@ export function useRealtimeEvents(enabled: boolean): RealtimeState {
 
   React.useEffect(() => {
     if (!enabled || typeof EventSource === 'undefined') {
-      setState({ connected: false, lastEventAt: null, lastEventType: null })
+      lastEventAtRef.current = null
+      lastEventTypeRef.current = null
+      setConnected(false)
       return
     }
 
@@ -98,11 +98,9 @@ export function useRealtimeEvents(enabled: boolean): RealtimeState {
     let attempt = 0
 
     const markEvent = (type: string) => {
-      setState({
-        connected: true,
-        lastEventAt: Date.now(),
-        lastEventType: type,
-      })
+      lastEventAtRef.current = Date.now()
+      lastEventTypeRef.current = type
+      setConnected((prev) => (prev ? prev : true))
     }
 
     const connect = () => {
@@ -116,11 +114,11 @@ export function useRealtimeEvents(enabled: boolean): RealtimeState {
 
       source.onopen = () => {
         attempt = 0
-        setState((prev) => ({ ...prev, connected: true }))
+        setConnected((prev) => (prev ? prev : true))
       }
 
       source.onerror = () => {
-        setState((prev) => ({ ...prev, connected: false }))
+        setConnected((prev) => (prev ? false : prev))
         if (source) {
           source.close()
           source = null
@@ -137,6 +135,7 @@ export function useRealtimeEvents(enabled: boolean): RealtimeState {
         markEvent('order.updated')
         const data = safeParseJson((ev as MessageEvent).data)
         void qc.invalidateQueries({ queryKey: ['orders'] })
+        void qc.invalidateQueries({ queryKey: ['order-logs'] })
         void qc.invalidateQueries({ queryKey: ['dashboard'] })
         void qc.invalidateQueries({ queryKey: ['analytics-profit'] })
         void qc.invalidateQueries({ queryKey: ['orders-refunding-preview'] })
@@ -208,6 +207,7 @@ export function useRealtimeEvents(enabled: boolean): RealtimeState {
         markEvent('fulfillment.updated')
         const data = safeParseJson((ev as MessageEvent).data)
         void qc.invalidateQueries({ queryKey: ['orders'] })
+        void qc.invalidateQueries({ queryKey: ['order-logs'] })
         void qc.invalidateQueries({ queryKey: ['dashboard'] })
         void qc.invalidateQueries({ queryKey: ['inventory'] })
         void qc.invalidateQueries({ queryKey: ['products'] })
@@ -225,6 +225,28 @@ export function useRealtimeEvents(enabled: boolean): RealtimeState {
       source.addEventListener('keepalive.done', () => {
         markEvent('keepalive.done')
         void qc.invalidateQueries({ queryKey: ['accounts'] })
+        void qc.invalidateQueries({ queryKey: ['dashboard'] })
+      })
+
+      source.addEventListener('settings.updated', () => {
+        markEvent('settings.updated')
+        void qc.invalidateQueries({ queryKey: ['settings'] })
+        void qc.invalidateQueries({ queryKey: ['dashboard'] })
+        void qc.invalidateQueries({ queryKey: ['ai-cs-config'] })
+        void qc.invalidateQueries({ queryKey: ['notification-channels'] })
+      })
+
+      source.addEventListener('exposure.polished', () => {
+        markEvent('exposure.polished')
+        void qc.invalidateQueries({ queryKey: ['items'] })
+        void qc.invalidateQueries({ queryKey: ['exposure-insights'] })
+        void qc.invalidateQueries({ queryKey: ['dashboard'] })
+      })
+
+      source.addEventListener('exposure.relisted', () => {
+        markEvent('exposure.relisted')
+        void qc.invalidateQueries({ queryKey: ['items'] })
+        void qc.invalidateQueries({ queryKey: ['exposure-insights'] })
         void qc.invalidateQueries({ queryKey: ['dashboard'] })
       })
     }
@@ -254,5 +276,16 @@ export function useRealtimeEvents(enabled: boolean): RealtimeState {
     }
   }, [enabled, qc, shouldToast])
 
-  return state
+  return React.useMemo<RealtimeState>(
+    () => ({
+      connected,
+      get lastEventAt() {
+        return lastEventAtRef.current
+      },
+      get lastEventType() {
+        return lastEventTypeRef.current
+      },
+    }),
+    [connected]
+  )
 }

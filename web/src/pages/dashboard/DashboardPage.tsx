@@ -107,44 +107,37 @@ export function DashboardPage() {
   const dashboardQuery = useQuery({
     queryKey: ['dashboard'],
     queryFn: () => apiClient.dashboard(),
-    refetchInterval: sseConnected ? 120_000 : 30_000,
   })
 
   const accountsQuery = useQuery({
     queryKey: ['accounts'],
     queryFn: () => apiClient.listAccounts(),
-    refetchInterval: sseConnected ? 120_000 : 60_000,
   })
 
   const profitQuery = useQuery({
     queryKey: ['analytics-profit', periodDays],
     queryFn: () => apiClient.getProfitAnalytics({ days: periodDays }),
-    retry: 1,
   })
 
   const watchdogQuery = useQuery({
     queryKey: ['watchdog-status'],
     queryFn: () => apiClient.getWatchdogStatus(),
-    retry: 1,
   })
 
   const refundOrdersQuery = useQuery({
     queryKey: ['orders-refunding-preview'],
     queryFn: () => apiClient.listOrders({ status: 'refund', limit: 20 }),
-    retry: 1,
   })
 
   const recentOrdersQuery = useQuery({
     queryKey: ['orders', 'dashboard-recent'],
     queryFn: () => apiClient.listOrders({ sort: 'abnormal_first', limit: 8 }),
     refetchInterval: sseConnected ? 120_000 : 30_000,
-    retry: 1,
   })
 
   const itemsQuery = useQuery({
     queryKey: ['items'],
     queryFn: () => apiClient.listItems(),
-    retry: 1,
   })
 
   const enableAutomationMutation = useMutation({
