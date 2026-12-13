@@ -92,3 +92,26 @@ func TestDataDirDerivesDefaultDatabasePath(t *testing.T) {
 		t.Fatalf("SQLitePath() = %q, want %q", got, want)
 	}
 }
+
+func TestEncryptSecretsAtRestFlag(t *testing.T) {
+	dir := t.TempDir()
+	envDefault := filepath.Join(dir, ".env.default")
+	_ = os.WriteFile(envDefault, []byte("SECRET_KEY=0123456789abcdef\n"), 0o600)
+	t.Setenv("ENCRYPT_SECRETS_AT_REST", "")
+	os.Unsetenv("ENCRYPT_SECRETS_AT_REST")
+
+	s := Load(envDefault)
+	if s.EncryptSecretsAtRest {
+		t.Fatalf("expected EncryptSecretsAtRest default false")
+	}
+
+	t.Setenv("ENCRYPT_SECRETS_AT_REST", "1")
+	if !Load(envDefault).EncryptSecretsAtRest {
+		t.Fatalf("expected EncryptSecretsAtRest=true for ENCRYPT_SECRETS_AT_REST=1")
+	}
+
+	t.Setenv("ENCRYPT_SECRETS_AT_REST", "true")
+	if !Load(envDefault).EncryptSecretsAtRest {
+		t.Fatalf("expected EncryptSecretsAtRest=true for ENCRYPT_SECRETS_AT_REST=true")
+	}
+}
