@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -51,6 +52,12 @@ func (s *Server) loadSupplierRow(ctx context.Context, id int64) (*db.Supplier, e
 	)
 	if err != nil {
 		return nil, err
+	}
+	if sup.APIKey, err = s.Store.OpenSecret(sup.APIKey); err != nil {
+		return nil, fmt.Errorf("decrypt supplier #%d api_key: %w", id, err)
+	}
+	if sup.ConfigJSON, err = s.Store.OpenSupplierConfig(sup.ConfigJSON); err != nil {
+		return nil, fmt.Errorf("decrypt supplier #%d config_json: %w", id, err)
 	}
 	if lastBal.Valid {
 		v := lastBal.Float64
@@ -99,6 +106,17 @@ func (s *Server) querySuppliers(ctx context.Context, singleID *int64) ([]supplie
 			&d.CreatedAt, &d.UpdatedAt, &d.ProductCount,
 		); err != nil {
 			continue
+		}
+		if openedKey, decErr := s.Store.OpenSecret(apiKey); decErr == nil {
+			apiKey = openedKey
+		} else {
+			slog.Warn("decrypt supplier api_key failed", "supplier_id", d.ID, "error", decErr)
+		}
+		if openedCfg, decErr := s.Store.OpenSupplierConfig(cfgJSON); decErr == nil {
+			cfgJSON = openedCfg
+		} else {
+			slog.Warn("decrypt supplier config_json failed", "supplier_id", d.ID, "error", decErr)
+			cfgJSON = "{}"
 		}
 		d.HasKey = strings.TrimSpace(apiKey) != ""
 		d.Config = security.RedactConfig(suppliers.ParseJSONMap(cfgJSON))
@@ -191,12 +209,23 @@ func (s *Server) handleCreateSupplier(w http.ResponseWriter, r *http.Request) {
 		cfgJSON = []byte("{}")
 	}
 
+	sealedKey, err := s.Store.SealSecret(strings.TrimSpace(body.APIKey))
+	if err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
+	sealedCfg, err := s.Store.SealSupplierConfig(string(cfgJSON))
+	if err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
+
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	res, err := s.Store.DB.ExecContext(r.Context(), `
 		INSERT INTO suppliers (
 			name, adapter, base_url, api_key, config_json, enabled, last_status, last_error, balance_currency, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, 'unknown', '', 'USD', ?, ?)
-	`, strings.TrimSpace(body.Name), adapter, strings.TrimSpace(body.BaseURL), strings.TrimSpace(body.APIKey), string(cfgJSON), boolToInt(enabled), nowStr, nowStr)
+	`, strings.TrimSpace(body.Name), adapter, strings.TrimSpace(body.BaseURL), sealedKey, sealedCfg, boolToInt(enabled), nowStr, nowStr)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("创建供货商失败: %v", err))
 		return
@@ -245,8 +274,13 @@ func (s *Server) handlePatchSupplier(w http.ResponseWriter, r *http.Request) {
 	} else if body.APIKey != nil {
 		trimmedKey := strings.TrimSpace(*body.APIKey)
 		if trimmedKey != "" && trimmedKey != security.Mask {
+			sealedKey, sealErr := s.Store.SealSecret(trimmedKey)
+			if sealErr != nil {
+				writeInternalError(w, r, "api", sealErr)
+				return
+			}
 			sets = append(sets, "api_key = ?")
-			args = append(args, trimmedKey)
+			args = append(args, sealedKey)
 		}
 	}
 	if body.Config != nil {
@@ -256,8 +290,13 @@ func (s *Server) handlePatchSupplier(w http.ResponseWriter, r *http.Request) {
 		}
 		mergedCfg := security.MergeConfig(oldCfg, body.Config)
 		cfgJSON, _ := json.Marshal(mergedCfg)
+		sealedCfg, sealErr := s.Store.SealSupplierConfig(string(cfgJSON))
+		if sealErr != nil {
+			writeInternalError(w, r, "api", sealErr)
+			return
+		}
 		sets = append(sets, "config_json = ?")
-		args = append(args, string(cfgJSON))
+		args = append(args, sealedCfg)
 	}
 	if body.Enabled != nil {
 		sets = append(sets, "enabled = ?")
@@ -403,6 +442,18 @@ func (s *Server) handleAllSuppliersCatalog(w http.ResponseWriter, r *http.Reques
 			&sup.ID, &sup.Name, &sup.Adapter, &sup.BaseURL, &sup.APIKey, &sup.ConfigJSON, &sup.Enabled,
 			&sup.LastStatus, &sup.LastError, &lastBal, &sup.BalanceCurrency, &lastChk,
 		); scanErr != nil {
+			continue
+		}
+		if openedKey, decErr := s.Store.OpenSecret(sup.APIKey); decErr == nil {
+			sup.APIKey = openedKey
+		} else {
+			slog.Warn("decrypt supplier api_key failed", "supplier_id", sup.ID, "error", decErr)
+			continue
+		}
+		if openedCfg, decErr := s.Store.OpenSupplierConfig(sup.ConfigJSON); decErr == nil {
+			sup.ConfigJSON = openedCfg
+		} else {
+			slog.Warn("decrypt supplier config_json failed", "supplier_id", sup.ID, "error", decErr)
 			continue
 		}
 		if lastBal.Valid {

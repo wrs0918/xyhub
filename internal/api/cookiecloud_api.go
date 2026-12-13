@@ -178,6 +178,11 @@ func (s *Server) handlePublicCookieCloudGet(w http.ResponseWriter, r *http.Reque
 		if rows.Scan(&rawCookie) != nil {
 			continue
 		}
+		if opened, decErr := s.Store.OpenCookie(rawCookie); decErr == nil {
+			rawCookie = opened
+		} else {
+			continue
+		}
 		for _, part := range strings.Split(rawCookie, ";") {
 			part = strings.TrimSpace(part)
 			if part == "" {

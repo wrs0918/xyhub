@@ -287,6 +287,11 @@ func (s *Server) handleComplianceProbeKeyword(w http.ResponseWriter, r *http.Req
 			WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''
 			ORDER BY id ASC LIMIT 1
 		`).Scan(&resolvedAccID, &cookie)
+		if opened, decErr := s.Store.OpenCookie(cookie); decErr == nil {
+			cookie = opened
+		} else {
+			cookie = ""
+		}
 	}
 	if strings.TrimSpace(cookie) == "" {
 		writeError(w, http.StatusBadRequest, "请先配置至少一个可用的闲鱼个人账号 Cookie")

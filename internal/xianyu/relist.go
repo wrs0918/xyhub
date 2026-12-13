@@ -272,6 +272,9 @@ func loadRelistItemRow(ctx context.Context, store *db.Store, itemID string) (*re
 		}
 		return nil, fmt.Errorf("查询商品失败: %w", err)
 	}
+	if row.Cookie, err = store.OpenCookie(row.Cookie); err != nil {
+		return nil, fmt.Errorf("解密账号 Cookie 失败: %w", err)
+	}
 	if prodID.Valid && prodID.Int64 > 0 {
 		v := prodID.Int64
 		row.ProductID = &v

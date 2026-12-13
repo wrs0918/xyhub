@@ -311,6 +311,11 @@ func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Reques
 		if rows.Scan(&itemID, &accID, &polishedAt, &cookie) != nil {
 			continue
 		}
+		if opened, decErr := s.Store.OpenCookie(cookie); decErr == nil {
+			cookie = opened
+		} else {
+			continue
+		}
 		if len(wantedSet) > 0 {
 			if _, ok := wantedSet[itemID]; !ok {
 				continue

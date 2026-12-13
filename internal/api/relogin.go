@@ -254,21 +254,24 @@ func (s *Server) handlePublicReloginQRPoll(w http.ResponseWriter, r *http.Reques
 		}
 
 		var persistErr error
-		if targetDBID > 0 {
+		sealedCookie, sealErr := s.Store.SealCookie(poll.Cookie)
+		if sealErr != nil {
+			persistErr = sealErr
+		} else if targetDBID > 0 {
 			if nick != "" {
 				_, persistErr = s.Store.DB.ExecContext(ctx, `
 					UPDATE accounts
 					SET cookie = ?, nickname = ?, cookie_status = 'valid', last_error = '',
 					    keepalive_status = 'ok', keepalive_error = '', last_keepalive_at = ?, updated_at = ?
 					WHERE id = ?
-				`, poll.Cookie, nick, nowStr, nowStr, targetDBID)
+				`, sealedCookie, nick, nowStr, nowStr, targetDBID)
 			} else {
 				_, persistErr = s.Store.DB.ExecContext(ctx, `
 					UPDATE accounts
 					SET cookie = ?, cookie_status = 'valid', last_error = '',
 					    keepalive_status = 'ok', keepalive_error = '', last_keepalive_at = ?, updated_at = ?
 					WHERE id = ?
-				`, poll.Cookie, nowStr, nowStr, targetDBID)
+				`, sealedCookie, nowStr, nowStr, targetDBID)
 			}
 		} else if accKey != "" {
 			var existingID int64
@@ -282,7 +285,7 @@ func (s *Server) handlePublicReloginQRPoll(w http.ResponseWriter, r *http.Reques
 					SET cookie = ?, nickname = ?, cookie_status = 'valid', last_error = '',
 					    keepalive_status = 'ok', keepalive_error = '', last_keepalive_at = ?, updated_at = ?
 					WHERE id = ?
-				`, poll.Cookie, nick, nowStr, nowStr, targetDBID)
+				`, sealedCookie, nick, nowStr, nowStr, targetDBID)
 			} else {
 				var res sql.Result
 				res, persistErr = s.Store.DB.ExecContext(ctx, `
@@ -292,7 +295,7 @@ func (s *Server) handlePublicReloginQRPoll(w http.ResponseWriter, r *http.Reques
 						auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
 						created_at, updated_at
 					) VALUES (?, ?, ?, 'personal', 1, 0, 'offline', 'valid', '', 'ok', '', ?, 0, 0, 0, 0, 0, ?, ?)
-				`, accKey, nick, poll.Cookie, nowStr, nowStr, nowStr)
+				`, accKey, nick, sealedCookie, nowStr, nowStr, nowStr)
 				if persistErr == nil {
 					targetDBID, persistErr = res.LastInsertId()
 				}

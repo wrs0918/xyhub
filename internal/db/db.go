@@ -11,8 +11,10 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/wrs0918/xyhub/internal/secretbox"
 	_ "modernc.org/sqlite"
 )
 
@@ -33,6 +35,7 @@ type Store struct {
 
 	settingsMu    sync.RWMutex
 	settingsCache map[string]cachedSetting
+	secretBox     atomic.Pointer[secretbox.Box]
 }
 
 // Reader returns the concurrent read pool (falling back to DB for :memory: or manually constructed Stores).
@@ -283,6 +286,13 @@ func (s *Store) GetSetting(ctx context.Context, key, defaultVal string) (string,
 	if err != nil {
 		return defaultVal, false, err
 	}
+	if secretbox.IsEncrypted(val) {
+		plain, openErr := s.OpenSecret(val)
+		if openErr != nil {
+			return defaultVal, false, fmt.Errorf("decrypt setting %q: %w", key, openErr)
+		}
+		val = plain
+	}
 
 	s.settingsMu.Lock()
 	if s.settingsCache == nil {
@@ -294,19 +304,34 @@ func (s *Store) GetSetting(ctx context.Context, key, defaultVal string) (string,
 }
 
 // SetSetting upserts a key/value pair into the `settings` table and updates the in-memory cache.
+// Sensitive keys are encrypted at rest when ENCRYPT_SECRETS_AT_REST is enabled on the Store.
 func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	dbVal := value
+	if IsSensitiveSettingKey(key) {
+		sealed, sealErr := s.SealSecret(value)
+		if sealErr != nil {
+			return fmt.Errorf("encrypt setting %q: %w", key, sealErr)
+		}
+		dbVal = sealed
+	}
 	_, err := s.DB.ExecContext(ctx, `
 		INSERT INTO settings (key, value) VALUES (?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, key, value)
+	`, key, dbVal)
 	if err != nil {
 		return err
+	}
+	cacheVal := value
+	if secretbox.IsEncrypted(value) {
+		if plain, openErr := s.OpenSecret(value); openErr == nil {
+			cacheVal = plain
+		}
 	}
 	s.settingsMu.Lock()
 	if s.settingsCache == nil {
 		s.settingsCache = make(map[string]cachedSetting, 16)
 	}
-	s.settingsCache[key] = cachedSetting{val: value, found: true, expAt: time.Now().Add(settingsCacheTTL)}
+	s.settingsCache[key] = cachedSetting{val: cacheVal, found: true, expAt: time.Now().Add(settingsCacheTTL)}
 	s.settingsMu.Unlock()
 	return nil
 }

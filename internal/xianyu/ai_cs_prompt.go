@@ -277,6 +277,9 @@ func LoadAICSContextFromDB(
 					if strings.TrimSpace(supURL) != "" {
 						sensitiveRedactions = append(sensitiveRedactions, strings.TrimSpace(supURL))
 					}
+					if openedKey, decErr := store.OpenSecret(supKey); decErr == nil {
+						supKey = openedKey
+					}
 					if strings.TrimSpace(supKey) != "" {
 						sensitiveRedactions = append(sensitiveRedactions, strings.TrimSpace(supKey))
 					}

@@ -268,6 +268,9 @@ func (m *ConnectionManager) WithClient(ctx context.Context, accountDBID int64, f
 	if err != nil {
 		return fmt.Errorf("加载账号失败: %w", err)
 	}
+	if cookie, err = m.store.OpenCookie(cookie); err != nil {
+		return fmt.Errorf("解密账号 Cookie 失败: %w", err)
+	}
 	if strings.TrimSpace(cookie) == "" {
 		return errors.New("账号未配置 Cookie")
 	}
@@ -411,6 +414,10 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 		err := m.store.Reader().QueryRowContext(ctx, `SELECT account_id, cookie, enabled FROM accounts WHERE id = ?`, accountDBID).
 			Scan(&acctID, &cookie, &enabled)
 		if err != nil || !enabled {
+			return
+		}
+		if cookie, err = m.store.OpenCookie(cookie); err != nil {
+			slog.Warn("ws manager decrypt account cookie failed", "account_id", accountDBID, "error", err)
 			return
 		}
 		autoOn, _ := m.store.IsAutomationEnabled(ctx, false)

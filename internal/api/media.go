@@ -193,6 +193,11 @@ func (s *Server) handleMarketSearch(w http.ResponseWriter, r *http.Request) {
 		cookie, _ = s.getAccountCookie(ctx, *accID)
 	} else {
 		_ = s.Store.DB.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != '' ORDER BY id ASC LIMIT 1`).Scan(&cookie)
+		if opened, decErr := s.Store.OpenCookie(cookie); decErr == nil {
+			cookie = opened
+		} else {
+			cookie = ""
+		}
 	}
 	if strings.TrimSpace(cookie) == "" {
 		writeError(w, http.StatusBadRequest, "请先配置至少一个可用的闲鱼账号 Cookie")

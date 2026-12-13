@@ -402,13 +402,21 @@ func UpdateAccountCookiesInDB(ctx context.Context, store *db.Store, accountID st
 		}
 		return err
 	}
+	var err error
+	if dbCookie, err = store.OpenCookie(dbCookie); err != nil {
+		return fmt.Errorf("decrypt account cookie: %w", err)
+	}
 	merged := MergeCookieString(dbCookie, updates)
+	sealed, err := store.SealCookie(merged)
+	if err != nil {
+		return fmt.Errorf("encrypt account cookie: %w", err)
+	}
 	nowStr := db.FormatUTCTime(db.NowUTC())
-	_, err := store.DB.ExecContext(ctx, `
+	_, err = store.DB.ExecContext(ctx, `
 		UPDATE accounts
 		SET cookie = ?, cookie_status = 'valid', last_seen_at = ?, updated_at = ?
 		WHERE account_id = ?
-	`, merged, nowStr, nowStr, cleanID)
+	`, sealed, nowStr, nowStr, cleanID)
 	return err
 }
 
@@ -434,12 +442,20 @@ func UpdateAccountCookiesByDBID(ctx context.Context, store *db.Store, accountDBI
 		}
 		return err
 	}
+	var err error
+	if dbCookie, err = store.OpenCookie(dbCookie); err != nil {
+		return fmt.Errorf("decrypt account cookie: %w", err)
+	}
 	merged := MergeCookieString(dbCookie, updates)
+	sealed, err := store.SealCookie(merged)
+	if err != nil {
+		return fmt.Errorf("encrypt account cookie: %w", err)
+	}
 	nowStr := db.FormatUTCTime(db.NowUTC())
-	_, err := store.DB.ExecContext(ctx, `
+	_, err = store.DB.ExecContext(ctx, `
 		UPDATE accounts
 		SET cookie = ?, cookie_status = 'valid', last_seen_at = ?, updated_at = ?
 		WHERE id = ?
-	`, merged, nowStr, nowStr, accountDBID)
+	`, sealed, nowStr, nowStr, accountDBID)
 	return err
 }

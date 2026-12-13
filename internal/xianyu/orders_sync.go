@@ -30,6 +30,11 @@ func SyncAccountSellerOrders(
 	if qErr := store.Reader().QueryRowContext(ctx, `SELECT cookie, account_id FROM accounts WHERE id = ?`, accountDBID).Scan(&cookie, &accountKey); qErr != nil {
 		return 0, 0, nil, fmt.Errorf("account %d not found: %w", accountDBID, qErr)
 	}
+	if opened, decErr := store.OpenCookie(cookie); decErr != nil {
+		return 0, 0, nil, fmt.Errorf("decrypt account %d cookie: %w", accountDBID, decErr)
+	} else {
+		cookie = opened
+	}
 	if strings.TrimSpace(cookie) == "" {
 		return 0, 0, nil, fmt.Errorf("account %d has empty cookie", accountDBID)
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -395,6 +396,9 @@ func (s *Server) lazySyncConversationMessages(ctx context.Context, accID int64, 
 	if s.ConnMgr != nil {
 		var acctID, cookie string
 		_ = s.Store.Reader().QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accID).Scan(&acctID, &cookie)
+		if opened, decErr := s.Store.OpenCookie(cookie); decErr == nil {
+			cookie = opened
+		}
 		myUID := strings.TrimSpace(xianyu.ExtractAccountID(cookie))
 		if myUID == "" {
 			myUID = strings.TrimSpace(acctID)
@@ -745,6 +749,9 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 			cursorMs := parsedTime.UTC().UnixMilli()
 			var acctID, cookie string
 			_ = s.Store.Reader().QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accID).Scan(&acctID, &cookie)
+			if opened, decErr := s.Store.OpenCookie(cookie); decErr == nil {
+				cookie = opened
+			}
 			myUID := strings.TrimSpace(xianyu.ExtractAccountID(cookie))
 			if myUID == "" {
 				myUID = strings.TrimSpace(acctID)
@@ -1289,6 +1296,9 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 	if stateEvents := xianyu.ExtractWSStateEvents(frame); len(stateEvents) > 0 {
 		var acctID, ck string
 		_ = s.Store.Reader().QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accountDBID).Scan(&acctID, &ck)
+		if opened, decErr := s.Store.OpenCookie(ck); decErr == nil {
+			ck = opened
+		}
 		myUID := strings.TrimSpace(acctID)
 		if myUID == "" {
 			myUID = xianyu.ExtractAccountID(ck)
@@ -1309,6 +1319,12 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		FROM accounts WHERE id = ?
 	`, accountDBID).Scan(&acctID, &nickname, &cookie, &autoReply, &autoDelivery); err != nil {
 		return
+	}
+	if opened, decErr := s.Store.OpenCookie(cookie); decErr == nil {
+		cookie = opened
+	} else {
+		slog.Warn("handleLiveWSFrame decrypt account cookie failed", "account_id", accountDBID, "error", decErr)
+		cookie = ""
 	}
 
 	myUID := strings.TrimSpace(acctID)

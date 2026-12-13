@@ -901,6 +901,10 @@ func (s *Server) getAccountCookie(ctx context.Context, accountID int64) (string,
 	if err != nil {
 		return "", fmt.Errorf("账号不存在")
 	}
+	cookie, err = s.Store.OpenCookie(cookie)
+	if err != nil {
+		return "", fmt.Errorf("解密账号 Cookie 失败: %w", err)
+	}
 	if strings.TrimSpace(cookie) == "" {
 		return "", fmt.Errorf("账号未配置 Cookie")
 	}

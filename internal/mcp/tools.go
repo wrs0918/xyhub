@@ -415,7 +415,11 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 				nick = "闲鱼账号_" + accKey
 			}
 			nowStr := db.FormatUTCTime(db.NowUTC())
-			res, err := h.Store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, cookie, seller_type, enabled, status, cookie_status, created_at, updated_at) VALUES (?, ?, ?, 'personal', 1, 'offline', 'valid', ?, ?)`, accKey, nick, ck, nowStr, nowStr)
+			sealedCookie, err := h.Store.SealCookie(ck)
+			if err != nil {
+				return nil, err
+			}
+			res, err := h.Store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, cookie, seller_type, enabled, status, cookie_status, created_at, updated_at) VALUES (?, ?, ?, 'personal', 1, 'offline', 'valid', ?, ?)`, accKey, nick, sealedCookie, nowStr, nowStr)
 			if err != nil {
 				return nil, err
 			}
@@ -493,6 +497,11 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			var cookie string
 			if err := rdb.QueryRowContext(ctx, `SELECT COALESCE(cookie, '') FROM accounts WHERE id = ?`, accID).Scan(&cookie); err != nil || strings.TrimSpace(cookie) == "" {
 				return nil, fmt.Errorf("账号 #%d 缺少可用 Cookie，无法执行 %s", accID, act)
+			}
+			if opened, decErr := h.Store.OpenCookie(cookie); decErr != nil {
+				return nil, fmt.Errorf("解密账号 #%d Cookie 失败: %w", accID, decErr)
+			} else {
+				cookie = opened
 			}
 			mtopOpts := &xianyu.MTOPOptions{
 				OnCookieUpdate: xianyu.MakeCookieUpdater(h.Store, accID),
@@ -589,11 +598,15 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 					return nil, err
 				}
 			}
+			sealedKey, err := h.Store.SealSecret(strings.TrimSpace(argStr(args, "api_key")))
+			if err != nil {
+				return nil, err
+			}
 			nowStr := db.FormatUTCTime(db.NowUTC())
 			res, err := h.Store.DB.ExecContext(ctx, `
 				INSERT INTO suppliers (name, adapter, base_url, api_key, config_json, enabled, created_at, updated_at)
 				VALUES (?, ?, ?, ?, '{}', 1, ?, ?)
-			`, name, adapter, baseURL, strings.TrimSpace(argStr(args, "api_key")), nowStr, nowStr)
+			`, name, adapter, baseURL, sealedKey, nowStr, nowStr)
 			if err != nil {
 				return nil, err
 			}
@@ -824,6 +837,11 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 		var cookie string
 		if err := rdb.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != '' LIMIT 1`).Scan(&cookie); err != nil || strings.TrimSpace(cookie) == "" {
 			return nil, fmt.Errorf("未配置可用闲鱼账号 Cookie")
+		}
+		if opened, decErr := h.Store.OpenCookie(cookie); decErr != nil {
+			return nil, fmt.Errorf("解密闲鱼账号 Cookie 失败: %w", decErr)
+		} else {
+			cookie = opened
 		}
 		items, ref, err := xianyu.SearchMarketItems(ctx, cookie, kw, 1, 20, nil)
 		if err != nil {

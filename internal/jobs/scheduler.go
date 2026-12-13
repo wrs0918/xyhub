@@ -225,7 +225,12 @@ func (s *Scheduler) listActiveXianyuAccounts(ctx context.Context) []activeAccoun
 	for rows.Next() {
 		var a activeAccountRow
 		if rows.Scan(&a.id, &a.cookie, &a.autoDelivery) == nil {
-			accts = append(accts, a)
+			if opened, decErr := s.Store.OpenCookie(a.cookie); decErr == nil {
+				a.cookie = opened
+				accts = append(accts, a)
+			} else {
+				slog.Warn("scheduler decrypt active account cookie failed", "account_id", a.id, "error", decErr)
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1017,7 +1022,12 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 			for rows.Next() {
 				var t polishTarget
 				if rows.Scan(&t.accID, &t.cookie, &t.itemID) == nil {
-					list = append(list, t)
+					if opened, decErr := s.Store.OpenCookie(t.cookie); decErr == nil {
+						t.cookie = opened
+						list = append(list, t)
+					} else {
+						slog.Warn("scheduler decrypt polish account cookie failed", "account_id", t.accID, "error", decErr)
+					}
 				}
 			}
 			return list, rows.Err()
@@ -1104,7 +1114,12 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 				&t.itemID, &t.itemTitle, &t.amountCNY, &t.quantity, &t.skuSpec,
 				&t.prodName, &t.skuCode, &t.cookie,
 			) == nil {
-				list = append(list, t)
+				if opened, decErr := s.Store.OpenCookie(t.cookie); decErr == nil {
+					t.cookie = opened
+					list = append(list, t)
+				} else {
+					slog.Warn("scheduler decrypt rate account cookie failed", "account_id", t.accID, "error", decErr)
+				}
 			}
 		}
 		return list, rateRows.Err()

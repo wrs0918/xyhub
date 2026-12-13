@@ -125,6 +125,19 @@ cp .env.example .env
 ./xyhub serve
 ```
 
+### 可选落盘加密（`ENCRYPT_SECRETS_AT_REST`）
+
+`xyhub` 支持使用 `SECRET_KEY`（经 HKDF-SHA256 派生 AES-256-GCM 密钥，密文格式 `enc:v1:<base64(nonce|ciphertext)>`）对 SQLite 中的敏感凭证进行可选落盘加密，覆盖 `accounts.cookie`、`suppliers.api_key` / `suppliers.config_json` 以及敏感 `settings`（`api_token`、`ai_api_key`、`ai_proxy_url`、`amap_key`、`cookiecloud_password`、`notify_channels_json`、`notify_wecom_secret`、`notify_webhook_url`）：
+
+- 在 `.env` 中设置至少 **16 位**的 `SECRET_KEY` 并将 `ENCRYPT_SECRETS_AT_REST=true`（默认 `false`），启动时会自动执行幂等迁移将历史明文敏感记录加密为 `enc:v1:`。
+- 只要配置了有效的 `SECRET_KEY`（≥ 16 字符），即使 `ENCRYPT_SECRETS_AT_REST=false`，读取阶段也会自动解密已有的 `enc:v1:` 记录并兼容历史明文。
+- 若开启了 `ENCRYPT_SECRETS_AT_REST=true` 但 `SECRET_KEY` 缺失或不足 16 字符，启动日志会输出 `ERROR` 并拒绝启用加密（保持明文写入，不中断启动）。
+- **降级回旧版本二进制前**：请先在当前版本下执行解密命令，将数据库内所有 `enc:v1:` 字段还原为明文，再替换旧版二进制：
+
+```bash
+./xyhub decrypt-secrets --env .env [--db data/xianyu.db]
+```
+
 ---
 
 ## CLI 与 AI Agent (MCP) 集成

@@ -27,6 +27,9 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 	if err != nil {
 		return nil, err
 	}
+	if acctCookie, err = store.OpenCookie(acctCookie); err != nil {
+		return nil, fmt.Errorf("解密账号 Cookie 失败: %w", err)
+	}
 
 	if guard != nil {
 		if err := guard.EnforceAccountReadRateLimit(ctx, accountDBID, 0); err != nil {
