@@ -540,30 +540,24 @@ func ProfitFloor(costCNY, minProfitCNY float64) float64 {
 
 // ComputeBargainingFloor computes the strict minimum selling price:
 //
-//	costFloor     = ProfitFloor(upstreamCostCNY, minProfitCNY)
-//	discountFloor = itemPrice * (1 - maxDiscountPct/100)
-//	floor         = roundUpCents(max(discountFloor, costFloor))
+//	costFloor = ProfitFloor(upstreamCostCNY, minProfitCNY)
+//	allowed   = bargainEnabled && itemPrice > 0 && costFloor > 0 && costFloor < roundUpCents(itemPrice)
 //
-// bargainingAllowed is true ONLY when maxDiscountPct > 0, itemPrice > 0, and floor < roundUpCents(itemPrice).
-// When bargaining is not allowed and itemPrice > 0, floor is clamped to roundUpCents(itemPrice).
-func ComputeBargainingFloor(itemPrice, maxDiscountPct, upstreamCostCNY, minProfitCNY float64) (floor float64, bargainingAllowed bool) {
+// When bargaining is allowed, floor = costFloor.
+// When bargaining is not allowed: if itemPrice > 0, floor = roundUpCents(itemPrice); else floor = costFloor.
+// Products without upstream cost (costFloor == 0) never bargain.
+func ComputeBargainingFloor(itemPrice float64, bargainEnabled bool, upstreamCostCNY, minProfitCNY float64) (floor float64, bargainingAllowed bool) {
 	cleanItemPrice := math.Max(0, itemPrice)
-	cleanPct := clampFloat(maxDiscountPct, 0, 100)
-
-	discountFloor := 0.0
-	if cleanItemPrice > 0 {
-		discountFloor = cleanItemPrice * (1.0 - cleanPct/100.0)
-	}
 	costFloor := ProfitFloor(upstreamCostCNY, minProfitCNY)
 
-	rawFloor := math.Max(discountFloor, costFloor)
-	floor = roundUpCents(rawFloor)
-
-	bargainingAllowed = cleanPct > 0 && cleanItemPrice > 0 && floor < roundUpCents(cleanItemPrice)-1e-6
-	if !bargainingAllowed && cleanItemPrice > 0 {
-		floor = roundUpCents(cleanItemPrice)
+	bargainingAllowed = bargainEnabled && cleanItemPrice > 0 && costFloor > 0 && costFloor < roundUpCents(cleanItemPrice)-1e-6
+	if bargainingAllowed {
+		return costFloor, true
 	}
-	return floor, bargainingAllowed
+	if cleanItemPrice > 0 {
+		return roundUpCents(cleanItemPrice), false
+	}
+	return costFloor, false
 }
 
 // HoldFirstBargain enforces a first-bargain refusal policy: even when global bargaining is enabled,

@@ -181,7 +181,7 @@ export function AutoReplyPage() {
   const [aiSectionExpanded, setAiSectionExpanded] = useState(false)
   const [aiCsEnabled, setAiCsEnabled] = useState(false)
   const [systemPrompt, setSystemPrompt] = useState('')
-  const [maxDiscountPct, setMaxDiscountPct] = useState('0')
+  const [bargainEnabled, setBargainEnabled] = useState(false)
   const [pauseMinutes, setPauseMinutes] = useState('30')
   const [configHydrated, setConfigHydrated] = useState(false)
 
@@ -231,7 +231,7 @@ export function AutoReplyPage() {
         setAiSectionExpanded(true)
       }
       setSystemPrompt(cfg.ai_cs_system_prompt || DEFAULT_AI_CS_PROMPT)
-      setMaxDiscountPct(String(cfg.ai_cs_max_discount_pct ?? 0))
+      setBargainEnabled(Boolean(cfg.ai_cs_bargain_enabled))
       setPauseMinutes(String(cfg.ai_cs_takeover_pause_minutes ?? 30))
       setConfigHydrated(true)
     }
@@ -344,19 +344,18 @@ export function AutoReplyPage() {
 
   const saveAiConfigMutation = useMutation({
     mutationFn: (overrideEnabled?: boolean) => {
-      const discount = Math.min(80, Math.max(0, Number(maxDiscountPct) || 0))
       const pause = Math.min(1440, Math.max(1, Math.round(Number(pauseMinutes) || 30)))
       return apiClient.updateAiCsConfig({
         ai_cs_enabled: overrideEnabled !== undefined ? overrideEnabled : aiCsEnabled,
         ai_cs_system_prompt: systemPrompt.trim(),
-        ai_cs_max_discount_pct: discount,
+        ai_cs_bargain_enabled: bargainEnabled,
         ai_cs_takeover_pause_minutes: pause,
       })
     },
     onSuccess: (res) => {
       setAiCsEnabled(Boolean(res.ai_cs_enabled))
       setSystemPrompt(res.ai_cs_system_prompt || systemPrompt)
-      setMaxDiscountPct(String(res.ai_cs_max_discount_pct ?? 0))
+      setBargainEnabled(Boolean(res.ai_cs_bargain_enabled))
       setPauseMinutes(String(res.ai_cs_takeover_pause_minutes ?? 30))
       void queryClient.invalidateQueries({ queryKey: ['ai-cs-config'] })
       toast.success('AI 智能客服配置已保存')
@@ -403,7 +402,7 @@ export function AutoReplyPage() {
         item_price: Number(sandboxPrice) > 0 ? Number(sandboxPrice) : undefined,
         upstream_cost_cny: Number(sandboxCost) > 0 ? Number(sandboxCost) : undefined,
         min_profit_cny: Number(sandboxMinProfit) >= 0 ? Number(sandboxMinProfit) : undefined,
-        max_discount_pct: Math.min(90, Math.max(0, Number(maxDiscountPct) || 0)),
+        bargain_enabled: bargainEnabled,
       }),
     onSuccess: (res) => {
       setSandboxResult(res)
@@ -528,7 +527,6 @@ export function AutoReplyPage() {
   const isClearingAiKey = isLocked('autoreply:ai-clear-key') || clearAiKeyMutation.isPending
   const isTestingSandbox = isLocked('autoreply:sandbox') || sandboxMutation.isPending
 
-  const discountNum = Math.max(0, Number(maxDiscountPct) || 0)
   const guardrailHit = Boolean(sandboxResult?.triggered_guardrail)
 
   return (
@@ -791,26 +789,25 @@ export function AutoReplyPage() {
                 <div className="space-y-3.5 lg:col-span-7">
                   <div className="grid gap-3.5 sm:grid-cols-2">
                     <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <Label htmlFor="ai-cs-discount" className="text-xs">
-                          最大让利比例 (%)
-                        </Label>
-                        <span className="text-[11px] text-muted-foreground tabular-nums">
-                          {discountNum === 0 ? '一口价不降价（推荐）' : `上限 ${discountNum}%`}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Label htmlFor="ai-cs-bargain" className="text-xs">
+                            允许 AI 议价
+                          </Label>
+                          <Switch
+                            id="ai-cs-bargain"
+                            checked={bargainEnabled}
+                            onCheckedChange={setBargainEnabled}
+                          />
+                        </div>
+                        <span className="text-[11px] text-muted-foreground">
+                          {bargainEnabled
+                            ? '已开启：最低让到「进价 + 单笔最低净利」'
+                            : '已关闭：一口价不降价（推荐）'}
                         </span>
                       </div>
-                      <Input
-                        id="ai-cs-discount"
-                        type="number"
-                        min="0"
-                        max="80"
-                        step="1"
-                        value={maxDiscountPct}
-                        onChange={(e) => setMaxDiscountPct(e.target.value)}
-                        className="h-8 text-xs"
-                      />
-                      <p className="text-[11px] text-muted-foreground">
-                        填 0 = 一口价（推荐），AI 一律婉拒砍价；大于 0 时 AI 也会先坚持原价，买家坚持才小幅让利，且永远不低于「进价 + 单笔最低净利」。
+                      <p className="text-[11px] text-muted-foreground leading-relaxed">
+                        开启后 AI 也会先坚持原价，买家再次坚持才小幅让价，最低只到每条发货规则里显示的「AI 议价最低价」；没有进价的规则（卡密/固定内容）始终不议价。
                       </p>
                     </div>
 
@@ -1084,7 +1081,7 @@ export function AutoReplyPage() {
                       )}
                       {sandboxResult.intent === 'bargain' &&
                         sandboxResult.bargaining_allowed === false &&
-                        discountNum > 0 && (
+                        bargainEnabled && (
                           <div className="text-[11px] text-muted-foreground">
                             首次砍价 AI 默认婉拒，买家再次坚持才会让价
                           </div>

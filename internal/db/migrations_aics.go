@@ -35,7 +35,7 @@ var defaultAICSSettings = []struct {
 	{key: "ai_enabled", val: "true"},
 	{key: "ai_cs_enabled", val: "false"},
 	{key: "ai_cs_system_prompt", val: DefaultAICSSystemPrompt},
-	{key: "ai_cs_max_discount_pct", val: "0"},
+	{key: "ai_cs_bargain_enabled", val: "false"},
 	{key: "ai_cs_takeover_pause_minutes", val: "30"},
 	{key: "ai_cs_rate_limit_per_min", val: "6"},
 }
@@ -88,6 +88,13 @@ func EnsureAICSMigrations(ctx context.Context, sqlDB *sql.DB) error {
 		return fmt.Errorf("inspect settings: %w", err)
 	} else if len(cols) > 0 {
 		readyCount++
+		if _, err := sqlDB.ExecContext(ctx, `
+			INSERT OR IGNORE INTO settings (key, value)
+			SELECT 'ai_cs_bargain_enabled',
+			       CASE WHEN CAST(COALESCE((SELECT value FROM settings WHERE key='ai_cs_max_discount_pct'),'0') AS REAL) > 0 THEN 'true' ELSE 'false' END
+		`); err != nil {
+			return fmt.Errorf("migrate ai_cs_bargain_enabled: %w", err)
+		}
 		for _, kv := range defaultAICSSettings {
 			if _, err := sqlDB.ExecContext(ctx, `INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)`, kv.key, kv.val); err != nil {
 				return fmt.Errorf("seed setting %s: %w", kv.key, err)

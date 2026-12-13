@@ -21,7 +21,7 @@ type AICSTestInput struct {
 	ItemTitle       string            `json:"item_title"`
 	ItemPrice       float64           `json:"item_price"`
 	MinProfitCNY    float64           `json:"min_profit_cny"`
-	MaxDiscountPct  *float64          `json:"max_discount_pct"`
+	BargainEnabled  *bool             `json:"bargain_enabled"`
 	UpstreamCostCNY float64           `json:"upstream_cost_cny"`
 	ItemDescription string            `json:"item_description"`
 	InStock         *bool             `json:"in_stock"`
@@ -49,9 +49,9 @@ func RunAICSTest(ctx context.Context, store *db.Store, cfg AICSConfig, in AICSTe
 		return nil, fmt.Errorf("测试消息不能为空")
 	}
 
-	maxDisc := cfg.MaxDiscountPct
-	if in.MaxDiscountPct != nil {
-		maxDisc = clampFloat(*in.MaxDiscountPct, 0, 90)
+	bargain := cfg.BargainEnabled
+	if in.BargainEnabled != nil {
+		bargain = *in.BargainEnabled
 	}
 	inStock := true
 	if in.InStock != nil {
@@ -59,7 +59,7 @@ func RunAICSTest(ctx context.Context, store *db.Store, cfg AICSConfig, in AICSTe
 	}
 
 	intent, buyerOffer, _ := ClassifyBuyerIntent(msg)
-	floorPrice, bargainingAllowed := ComputeBargainingFloor(in.ItemPrice, maxDisc, in.UpstreamCostCNY, in.MinProfitCNY)
+	floorPrice, bargainingAllowed := ComputeBargainingFloor(in.ItemPrice, bargain, in.UpstreamCostCNY, in.MinProfitCNY)
 	floorPrice, bargainingAllowed = HoldFirstBargain(intent, in.History, in.ItemPrice, floorPrice, bargainingAllowed)
 
 	pub := AICSPublicItemContext{
@@ -345,7 +345,7 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 	} else if cfg.AIEnabled && cfg.AICSEnabled {
 		// (d2) Invoke Context-Aware AI Smart Customer Service.
 		pub, history, floor, bargainingAllowed, redactions := LoadAICSContextFromDB(
-			ctx, store, req.AccountDBID, cid, req.ItemID, cfg.MaxDiscountPct,
+			ctx, store, req.AccountDBID, cid, req.ItemID, cfg.BargainEnabled,
 		)
 		floorPrice = floor
 

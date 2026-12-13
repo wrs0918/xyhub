@@ -473,6 +473,10 @@ export function RuleFormDialog({
                     每单约赚 {formatPrice(estimatedMargin)}
                     {isMarginBelowMinProfit &&
                       ` · 低于最低净利 ¥${numericMinProfit}，买家下单会被防亏本拦截`}
+                    {profitFloor !== null &&
+                      (profitFloor >= numericPrice - 1e-6
+                        ? ' · 保底≥售价，AI 不让价'
+                        : ` · AI 议价最低 ${formatPrice(profitFloor)}`)}
                   </p>
                 ) : (
                   <p className="text-[11px] leading-snug text-muted-foreground">
@@ -840,11 +844,11 @@ export function RuleFormDialog({
                         </p>
                       </div>
                       <div className="min-w-0 space-y-1 rounded-md border bg-muted/25 px-2.5 py-2">
-                        <div className="text-xs font-medium text-foreground">AI 客服议价保底</div>
+                        <div className="text-xs font-medium text-foreground">AI 议价最低价</div>
                         <p className="text-[11px] leading-relaxed text-muted-foreground tabular-nums">
                           {effectiveCost !== null && profitFloor !== null
-                            ? `AI 最多只会让到 ${formatPrice(profitFloor)}（进价 ${formatPrice(effectiveCost)} + 净利 ¥${numericMinProfit}，自动计算）。全局让利比例为 0 时一律不降价。`
-                            : '该发货模式没有进价，AI 按「智能秒回」里的全局让利比例议价（默认 0 = 不降价）。'}
+                            ? `AI 议价最低价 ${formatPrice(profitFloor)}（进价 ${formatPrice(effectiveCost)} + 净利 ¥${numericMinProfit}，自动计算）。需在「智能秒回」开启「允许 AI 议价」才会让价，关闭时一律按售价。${numericPrice > 0 && profitFloor >= numericPrice - 1e-6 ? '当前保底 ≥ 售价，AI 不会让价。' : ''}`
+                            : '该发货模式没有进价，AI 不议价，一律按售价。'}
                         </p>
                       </div>
                     </div>

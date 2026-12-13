@@ -183,7 +183,7 @@ func LoadAICSContextFromDB(
 	store *db.Store,
 	accountDBID int64,
 	conversationID, itemID string,
-	maxDiscountPct float64,
+	bargainEnabled bool,
 ) (pub AICSPublicItemContext, history []AICSHistoryTurn, floorPrice float64, bargainingAllowed bool, sensitiveRedactions []string) {
 	pub = AICSPublicItemContext{
 		ItemID:      strings.TrimSpace(itemID),
@@ -191,7 +191,7 @@ func LoadAICSContextFromDB(
 		StockStatus: "有货（拍下后站内快速交付）",
 	}
 	if store == nil || store.DB == nil {
-		floorPrice, bargainingAllowed = ComputeBargainingFloor(0, maxDiscountPct, 0, 0)
+		floorPrice, bargainingAllowed = ComputeBargainingFloor(0, bargainEnabled, 0, 0)
 		return
 	}
 
@@ -336,7 +336,7 @@ func LoadAICSContextFromDB(
 		pub.StockStatus = "暂时缺货（当前库存不足，请稍后再拍）"
 	}
 
-	floorPrice, bargainingAllowed = ComputeBargainingFloor(pub.ItemPriceCNY, maxDiscountPct, upstreamCostCNY, minProfitCNY)
+	floorPrice, bargainingAllowed = ComputeBargainingFloor(pub.ItemPriceCNY, bargainEnabled, upstreamCostCNY, minProfitCNY)
 
 	// Collect delivered content in this conversation so we never echo raw card-keys from prior orders into LLM history.
 	if cid != "" {

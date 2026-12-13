@@ -1086,7 +1086,7 @@ export interface AiCsConfig {
   ai_cs_enabled: boolean
   ai_cs_system_prompt: string
   default_system_prompt?: string
-  ai_cs_max_discount_pct: number
+  ai_cs_bargain_enabled: boolean
   ai_cs_takeover_pause_minutes: number
 }
 
@@ -1098,7 +1098,7 @@ export interface AiCsConfigPatch {
   ai_proxy_url?: string
   ai_cs_enabled?: boolean
   ai_cs_system_prompt?: string
-  ai_cs_max_discount_pct?: number
+  ai_cs_bargain_enabled?: boolean
   ai_cs_takeover_pause_minutes?: number
 }
 
@@ -1108,7 +1108,7 @@ export interface AiCsTestPayload {
   item_price?: number
   min_profit_cny?: number
   upstream_cost_cny?: number
-  max_discount_pct?: number
+  bargain_enabled?: boolean
   history?: Array<{ role: 'user' | 'assistant'; content: string }>
 }
 

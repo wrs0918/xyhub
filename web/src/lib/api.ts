@@ -423,9 +423,7 @@ function normalizeAiCsConfig(raw: Record<string, unknown>): AiCsConfig {
       typeof raw.default_system_prompt === 'string'
         ? raw.default_system_prompt
         : undefined,
-    ai_cs_max_discount_pct: Number(
-      raw.ai_cs_max_discount_pct ?? raw.max_discount_pct ?? 0
-    ),
+    ai_cs_bargain_enabled: Boolean(raw.ai_cs_bargain_enabled ?? false),
     ai_cs_takeover_pause_minutes: Number(
       raw.ai_cs_takeover_pause_minutes ?? raw.takeover_pause_minutes ?? 30
     ),

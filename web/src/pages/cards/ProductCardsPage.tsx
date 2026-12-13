@@ -586,7 +586,7 @@ export function ProductCardsPage() {
 
                     {boundProduct && floorPrice !== null && floorPrice > 0 && (
                       <Badge variant="outline" className="text-[11px] tabular-nums">
-                        AI保底 {formatPrice(floorPrice)}
+                        AI议价最低 {formatPrice(floorPrice)}
                       </Badge>
                     )}
                   </div>
@@ -877,8 +877,8 @@ export function ProductCardsPage() {
                 return (
                   <div className="rounded-md border bg-muted/25 px-3 py-2 text-xs text-muted-foreground tabular-nums">
                     {derivedFloor !== null
-                      ? `AI 议价保底：${formatPrice(derivedFloor)}（进价 ${formatPrice(selectedProd?.upstream_cost_cny)} + 最低净利 ¥${selectedProd?.min_profit_cny ?? 0}）`
-                      : 'AI 议价保底：该规则无进价，按全局让利比例'}
+                      ? `AI 议价最低价：${formatPrice(derivedFloor)}（进价 ${formatPrice(selectedProd?.upstream_cost_cny)} + 最低净利 ¥${selectedProd?.min_profit_cny ?? 0}）`
+                      : '该规则无进价，AI 不议价'}
                   </div>
                 )
               })()}

@@ -39,7 +39,7 @@ type AICSConfig struct {
 	ProxyURL             string       `json:"ai_proxy_url"`
 	SystemPrompt         string       `json:"ai_cs_system_prompt"`
 	DefaultSystemPrompt  string       `json:"default_system_prompt"`
-	MaxDiscountPct       float64      `json:"ai_cs_max_discount_pct"`
+	BargainEnabled       bool         `json:"ai_cs_bargain_enabled"`
 	TakeoverPauseMinutes int          `json:"ai_cs_takeover_pause_minutes"`
 	RateLimitPerMin      int          `json:"ai_cs_rate_limit_per_min"`
 	MaxDailyPerConv      int          `json:"ai_cs_max_daily_per_conv"`
@@ -68,9 +68,9 @@ type AICSConfigPatch struct {
 	ClearAPIKey          bool     `json:"clear_ai_api_key"`
 	Model                *string  `json:"ai_model"`
 	ProxyURL             *string  `json:"ai_proxy_url"`
-	SystemPrompt         *string  `json:"ai_cs_system_prompt"`
-	MaxDiscountPct       *float64 `json:"ai_cs_max_discount_pct"`
-	TakeoverPauseMinutes *int     `json:"ai_cs_takeover_pause_minutes"`
+	SystemPrompt         *string `json:"ai_cs_system_prompt"`
+	BargainEnabled       *bool   `json:"ai_cs_bargain_enabled"`
+	TakeoverPauseMinutes *int    `json:"ai_cs_takeover_pause_minutes"`
 	RateLimitPerMin      *int     `json:"ai_cs_rate_limit_per_min"`
 	MaxDailyPerConv      *int     `json:"ai_cs_max_daily_per_conv"`
 	MaxDailyGlobal       *int     `json:"ai_cs_max_daily_global"`
@@ -88,7 +88,7 @@ func LoadAICSConfig(ctx context.Context, store *db.Store, fallback AIConfig) AIC
 		ProxyURL:             strings.TrimSpace(fallback.ProxyURL),
 		SystemPrompt:         db.DefaultAICSSystemPrompt,
 		DefaultSystemPrompt:  db.DefaultAICSSystemPrompt,
-		MaxDiscountPct:       0,
+		BargainEnabled:       false,
 		TakeoverPauseMinutes: defaultTakeoverPauseMinutes,
 		RateLimitPerMin:      defaultRateLimitPerMin,
 		MaxDailyPerConv:      defaultMaxDailyPerConv,
@@ -122,10 +122,8 @@ func LoadAICSConfig(ctx context.Context, store *db.Store, fallback AIConfig) AIC
 	if v, found, _ := store.GetSetting(ctx, "ai_cs_system_prompt", ""); found && strings.TrimSpace(v) != "" {
 		cfg.SystemPrompt = strings.TrimSpace(v)
 	}
-	if v, found, _ := store.GetSetting(ctx, "ai_cs_max_discount_pct", ""); found {
-		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
-			cfg.MaxDiscountPct = clampFloat(f, 0, 90)
-		}
+	if v, found, _ := store.GetSetting(ctx, "ai_cs_bargain_enabled", ""); found {
+		cfg.BargainEnabled = parseSettingBool(v, false)
 	}
 	if v, found, _ := store.GetSetting(ctx, "ai_cs_takeover_pause_minutes", ""); found {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
@@ -210,9 +208,8 @@ func SaveAICSConfig(ctx context.Context, store *db.Store, patch AICSConfigPatch)
 			return err
 		}
 	}
-	if patch.MaxDiscountPct != nil {
-		pct := clampFloat(*patch.MaxDiscountPct, 0, 90)
-		if err := store.SetSetting(ctx, "ai_cs_max_discount_pct", strconv.FormatFloat(pct, 'f', -1, 64)); err != nil {
+	if patch.BargainEnabled != nil {
+		if err := setBool("ai_cs_bargain_enabled", *patch.BargainEnabled); err != nil {
 			return err
 		}
 	}
