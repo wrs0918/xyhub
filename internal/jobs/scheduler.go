@@ -268,6 +268,7 @@ func querySweepCandidates(ctx context.Context, rdb *sql.DB, accountID int64, now
 	if limit <= 0 {
 		limit = 30
 	}
+	nowStr := db.FormatUTCTime(nowUTC)
 	cutoff24h := db.FormatUTCTime(nowUTC.Add(-sweepWindow24h))
 	cutoffProc3m := db.FormatUTCTime(nowUTC.Add(-sweepStaleProcessingAge))
 	cutoffFailed90s := db.FormatUTCTime(nowUTC.Add(-sweepFailedCooldownAge))
@@ -285,11 +286,12 @@ func querySweepCandidates(ctx context.Context, rdb *sql.DB, accountID int64, now
 		LEFT JOIN products p ON p.id = o.product_id
 		WHERE o.account_id = ?
 		  AND o.is_history = 0
+		  AND o.status IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款', 'shipped')
 		  AND LOWER(COALESCE(o.source, '')) != 'history'
-		  AND COALESCE(o.paid_at, o.created_at) >= ?
+		  AND (o.paid_at >= ? OR (o.paid_at IS NULL AND o.created_at >= ?))
 		  AND (
 		      (
-		          LOWER(o.status) IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款')
+		          o.status IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款')
 		          AND (
 		              f.id IS NULL
 		              OR f.status = 'pending'
@@ -313,7 +315,7 @@ func querySweepCandidates(ctx context.Context, rdb *sql.DB, accountID int64, now
 		                              WHERE ii.product_id = o.product_id
 		                                AND ii.status = 'available'
 		                                AND ii.consumed_at IS NULL
-		                                AND ii.created_at >= f.updated_at
+		                                AND (ii.expires_at IS NULL OR TRIM(ii.expires_at) = '' OR julianday(ii.expires_at) > julianday(?))
 		                          )
 		                      )
 		                      OR (
@@ -358,7 +360,7 @@ func querySweepCandidates(ctx context.Context, rdb *sql.DB, accountID int64, now
 		          )
 		      )
 		      OR (
-		          LOWER(o.status) IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款', 'shipped')
+		          o.status IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款', 'shipped')
 		          AND f.status IN ('delivery_pending', 'webhook_pending')
 		          AND f.updated_at <= ?
 		      )
@@ -372,7 +374,7 @@ func querySweepCandidates(ctx context.Context, rdb *sql.DB, accountID int64, now
 		  END ASC,
 		  o.id ASC
 		LIMIT ?
-	`, accountID, cutoff24h, cutoffProc3m, cutoffFailed90s, cutoffPending20s, limit)
+	`, accountID, cutoff24h, cutoff24h, cutoffProc3m, cutoffFailed90s, nowStr, cutoffPending20s, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -676,7 +678,11 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 	if s.Cfg != nil {
 		defaultAuto = s.Cfg.AutomationEnabled
 	}
-	autoEnabled, _ := s.Store.IsAutomationEnabled(baseCtx, defaultAuto)
+	autoEnabled, aErr := s.Store.IsAutomationEnabled(baseCtx, defaultAuto)
+	if aErr != nil {
+		slog.Warn("scheduler pollOrdersTick read automation_enabled failed (fail-closed)", "error", aErr)
+		autoEnabled = false
+	}
 	accts := s.listActiveXianyuAccounts(baseCtx)
 	rdb := s.Store.Reader()
 
@@ -925,12 +931,18 @@ func (s *Scheduler) watchdogTick(ctx context.Context) {
 	if s.Cfg != nil {
 		defaultAuto = s.Cfg.AutomationEnabled
 	}
-	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, defaultAuto)
+	autoEnabled, aErr := s.Store.IsAutomationEnabled(ctx, defaultAuto)
+	if aErr != nil {
+		slog.Warn("scheduler watchdogTick read automation_enabled failed (fail-closed)", "error", aErr)
+		return
+	}
 	if !autoEnabled || s.Watchdog == nil {
 		return
 	}
 	intervalSec := 600
-	if raw, found, _ := s.Store.GetSetting(ctx, "watchdog_interval_sec", ""); found {
+	if raw, found, gErr := s.Store.GetSetting(ctx, "watchdog_interval_sec", ""); gErr != nil {
+		slog.Warn("scheduler read watchdog_interval_sec failed", "error", gErr)
+	} else if found {
 		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= 60 && n <= 86400 {
 			intervalSec = n
 		}
@@ -968,7 +980,11 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 	if s.Cfg != nil {
 		defaultAuto = s.Cfg.AutomationEnabled
 	}
-	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, defaultAuto)
+	autoEnabled, aErr := s.Store.IsAutomationEnabled(ctx, defaultAuto)
+	if aErr != nil {
+		slog.Warn("scheduler maintenanceTick read automation_enabled failed (fail-closed)", "error", aErr)
+		return
+	}
 	if !autoEnabled {
 		return
 	}
@@ -1043,7 +1059,9 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 	if s.Cfg != nil {
 		rateText = s.Cfg.RateDefaultText
 	}
-	if raw, found, _ := s.Store.GetSetting(ctx, "rate_default_text", ""); found && strings.TrimSpace(raw) != "" {
+	if raw, found, gErr := s.Store.GetSetting(ctx, "rate_default_text", ""); gErr != nil {
+		slog.Warn("scheduler read rate_default_text failed", "error", gErr)
+	} else if found && strings.TrimSpace(raw) != "" {
 		rateText = strings.TrimSpace(raw)
 	}
 	type rateTarget struct {
@@ -1197,7 +1215,9 @@ func (s *Scheduler) keepAliveTick(ctx context.Context) {
 
 func (s *Scheduler) resolvePolishHours(ctx context.Context) map[int]bool {
 	hours := make(map[int]bool)
-	if raw, found, _ := s.Store.GetSetting(ctx, "polish_hours", ""); found && strings.TrimSpace(raw) != "" {
+	if raw, found, gErr := s.Store.GetSetting(ctx, "polish_hours", ""); gErr != nil {
+		slog.Warn("scheduler read polish_hours failed", "error", gErr)
+	} else if found && strings.TrimSpace(raw) != "" {
 		for _, part := range strings.Split(raw, ",") {
 			if n, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && n >= 0 && n <= 23 {
 				hours[n] = true
@@ -1207,7 +1227,9 @@ func (s *Scheduler) resolvePolishHours(ctx context.Context) map[int]bool {
 			return hours
 		}
 	}
-	if raw, found, _ := s.Store.GetSetting(ctx, "polish_hour", ""); found && strings.TrimSpace(raw) != "" {
+	if raw, found, gErr := s.Store.GetSetting(ctx, "polish_hour", ""); gErr != nil {
+		slog.Warn("scheduler read polish_hour failed", "error", gErr)
+	} else if found && strings.TrimSpace(raw) != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= 0 && n <= 23 {
 			hours[n] = true
 			return hours

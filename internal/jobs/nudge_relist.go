@@ -426,6 +426,22 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 			qty = 1
 		}
 
+		// Atomically claim the scheduled listing (scheduled -> publishing) before calling
+		// upstream publish API so overlapping ticks or retries never double-publish.
+		claimAt := db.FormatUTCTime(db.NowUTC())
+		claimRes, claimErr := s.Store.DB.ExecContext(ctx, `
+			UPDATE listings
+			SET status = 'publishing', updated_at = ?
+			WHERE id = ? AND LOWER(status) = 'scheduled'
+		`, claimAt, l.id)
+		if claimErr != nil {
+			slog.Warn("scheduler claim scheduled listing failed", "listing_id", l.id, "account_id", l.accountID, "error", claimErr)
+			continue
+		}
+		if n, aErr := claimRes.RowsAffected(); aErr != nil || n == 0 {
+			continue
+		}
+
 		pubRes := publishItemFn(ctx, l.cookie, xianyu.PublishInput{
 			Title:          l.title,
 			Description:    l.description,
@@ -442,17 +458,21 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 			OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, l.accountID),
 		})
 
+		// Use a detached short-timeout context for persisting publish outcome so a tick
+		// cancellation after upstream publish succeeded never leaves the DB out of sync.
+		persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		nowStr := db.FormatUTCTime(db.NowUTC())
 		if pubRes == nil || !pubRes.Success || strings.TrimSpace(pubRes.ItemID) == "" {
 			errMsg := "发布失败"
 			if pubRes != nil && strings.TrimSpace(pubRes.Message) != "" {
 				errMsg = pubRes.Message
 			}
-			if _, uErr := s.Store.DB.ExecContext(ctx, `
+			if _, uErr := s.Store.DB.ExecContext(persistCtx, `
 				UPDATE listings SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?
 			`, errMsg, nowStr, l.id); uErr != nil {
 				slog.Warn("scheduler mark listing failed write error", "listing_id", l.id, "account_id", l.accountID, "error", uErr)
 			}
+			persistCancel()
 			slog.Warn("scheduler scheduled relist failed", "listing_id", l.id, "account_id", l.accountID, "reason", errMsg)
 			continue
 		}
@@ -465,11 +485,11 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 
 		// Atomically unshelve old item ONLY after new item succeeded
 		if srcID := strings.TrimSpace(l.sourceItemID); srcID != "" {
-			uRes := unshelveItemFn(ctx, l.cookie, srcID, &xianyu.MTOPOptions{
+			uRes := unshelveItemFn(persistCtx, l.cookie, srcID, &xianyu.MTOPOptions{
 				OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, l.accountID),
 			})
 			if uRes != nil && uRes.Success {
-				if _, uErr := s.Store.DB.ExecContext(ctx, `
+				if _, uErr := s.Store.DB.ExecContext(persistCtx, `
 					UPDATE platform_items
 					SET status = 'offline', relisted_item_id = ?, updated_at = ?
 					WHERE account_id = ? AND item_id = ?
@@ -477,7 +497,7 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 					slog.Warn("scheduler update old platform_item offline error", "item_id", srcID, "account_id", l.accountID, "error", uErr)
 				}
 			} else {
-				if _, uErr := s.Store.DB.ExecContext(ctx, `
+				if _, uErr := s.Store.DB.ExecContext(persistCtx, `
 					UPDATE platform_items
 					SET relisted_item_id = ?, updated_at = ?
 					WHERE account_id = ? AND item_id = ?
@@ -491,7 +511,7 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 		if l.productID.Valid {
 			prodIDVal = l.productID.Int64
 		}
-		if _, iErr := s.Store.DB.ExecContext(ctx, `
+		if _, iErr := s.Store.DB.ExecContext(persistCtx, `
 			INSERT INTO platform_items (
 				account_id, product_id, item_id, title, description, price_cny, quantity,
 				status, category_id, synced_at, created_at, updated_at
@@ -511,13 +531,14 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 			slog.Warn("scheduler upsert new platform_item error", "item_id", newItemID, "account_id", l.accountID, "error", iErr)
 		}
 
-		if _, uErr := s.Store.DB.ExecContext(ctx, `
+		if _, uErr := s.Store.DB.ExecContext(persistCtx, `
 			UPDATE listings
 			SET status = 'published', item_id = ?, quantity = ?, published_at = ?, last_error = '', updated_at = ?
 			WHERE id = ?
 		`, newItemID, finalQty, nowStr, nowStr, l.id); uErr != nil {
 			slog.Warn("scheduler mark listing published error", "listing_id", l.id, "account_id", l.accountID, "error", uErr)
 		}
+		persistCancel()
 
 		published++
 		if idx < len(due)-1 {
@@ -534,7 +555,10 @@ func (s *Scheduler) runAutoConfirmNudge(ctx context.Context, nowCST time.Time) i
 	if s == nil || s.Store == nil || s.Store.DB == nil || s.ConnMgr == nil {
 		return 0
 	}
-	if raw, found, _ := s.Store.GetSetting(ctx, "confirm_nudge_enabled", ""); found {
+	if raw, found, gErr := s.Store.GetSetting(ctx, "confirm_nudge_enabled", ""); gErr != nil {
+		slog.Warn("scheduler read confirm_nudge_enabled failed (fail-closed)", "error", gErr)
+		return 0
+	} else if found {
 		v := strings.ToLower(strings.TrimSpace(raw))
 		if v == "false" || v == "0" || v == "no" || v == "off" {
 			return 0
@@ -545,7 +569,9 @@ func (s *Scheduler) runAutoConfirmNudge(ctx context.Context, nowCST time.Time) i
 	}
 
 	nudgeHours := 24
-	if raw, found, _ := s.Store.GetSetting(ctx, "confirm_nudge_hours", ""); found {
+	if raw, found, gErr := s.Store.GetSetting(ctx, "confirm_nudge_hours", ""); gErr != nil {
+		slog.Warn("scheduler read confirm_nudge_hours failed", "error", gErr)
+	} else if found {
 		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= 1 && n <= 95 {
 			nudgeHours = n
 		}
@@ -676,13 +702,29 @@ func (s *Scheduler) tryCookieCloudAutoHeal(ctx context.Context) bool {
 	if s == nil || s.Store == nil {
 		return false
 	}
-	enabledRaw, found, _ := s.Store.GetSetting(ctx, "cookiecloud_enabled", "")
+	enabledRaw, found, gErr := s.Store.GetSetting(ctx, "cookiecloud_enabled", "")
+	if gErr != nil {
+		slog.Warn("scheduler read cookiecloud_enabled failed (fail-closed)", "error", gErr)
+		return false
+	}
 	if !found || !strings.EqualFold(strings.TrimSpace(enabledRaw), "true") {
 		return false
 	}
-	ccURL, _, _ := s.Store.GetSetting(ctx, "cookiecloud_url", "")
-	ccUUID, _, _ := s.Store.GetSetting(ctx, "cookiecloud_uuid", "")
-	ccPass, _, _ := s.Store.GetSetting(ctx, "cookiecloud_password", "")
+	ccURL, _, urlErr := s.Store.GetSetting(ctx, "cookiecloud_url", "")
+	if urlErr != nil {
+		slog.Warn("scheduler read cookiecloud_url failed", "error", urlErr)
+		return false
+	}
+	ccUUID, _, uuidErr := s.Store.GetSetting(ctx, "cookiecloud_uuid", "")
+	if uuidErr != nil {
+		slog.Warn("scheduler read cookiecloud_uuid failed", "error", uuidErr)
+		return false
+	}
+	ccPass, _, passErr := s.Store.GetSetting(ctx, "cookiecloud_password", "")
+	if passErr != nil {
+		slog.Warn("scheduler read cookiecloud_password failed", "error", passErr)
+		return false
+	}
 	ccURL = strings.TrimSpace(ccURL)
 	ccUUID = strings.TrimSpace(ccUUID)
 	ccPass = strings.TrimSpace(ccPass)
