@@ -1,11 +1,32 @@
 import * as React from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { SuppliersTab, type CatalogItem } from './SuppliersTab'
-import { RulesTab, type RulePrefill } from './RulesTab'
-import { StockTab } from './StockTab'
-import { WatchdogTab } from './WatchdogTab'
+import { Skeleton } from '@/components/ui/skeleton'
+import type { CatalogItem } from './SuppliersTab'
+import type { RulePrefill } from './RulesTab'
 import type { SupplierRecord } from '@/types/index'
+
+const RulesTab = React.lazy(() =>
+  import('./RulesTab').then((m) => ({ default: m.RulesTab }))
+)
+const StockTab = React.lazy(() =>
+  import('./StockTab').then((m) => ({ default: m.StockTab }))
+)
+const SuppliersTab = React.lazy(() =>
+  import('./SuppliersTab').then((m) => ({ default: m.SuppliersTab }))
+)
+const WatchdogTab = React.lazy(() =>
+  import('./WatchdogTab').then((m) => ({ default: m.WatchdogTab }))
+)
+
+function DeliveryTabFallback() {
+  return (
+    <div className="space-y-3 py-2">
+      <Skeleton className="h-12 w-full rounded-lg" />
+      <Skeleton className="h-64 w-full rounded-lg" />
+    </div>
+  )
+}
 
 type DeliveryTabKey = 'rules' | 'stock' | 'suppliers' | 'watchdog'
 
@@ -73,23 +94,31 @@ export function DeliveryPage() {
         </TabsList>
 
         <TabsContent value="rules">
-          <RulesTab
-            prefill={rulePrefill}
-            onPrefillConsumed={() => setRulePrefill(null)}
-            onOpenStock={handleOpenStock}
-          />
+          <React.Suspense fallback={<DeliveryTabFallback />}>
+            <RulesTab
+              prefill={rulePrefill}
+              onPrefillConsumed={() => setRulePrefill(null)}
+              onOpenStock={handleOpenStock}
+            />
+          </React.Suspense>
         </TabsContent>
 
         <TabsContent value="stock">
-          <StockTab initialProductId={stockProductId} />
+          <React.Suspense fallback={<DeliveryTabFallback />}>
+            <StockTab initialProductId={stockProductId} />
+          </React.Suspense>
         </TabsContent>
 
         <TabsContent value="suppliers">
-          <SuppliersTab onQuickCreateRule={handleQuickCreateRule} />
+          <React.Suspense fallback={<DeliveryTabFallback />}>
+            <SuppliersTab onQuickCreateRule={handleQuickCreateRule} />
+          </React.Suspense>
         </TabsContent>
 
         <TabsContent value="watchdog">
-          <WatchdogTab />
+          <React.Suspense fallback={<DeliveryTabFallback />}>
+            <WatchdogTab />
+          </React.Suspense>
         </TabsContent>
       </Tabs>
     </div>

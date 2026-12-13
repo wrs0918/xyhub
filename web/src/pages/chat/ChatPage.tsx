@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -63,10 +63,11 @@ import {
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AutoReplyPage } from './AutoReplyPage'
-import {
-  OrderDrawer,
-  type OpenChatTarget,
-} from '../orders/OrderDrawer'
+import type { OpenChatTarget } from '../orders/orderHelpers'
+
+const OrderDrawer = lazy(() =>
+  import('../orders/OrderDrawer').then((m) => ({ default: m.OrderDrawer }))
+)
 
 interface NormalizedConversation {
   key: string
@@ -2065,12 +2066,16 @@ function ChatWorkspace(props: ChatPageProps) {
         </div>
       </div>
 
-      <OrderDrawer
-        order={drawerOrder}
-        open={Boolean(drawerOrder)}
-        onOpenChange={(open) => !open && setDrawerOrderSnapshot(null)}
-        onOpenChat={handleOpenChatFromDrawer}
-      />
+      {drawerOrder && (
+        <Suspense fallback={null}>
+          <OrderDrawer
+            order={drawerOrder}
+            open={Boolean(drawerOrder)}
+            onOpenChange={(open) => !open && setDrawerOrderSnapshot(null)}
+            onOpenChat={handleOpenChatFromDrawer}
+          />
+        </Suspense>
+      )}
 
       <ImageLightbox
         images={lightbox?.images ?? []}

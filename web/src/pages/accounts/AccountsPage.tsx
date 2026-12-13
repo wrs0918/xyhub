@@ -71,7 +71,9 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { BrowserKeeperDialog } from './BrowserKeeperDialog'
-import { QrLoginDialog } from './QrLoginDialog'
+const QrLoginDialog = React.lazy(() =>
+  import('./QrLoginDialog').then((m) => ({ default: m.QrLoginDialog }))
+)
 
 const INLINE_CAPABILITY_SWITCHES: Array<{
   key: keyof Pick<Account, 'auto_delivery' | 'auto_reply' | 'auto_polish' | 'auto_rate'>
@@ -1104,15 +1106,19 @@ export function AccountsPage() {
       </div>
 
       {/* QR Login Dialog */}
-      <QrLoginDialog
-        open={qrOpen}
-        onOpenChange={setQrOpen}
-        onSuccess={(msg) => {
-          toast.success(msg)
-          void qc.invalidateQueries({ queryKey: ['accounts'] })
-          void qc.invalidateQueries({ queryKey: ['dashboard'] })
-        }}
-      />
+      {qrOpen && (
+        <React.Suspense fallback={null}>
+          <QrLoginDialog
+            open={qrOpen}
+            onOpenChange={setQrOpen}
+            onSuccess={(msg) => {
+              toast.success(msg)
+              void qc.invalidateQueries({ queryKey: ['accounts'] })
+              void qc.invalidateQueries({ queryKey: ['dashboard'] })
+            }}
+          />
+        </React.Suspense>
+      )}
 
       {/* Persistent Chromium Browser Keeper Dialog */}
       <BrowserKeeperDialog

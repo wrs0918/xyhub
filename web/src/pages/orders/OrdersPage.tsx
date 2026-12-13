@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -72,12 +72,17 @@ import {
   getConciseErrorTag,
   getFulfillmentStatusMeta,
   getOrderPriorityMeta,
-  OrderDrawer,
-  OrderNudgeDialog,
   type OpenChatTarget,
   type OrderTab,
-} from './OrderDrawer'
+} from './orderHelpers'
 import { EvidencePackDialog } from './EvidencePackDialog'
+
+const OrderDrawer = lazy(() =>
+  import('./OrderDrawer').then((m) => ({ default: m.OrderDrawer }))
+)
+const OrderNudgeDialog = lazy(() =>
+  import('./OrderNudgeDialog').then((m) => ({ default: m.OrderNudgeDialog }))
+)
 
 const PAGE_SIZE = 20
 
@@ -1254,12 +1259,16 @@ export function OrdersPage(props: OrdersPageProps = {}) {
       )}
 
       {/* Slide-over Order Drawer */}
-      <OrderDrawer
-        order={drawerOrder}
-        open={Boolean(drawerOrder)}
-        onOpenChange={(open) => !open && setDrawerOrderSnapshot(null)}
-        onOpenChat={handleOpenChat}
-      />
+      {drawerOrder && (
+        <Suspense fallback={null}>
+          <OrderDrawer
+            order={drawerOrder}
+            open={Boolean(drawerOrder)}
+            onOpenChange={(open) => !open && setDrawerOrderSnapshot(null)}
+            onOpenChat={handleOpenChat}
+          />
+        </Suspense>
+      )}
 
       {/* Quick Evidence Pack Dialog */}
       <EvidencePackDialog
@@ -1270,11 +1279,15 @@ export function OrdersPage(props: OrdersPageProps = {}) {
       />
 
       {/* Quick Gentle Nudge Dialog */}
-      <OrderNudgeDialog
-        order={nudgeOrder}
-        open={Boolean(nudgeOrder)}
-        onOpenChange={(open) => !open && setNudgeOrder(null)}
-      />
+      {nudgeOrder && (
+        <Suspense fallback={null}>
+          <OrderNudgeDialog
+            order={nudgeOrder}
+            open={Boolean(nudgeOrder)}
+            onOpenChange={(open) => !open && setNudgeOrder(null)}
+          />
+        </Suspense>
+      )}
 
       {/* Secondary Confirm Dialog when force-resending an ALREADY-delivered order */}
       <ForceFulfillConfirmDialog

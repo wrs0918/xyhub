@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -35,14 +35,19 @@ import type { OrderRecord } from '@/types/index'
 import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
 import { StatCard } from '@/components/common/StatCard'
 import { StatusBadge } from '@/components/common/StatusBadge'
-import { QrLoginDialog } from '@/pages/accounts/QrLoginDialog'
 import {
   getConciseErrorTag,
   getFulfillmentStatusMeta,
   getOrderPriorityMeta,
-  OrderDrawer,
   type OpenChatTarget,
-} from '@/pages/orders/OrderDrawer'
+} from '@/pages/orders/orderHelpers'
+
+const QrLoginDialog = lazy(() =>
+  import('@/pages/accounts/QrLoginDialog').then((m) => ({ default: m.QrLoginDialog }))
+)
+const OrderDrawer = lazy(() =>
+  import('@/pages/orders/OrderDrawer').then((m) => ({ default: m.OrderDrawer }))
+)
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import {
@@ -1522,23 +1527,31 @@ export function DashboardPage() {
       </div>
 
       {/* In-Place Order Drawer for zero-navigation inspection from Dashboard */}
-      <OrderDrawer
-        order={drawerOrder}
-        open={Boolean(drawerOrder)}
-        onOpenChange={(open) => !open && setDrawerOrderSnapshot(null)}
-        onOpenChat={handleOpenChatFromDrawer}
-      />
+      {drawerOrder && (
+        <Suspense fallback={null}>
+          <OrderDrawer
+            order={drawerOrder}
+            open={Boolean(drawerOrder)}
+            onOpenChange={(open) => !open && setDrawerOrderSnapshot(null)}
+            onOpenChat={handleOpenChatFromDrawer}
+          />
+        </Suspense>
+      )}
 
       {/* Embedded QR Login Dialog for 1-click recovery from Dashboard */}
-      <QrLoginDialog
-        open={qrOpen}
-        onOpenChange={setQrOpen}
-        onSuccess={(msg) => {
-          toast.success(msg || '闲鱼账号扫码登录成功')
-          void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
-          void queryClient.invalidateQueries({ queryKey: ['accounts'] })
-        }}
-      />
+      {qrOpen && (
+        <Suspense fallback={null}>
+          <QrLoginDialog
+            open={qrOpen}
+            onOpenChange={setQrOpen}
+            onSuccess={(msg) => {
+              toast.success(msg || '闲鱼账号扫码登录成功')
+              void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+              void queryClient.invalidateQueries({ queryKey: ['accounts'] })
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }
