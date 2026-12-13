@@ -125,7 +125,7 @@ func (s *Server) queryListings(ctx context.Context, singleID *int64) ([]listingD
 func (s *Server) handleListListings(w http.ResponseWriter, r *http.Request) {
 	list, err := s.queryListings(r.Context(), nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -202,7 +202,7 @@ func (s *Server) createListingCommon(w http.ResponseWriter, r *http.Request, for
 		body.CategoryID, string(addrJSON), string(imgJSON), body.VideoPath, status, boolToInt(body.IsPreset), nowStr, nowStr,
 	)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	id, _ := res.LastInsertId()
@@ -292,7 +292,7 @@ func (s *Server) handlePatchListing(w http.ResponseWriter, r *http.Request) {
 	args = append(args, id)
 	res, err := s.Store.DB.ExecContext(r.Context(), "UPDATE listings SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -311,7 +311,7 @@ func (s *Server) handleDeleteListing(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Store.DB.ExecContext(r.Context(), `DELETE FROM listings WHERE id = ?`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -329,7 +329,7 @@ func (s *Server) handleApproveListing(w http.ResponseWriter, r *http.Request) {
 	}
 	_, err = s.Store.DB.ExecContext(r.Context(), `UPDATE listings SET status = 'approved', updated_at = ? WHERE id = ?`, db.FormatUTCTime(db.NowUTC()), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	list, _ := s.queryListings(r.Context(), &id)

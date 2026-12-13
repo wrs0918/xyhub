@@ -59,7 +59,7 @@ func (s *Server) handleItemsSummary(w http.ResponseWriter, r *http.Request) {
 		GROUP BY status, product_id IS NULL
 	`, args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -149,7 +149,7 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 		ORDER BY pi.updated_at DESC, pi.id DESC
 	`, args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -431,7 +431,7 @@ func (s *Server) handleBindItem(w http.ResponseWriter, r *http.Request) {
 		_, err = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET product_id = ?, updated_at = ? WHERE item_id = ?`, body.ProductID, nowStr, itemID)
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -521,7 +521,7 @@ func (s *Server) handleListSpecMappings(w http.ResponseWriter, r *http.Request) 
 		ORDER BY m.priority DESC, LENGTH(TRIM(m.spec_keyword)) DESC, m.id DESC
 	`, args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -585,7 +585,7 @@ func (s *Server) handleCreateSpecMapping(w http.ResponseWriter, r *http.Request)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, accID, platformItemID, kw, body.ProductID, body.Priority, boolToInt(enabled), nowStr)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	id, _ := res.LastInsertId()
@@ -636,7 +636,7 @@ func (s *Server) handleUpdateSpecMapping(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -691,7 +691,7 @@ func (s *Server) handleUpdateSpecMapping(w http.ResponseWriter, r *http.Request)
 		SET account_id = ?, platform_item_id = ?, spec_keyword = ?, product_id = ?, priority = ?, enabled = ?
 		WHERE id = ?
 	`, accID, platformItemID, kw, prodID, priority, boolToInt(enabled), id); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "spec_mapping.update",
@@ -699,7 +699,7 @@ func (s *Server) handleUpdateSpecMapping(w http.ResponseWriter, r *http.Request)
 
 	updated, err := scanSpecMappingDTO(s.Store.DB.QueryRowContext(ctx, specMappingSelectSQL+` WHERE m.id = ?`, id))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -714,7 +714,7 @@ func (s *Server) handleDeleteSpecMapping(w http.ResponseWriter, r *http.Request)
 	ctx := r.Context()
 	res, err := s.Store.DB.ExecContext(ctx, `DELETE FROM product_spec_mappings WHERE id = ?`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {

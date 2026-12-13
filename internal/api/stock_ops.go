@@ -128,11 +128,11 @@ func resolveStockRouteProductID(r *http.Request, bodyProductID int64) (int64, bo
 func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -268,7 +268,7 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 		LIMIT ?
 	`, args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -329,7 +329,7 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 		items = append(items, it)
 	}
 	if rErr := rows.Err(); rErr != nil {
-		writeError(w, http.StatusInternalServerError, rErr.Error())
+		writeInternalError(w, r, "api", rErr)
 		return
 	}
 
@@ -347,11 +347,11 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -436,7 +436,7 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 			WHERE product_id = ?
 		`, productID)
 		if qErr != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("预检既有库存失败: %v", qErr))
+			writeInternalError(w, r, "预检既有库存失败", qErr)
 			return
 		}
 		defer eRows.Close()
@@ -476,7 +476,7 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		if rErr := eRows.Err(); rErr != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("预检既有库存读取失败: %v", rErr))
+			writeInternalError(w, r, "预检既有库存读取失败", rErr)
 			return
 		}
 
@@ -549,7 +549,7 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 	if len(rawLines) > 0 {
 		tx, err := s.Store.DB.BeginTx(ctx, nil)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("开启库存事务失败: %v", err))
+			writeInternalError(w, r, "开启库存事务失败", err)
 			return
 		}
 		defer func() { _ = tx.Rollback() }()
@@ -563,7 +563,7 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 				WHERE product_id = ?
 			`, productID)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, fmt.Sprintf("查询既有库存失败: %v", err))
+				writeInternalError(w, r, "查询既有库存失败", err)
 				return
 			}
 			defer eRows.Close()
@@ -592,7 +592,7 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 			if rErr := eRows.Err(); rErr != nil {
-				writeError(w, http.StatusInternalServerError, fmt.Sprintf("遍历既有库存失败: %v", rErr))
+				writeInternalError(w, r, "遍历既有库存失败", rErr)
 				return
 			}
 			if closeErr := eRows.Close(); closeErr != nil {
@@ -601,13 +601,13 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 			if len(backfills) > 0 {
 				bfStmt, pErr := tx.PrepareContext(ctx, `UPDATE inventory_items SET content_hash = ? WHERE id = ?`)
 				if pErr != nil {
-					writeError(w, http.StatusInternalServerError, fmt.Sprintf("准备回填卡密哈希语句失败: %v", pErr))
+					writeInternalError(w, r, "准备回填卡密哈希语句失败", pErr)
 					return
 				}
 				defer bfStmt.Close()
 				for _, bf := range backfills {
 					if _, uErr := bfStmt.ExecContext(ctx, bf.hash, bf.id); uErr != nil {
-						writeError(w, http.StatusInternalServerError, fmt.Sprintf("回填既有卡密哈希失败: %v", uErr))
+						writeInternalError(w, r, "回填既有卡密哈希失败", uErr)
 						return
 					}
 				}
@@ -619,7 +619,7 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 			VALUES (?, ?, ?, ?, ?, ?, '', ?)
 		`)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("准备入库语句失败: %v", err))
+			writeInternalError(w, r, "准备入库语句失败", err)
 			return
 		}
 		defer stmt.Close()
@@ -642,14 +642,14 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 				seenInBatch[hash] = struct{}{}
 			}
 			if _, err := stmt.ExecContext(ctx, productID, line, hash, initialStatus, batchTag, expiresAtStr, nowStr); err != nil {
-				writeError(w, http.StatusInternalServerError, fmt.Sprintf("写入卡密失败: %v", err))
+				writeInternalError(w, r, "写入卡密失败", err)
 				return
 			}
 			imported++
 		}
 
 		if err := tx.Commit(); err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("提交入库事务失败: %v", err))
+			writeInternalError(w, r, "提交入库事务失败", err)
 			return
 		}
 	}
@@ -680,11 +680,11 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -705,7 +705,7 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 
 	tx, err := s.Store.DB.BeginTx(ctx, nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
@@ -718,7 +718,7 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 		ORDER BY is_protected DESC, id ASC
 	`, productID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -760,7 +760,7 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if rErr := rows.Err(); rErr != nil {
-		writeError(w, http.StatusInternalServerError, rErr.Error())
+		writeInternalError(w, r, "api", rErr)
 		return
 	}
 	if closeErr := rows.Close(); closeErr != nil {
@@ -770,13 +770,13 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 	if len(fixes) > 0 {
 		fixStmt, pErr := tx.PrepareContext(ctx, `UPDATE inventory_items SET content_hash = ? WHERE id = ?`)
 		if pErr != nil {
-			writeError(w, http.StatusInternalServerError, pErr.Error())
+			writeInternalError(w, r, "api", pErr)
 			return
 		}
 		defer fixStmt.Close()
 		for _, f := range fixes {
 			if _, uErr := fixStmt.ExecContext(ctx, f.hash, f.id); uErr != nil {
-				writeError(w, http.StatusInternalServerError, uErr.Error())
+				writeInternalError(w, r, "api", uErr)
 				return
 			}
 		}
@@ -805,7 +805,7 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 			  AND id IN (`+strings.Join(placeholders, ",")+`)
 		`, delArgs...)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeInternalError(w, r, "api", err)
 			return
 		}
 		n, _ := res.RowsAffected()
@@ -813,7 +813,7 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := tx.Commit(); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -832,12 +832,12 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleExportStock(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -898,7 +898,7 @@ func (s *Server) handleExportStock(w http.ResponseWriter, r *http.Request) {
 		ORDER BY id ASC
 	`, args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -953,7 +953,7 @@ func (s *Server) handleExportStock(w http.ResponseWriter, r *http.Request) {
 		exported = append(exported, er)
 	}
 	if rErr := rows.Err(); rErr != nil {
-		writeError(w, http.StatusInternalServerError, rErr.Error())
+		writeInternalError(w, r, "api", rErr)
 		return
 	}
 
@@ -1006,12 +1006,12 @@ func (s *Server) handleExportStock(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePurgeStock(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -1070,7 +1070,7 @@ func (s *Server) handlePurgeStock(w http.ResponseWriter, r *http.Request) {
 				WHERE product_id = ?`+consumedGuard+` AND id IN (`+strings.Join(placeholders, ",")+`)
 			`, delArgs...)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
+				writeInternalError(w, r, "api", err)
 				return
 			}
 			n, _ := res.RowsAffected()
@@ -1087,7 +1087,7 @@ func (s *Server) handlePurgeStock(w http.ResponseWriter, r *http.Request) {
 			productID, nowStr,
 		)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeInternalError(w, r, "api", err)
 			return
 		}
 		n, _ := res.RowsAffected()
@@ -1100,7 +1100,7 @@ func (s *Server) handlePurgeStock(w http.ResponseWriter, r *http.Request) {
 			productID, nowStr,
 		)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeInternalError(w, r, "api", err)
 			return
 		}
 		n, _ := res.RowsAffected()

@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/security"
 	"github.com/wrs0918/xyhub/internal/suppliers"
 	"github.com/wrs0918/xyhub/internal/types"
 )
@@ -100,7 +101,7 @@ func (s *Server) querySuppliers(ctx context.Context, singleID *int64) ([]supplie
 			continue
 		}
 		d.HasKey = strings.TrimSpace(apiKey) != ""
-		d.Config = suppliers.ParseJSONMap(cfgJSON)
+		d.Config = security.RedactConfig(suppliers.ParseJSONMap(cfgJSON))
 		d.LastError = nullStrPtr(lastErr)
 		if lastBal.Valid {
 			curr := balCurr
@@ -140,7 +141,7 @@ func (s *Server) handleListSupplierAdapters(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleListSuppliers(w http.ResponseWriter, r *http.Request) {
 	list, err := s.querySuppliers(r.Context(), nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -241,12 +242,20 @@ func (s *Server) handlePatchSupplier(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ClearAPIKey {
 		sets = append(sets, "api_key = ''")
-	} else if body.APIKey != nil && strings.TrimSpace(*body.APIKey) != "" {
-		sets = append(sets, "api_key = ?")
-		args = append(args, strings.TrimSpace(*body.APIKey))
+	} else if body.APIKey != nil {
+		trimmedKey := strings.TrimSpace(*body.APIKey)
+		if trimmedKey != "" && trimmedKey != security.Mask {
+			sets = append(sets, "api_key = ?")
+			args = append(args, trimmedKey)
+		}
 	}
 	if body.Config != nil {
-		cfgJSON, _ := json.Marshal(body.Config)
+		oldCfg := map[string]any{}
+		if existing, loadErr := s.loadSupplierRow(r.Context(), id); loadErr == nil {
+			oldCfg = suppliers.ParseJSONMap(existing.ConfigJSON)
+		}
+		mergedCfg := security.MergeConfig(oldCfg, body.Config)
+		cfgJSON, _ := json.Marshal(mergedCfg)
 		sets = append(sets, "config_json = ?")
 		args = append(args, string(cfgJSON))
 	}
@@ -258,7 +267,7 @@ func (s *Server) handlePatchSupplier(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.Store.DB.ExecContext(r.Context(), "UPDATE suppliers SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -288,7 +297,7 @@ func (s *Server) handleDeleteSupplier(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Store.DB.ExecContext(r.Context(), `DELETE FROM suppliers WHERE id = ?`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -380,7 +389,7 @@ func (s *Server) handleAllSuppliersCatalog(w http.ResponseWriter, r *http.Reques
 		FROM suppliers `+where+` ORDER BY id ASC
 	`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	var sups []*db.Supplier

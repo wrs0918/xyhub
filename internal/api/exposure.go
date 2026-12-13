@@ -123,7 +123,7 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 		ORDER BY id DESC
 	`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -291,7 +291,7 @@ func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Reques
 		ORDER BY pi.polished_at IS NOT NULL ASC, pi.polished_at ASC, pi.view_count DESC
 	`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 

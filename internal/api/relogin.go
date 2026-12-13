@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -28,8 +29,14 @@ func generateReloginToken() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+func hashReloginToken(raw string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(raw)))
+	return hex.EncodeToString(sum[:])
+}
+
 type reloginTokenRow struct {
 	Token         string
+	StoredToken   string
 	AccountID     int64
 	QRSessionJSON string
 	Status        string
@@ -37,29 +44,34 @@ type reloginTokenRow struct {
 }
 
 // loadValidReloginToken loads and validates a token from relogin_tokens.
+// Supports both sha256(token) rows and legacy unexpired plaintext rows.
 // Returns HTTP status code (0 if valid, 404 if missing, 410 if expired/used) and error detail.
 func (s *Server) loadValidReloginToken(ctx context.Context, token string) (*reloginTokenRow, int, string) {
 	tok := strings.TrimSpace(token)
 	if tok == "" {
 		return nil, http.StatusNotFound, "重登链接不存在"
 	}
+	tokHash := hashReloginToken(tok)
 	var row reloginTokenRow
 	row.Token = tok
 	err := s.Store.DB.QueryRowContext(ctx, `
-		SELECT account_id, COALESCE(qr_session_json, ''), COALESCE(status, 'pending'), expires_at
+		SELECT token, account_id, COALESCE(qr_session_json, ''), COALESCE(status, 'pending'), expires_at
 		FROM relogin_tokens
-		WHERE token = ?
-	`, tok).Scan(&row.AccountID, &row.QRSessionJSON, &row.Status, &row.ExpiresAt)
+		WHERE token = ? OR token = ?
+		LIMIT 1
+	`, tokHash, tok).Scan(&row.StoredToken, &row.AccountID, &row.QRSessionJSON, &row.Status, &row.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, http.StatusNotFound, "重登链接不存在或已失效"
 	}
 	if err != nil {
-		return nil, http.StatusInternalServerError, err.Error()
+		slog.Error("load relogin token failed", "err", err)
+		return nil, http.StatusInternalServerError, "查询重登链接失败，请稍后重试"
 	}
 	if strings.ToLower(strings.TrimSpace(row.Status)) != "pending" {
 		return nil, http.StatusGone, "该重登链接已使用，请重新生成"
 	}
-	if exp, pErr := db.ParseUTCTime(row.ExpiresAt); pErr == nil && db.NowUTC().After(exp) {
+	exp, pErr := db.ParseUTCTime(row.ExpiresAt)
+	if pErr != nil || db.NowUTC().After(exp) {
 		return nil, http.StatusGone, "该重登链接已过期，请重新生成"
 	}
 	return &row, 0, ""
@@ -92,9 +104,9 @@ func (s *Server) handleCreateReloginLink(w http.ResponseWriter, r *http.Request)
 	_, err = s.Store.DB.ExecContext(ctx, `
 		INSERT INTO relogin_tokens (token, account_id, qr_session_json, status, expires_at, created_at)
 		VALUES (?, ?, '', 'pending', ?, ?)
-	`, tok, id, expStr, nowStr)
+	`, hashReloginToken(tok), id, expStr, nowStr)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "insert relogin token", err)
 		return
 	}
 
@@ -161,8 +173,8 @@ func (s *Server) handlePublicReloginQRStart(w http.ResponseWriter, r *http.Reque
 	stateJSON, _ := json.Marshal(res.State)
 	if _, err := s.Store.DB.ExecContext(ctx, `
 		UPDATE relogin_tokens SET qr_session_json = ? WHERE token = ?
-	`, string(stateJSON), tokRow.Token); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	`, string(stateJSON), tokRow.StoredToken); err != nil {
+		writeInternalError(w, r, "update relogin qr session", err)
 		return
 	}
 
@@ -196,12 +208,29 @@ func (s *Server) handlePublicReloginQRPoll(w http.ResponseWriter, r *http.Reques
 
 	poll := xianyu.PollQRLogin(ctx, &state, nil)
 	if updatedStateJSON, mErr := json.Marshal(&state); mErr == nil {
-		if _, uErr := s.Store.DB.ExecContext(ctx, `UPDATE relogin_tokens SET qr_session_json = ? WHERE token = ?`, string(updatedStateJSON), tokRow.Token); uErr != nil {
+		if _, uErr := s.Store.DB.ExecContext(ctx, `UPDATE relogin_tokens SET qr_session_json = ? WHERE token = ?`, string(updatedStateJSON), tokRow.StoredToken); uErr != nil {
 			slog.Warn("update relogin qr_session_json failed", "err", uErr)
 		}
 	}
 
 	if poll.Status == "confirmed" && strings.TrimSpace(poll.Cookie) != "" {
+		nowStr := db.FormatUTCTime(db.NowUTC())
+
+		// Atomically claim the pending token before updating account / reconnecting / recovering orders.
+		claimRes, claimErr := s.Store.DB.ExecContext(ctx, `
+			UPDATE relogin_tokens SET status = 'used', used_at = ?
+			WHERE token = ? AND status = 'pending'
+		`, nowStr, tokRow.StoredToken)
+		if claimErr != nil {
+			writeInternalError(w, r, "claim relogin token", claimErr)
+			return
+		}
+		affected, _ := claimRes.RowsAffected()
+		if affected != 1 {
+			writeError(w, http.StatusGone, "该重登链接已使用，请勿重复提交")
+			return
+		}
+
 		accKey := strings.TrimSpace(poll.AccountID)
 		if accKey == "" {
 			accKey = xianyu.ExtractAccountID(poll.Cookie)
@@ -211,14 +240,13 @@ func (s *Server) handlePublicReloginQRPoll(w http.ResponseWriter, r *http.Reques
 			nick = "闲鱼账号_" + accKey
 		}
 
-		nowStr := db.FormatUTCTime(db.NowUTC())
 		targetDBID := tokRow.AccountID
 
 		if targetDBID > 0 {
 			var exists int
 			if qErr := s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM accounts WHERE id = ?`, targetDBID).Scan(&exists); qErr != nil {
-				slog.Error("query target account during mobile relogin failed", "account_id", targetDBID, "err", qErr)
-				writeError(w, http.StatusInternalServerError, fmt.Sprintf("查询账号失败，请重试: %v", qErr))
+				_, _ = s.Store.DB.ExecContext(ctx, `UPDATE relogin_tokens SET status = 'pending', used_at = '' WHERE token = ?`, tokRow.StoredToken)
+				writeInternalError(w, r, "query target account during mobile relogin", qErr)
 				return
 			} else if exists == 0 {
 				targetDBID = 0
@@ -274,15 +302,9 @@ func (s *Server) handlePublicReloginQRPoll(w http.ResponseWriter, r *http.Reques
 		}
 
 		if persistErr != nil || targetDBID <= 0 {
-			slog.Error("persist mobile relogin cookies failed", "account_id", targetDBID, "account_key", accKey, "err", persistErr)
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存登录凭证失败，请重新扫码: %v", persistErr))
+			_, _ = s.Store.DB.ExecContext(ctx, `UPDATE relogin_tokens SET status = 'pending', used_at = '' WHERE token = ?`, tokRow.StoredToken)
+			writeInternalError(w, r, "persist mobile relogin cookies", persistErr)
 			return
-		}
-
-		if _, tokErr := s.Store.DB.ExecContext(ctx, `
-			UPDATE relogin_tokens SET status = 'used', used_at = ? WHERE token = ?
-		`, nowStr, tokRow.Token); tokErr != nil {
-			slog.Error("mark relogin token used failed", "account_id", targetDBID, "err", tokErr)
 		}
 
 		if targetDBID > 0 {

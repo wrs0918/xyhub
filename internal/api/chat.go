@@ -62,7 +62,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		LIMIT ?
 	`, args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -289,7 +289,7 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 		LIMIT ? OFFSET ?
 	`, qArgs...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -525,7 +525,7 @@ func (s *Server) handleOpenConversation(w http.ResponseWriter, r *http.Request) 
 				OrderNo:        orderNo,
 				Role:           "seller",
 			}); err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
+				writeInternalError(w, r, "api", err)
 				return
 			}
 
@@ -735,7 +735,7 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 
 	items, err := queryMessages()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -1078,7 +1078,7 @@ func (s *Server) handlePauseConversationAI(w http.ResponseWriter, r *http.Reques
 	}
 	until, err := xianyu.SetConversationAIPause(ctx, s.Store, accID, convID, body.Paused, mins, db.NowUTC())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1110,7 +1110,7 @@ func (s *Server) handleStartChatSync(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.Store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	var targetAccountIDs []int64

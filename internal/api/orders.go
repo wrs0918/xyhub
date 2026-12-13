@@ -41,13 +41,13 @@ func (s *Server) handleDeleteInventoryItem(w http.ResponseWriter, r *http.Reques
 	}
 	ctx := r.Context()
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
 	tx, err := s.Store.DB.BeginTx(ctx, nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
@@ -66,7 +66,7 @@ func (s *Server) handleDeleteInventoryItem(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if qErr != nil {
-		writeError(w, http.StatusInternalServerError, qErr.Error())
+		writeInternalError(w, r, "api", qErr)
 		return
 	}
 	if (consumedAt.Valid && strings.TrimSpace(consumedAt.String) != "") || status == "locked" || status == "consumed" {
@@ -81,12 +81,12 @@ func (s *Server) handleDeleteInventoryItem(w http.ResponseWriter, r *http.Reques
 		  AND LOWER(TRIM(COALESCE(status, 'available'))) NOT IN ('locked', 'consumed')
 	`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	affected, raErr := res.RowsAffected()
 	if raErr != nil {
-		writeError(w, http.StatusInternalServerError, raErr.Error())
+		writeInternalError(w, r, "api", raErr)
 		return
 	}
 	if affected == 0 {
@@ -94,7 +94,7 @@ func (s *Server) handleDeleteInventoryItem(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -375,7 +375,7 @@ func (s *Server) populateOrderStockLockStates(ctx context.Context, orders []orde
 func (s *Server) handleOrdersSummary(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -391,7 +391,7 @@ func (s *Server) handleOrdersSummary(w http.ResponseWriter, r *http.Request) {
 		         CASE WHEN o.rated_at IS NULL THEN 0 ELSE 1 END
 	`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -458,7 +458,7 @@ func (s *Server) handleOrdersSummary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if rErr := rows.Err(); rErr != nil {
-		writeError(w, http.StatusInternalServerError, rErr.Error())
+		writeInternalError(w, r, "api", rErr)
 		return
 	}
 	writeJSON(w, http.StatusOK, summary)
@@ -467,7 +467,7 @@ func (s *Server) handleOrdersSummary(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -565,7 +565,7 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 		LIMIT ?
 	`, args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -579,7 +579,7 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 		out = append(out, d)
 	}
 	if rErr := rows.Err(); rErr != nil {
-		writeError(w, http.StatusInternalServerError, rErr.Error())
+		writeInternalError(w, r, "api", rErr)
 		return
 	}
 	s.populateOrderStockLockStates(ctx, out)
@@ -594,7 +594,7 @@ func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	d, err := scanOrderDTO(s.Store.Reader().QueryRowContext(ctx, orderSelectColumns+` WHERE o.id = ?`, id))
@@ -603,7 +603,7 @@ func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	list := []orderDTO{d}
@@ -624,7 +624,7 @@ func (s *Server) handleGetOrderLogs(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "订单不存在")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, qErr.Error())
+		writeInternalError(w, r, "api", qErr)
 		return
 	}
 	limit := parseQueryInt(r, "limit", 200)
@@ -636,7 +636,7 @@ func (s *Server) handleGetOrderLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	logs, lErr := s.Store.ListOrderLogs(ctx, id, orderNo, limit)
 	if lErr != nil {
-		writeError(w, http.StatusInternalServerError, lErr.Error())
+		writeInternalError(w, r, "api", lErr)
 		return
 	}
 	if logs == nil {
@@ -670,7 +670,7 @@ func (s *Server) handleReleaseOrderStock(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusNotFound, "订单不存在")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, qErr.Error())
+		writeInternalError(w, r, "api", qErr)
 		return
 	}
 
@@ -784,7 +784,7 @@ func (s *Server) handleUpdateOrderCost(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "订单不存在")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "order.cost", fmt.Sprintf("更新订单 #%d 上游成本 %.2f %s -> ¥%.2f", id, amount, curr, costCNY))
@@ -833,7 +833,7 @@ func (s *Server) handleSyncOrdersCost(w http.ResponseWriter, r *http.Request) {
 		}
 		return rows.Err()
 	}(); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -899,7 +899,7 @@ func (s *Server) handleSyncOrders(w http.ResponseWriter, r *http.Request) {
 		}
 		return rows.Err()
 	}(); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -1014,7 +1014,7 @@ func (s *Server) handleFulfillOrder(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeInternalError(w, r, "api", err)
 			return
 		}
 		if ord.Quantity < 1 {
@@ -1210,7 +1210,7 @@ func (s *Server) handleShipOrder(w http.ResponseWriter, r *http.Request) {
 	tx, err := s.Store.DB.BeginTx(ctx, nil)
 	if err != nil {
 		slog.Error("begin handleShipOrder tx failed", "order_id", id, "err", err)
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("平台已发货，但开启本地事务失败: %v", err))
+		writeInternalError(w, r, "平台已发货，但开启本地事务失败", err)
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
@@ -1221,7 +1221,7 @@ func (s *Server) handleShipOrder(w http.ResponseWriter, r *http.Request) {
 		WHERE id = ?
 	`, nowStr, nowStr, id); err != nil {
 		slog.Error("update orders shipped in handleShipOrder failed", "order_id", id, "err", err)
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("平台已发货，但更新订单状态失败: %v", err))
+		writeInternalError(w, r, "平台已发货，但更新订单状态失败", err)
 		return
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -1239,7 +1239,7 @@ func (s *Server) handleShipOrder(w http.ResponseWriter, r *http.Request) {
 		WHERE order_id = ?
 	`, nowStr, id); err != nil {
 		slog.Error("update fulfillments ship_confirmed in handleShipOrder failed", "order_id", id, "err", err)
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("平台已发货，但更新履约状态失败: %v", err))
+		writeInternalError(w, r, "平台已发货，但更新履约状态失败", err)
 		return
 	}
 	// If IM message was already sent and stock was locked awaiting ship_confirmed, commit locked stock now.
@@ -1260,7 +1260,7 @@ func (s *Server) handleShipOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := tx.Commit(); err != nil {
 		slog.Error("commit handleShipOrder tx failed", "order_id", id, "err", err)
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("平台已发货，但提交本地状态失败: %v", err))
+		writeInternalError(w, r, "平台已发货，但提交本地状态失败", err)
 		return
 	}
 	s.EmitEvent("order.updated", map[string]any{
@@ -1325,7 +1325,7 @@ func (s *Server) handleRateOrder(w http.ResponseWriter, r *http.Request) {
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	if _, err := s.Store.DB.ExecContext(ctx, `UPDATE orders SET rated_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, id); err != nil {
 		slog.Error("update order rated_at failed", "order_id", id, "err", err)
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("评价已提交，但更新本地评价状态失败: %v", err))
+		writeInternalError(w, r, "评价已提交，但更新本地评价状态失败", err)
 		return
 	}
 	if auditErr := s.Store.LogAudit(ctx, actorFromRequest(r), "order.rate", fmt.Sprintf("评价订单 #%d (%s)", id, orderNo)); auditErr != nil {
@@ -1387,7 +1387,7 @@ func (s *Server) handleOrderEvidencePack(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 

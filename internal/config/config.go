@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +24,7 @@ type Settings struct {
 	AutomationEnabled bool
 	Host              string
 	Port              int
+	TrustedProxies    string
 
 	// Optional AI copywriting (OpenAI-compatible)
 	AIBaseURL  string
@@ -55,6 +57,7 @@ func DefaultSettings() *Settings {
 		AutomationEnabled:      false,
 		Host:                   "0.0.0.0",
 		Port:                   8080,
+		TrustedProxies:         "127.0.0.1/32,::1/128",
 		RateDefaultText:        "感谢购买，祝您使用愉快！",
 		PolishHour:             9,
 		OrderPollIntervalSec:   45,
@@ -137,6 +140,7 @@ func Load(envFiles ...string) *Settings {
 	s.AutomationEnabled = getBool("AUTOMATION_ENABLED", s.AutomationEnabled)
 	s.Host = getStr("HOST", s.Host)
 	s.Port = getInt("PORT", s.Port)
+	s.TrustedProxies = getStr("TRUSTED_PROXIES", s.TrustedProxies)
 
 	s.AIBaseURL = getStr("AI_BASE_URL", s.AIBaseURL)
 	s.AIAPIKey = getStr("AI_API_KEY", s.AIAPIKey)
@@ -164,6 +168,34 @@ func (s *Settings) ValidateRuntime() error {
 		return errors.New("请在 .env 设置至少 8 位的 ADMIN_PASSWORD（推荐 12 位以上）")
 	}
 	return nil
+}
+
+// TrustedProxyPrefixes parses TRUSTED_PROXIES (comma-separated CIDRs or bare IPs).
+// Empty / "none" / "off" disables trusting any proxy headers.
+func (s *Settings) TrustedProxyPrefixes() []netip.Prefix {
+	if s == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(s.TrustedProxies)
+	if raw == "" || strings.EqualFold(raw, "none") || strings.EqualFold(raw, "off") {
+		return nil
+	}
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(token); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		if addr, err := netip.ParseAddr(token); err == nil {
+			unmapped := addr.Unmap()
+			out = append(out, netip.PrefixFrom(unmapped, unmapped.BitLen()))
+		}
+	}
+	return out
 }
 
 // ListenAddr returns host:port for net/http.

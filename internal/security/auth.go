@@ -290,14 +290,21 @@ func RegenerateAPIToken(ctx context.Context, store *db.Store) (string, error) {
 }
 
 // VerifyBearerToken checks a candidate bearer token using constant-time comparison.
+// If the database already stores an api_token, only that token is accepted (so rotating
+// the token via admin UI immediately revokes any previous .env API_TOKEN). The .env
+// API_TOKEN is only used to seed DB when no api_token has been persisted yet.
 func VerifyBearerToken(ctx context.Context, store *db.Store, cfg *config.Settings, candidate string) (bool, error) {
 	token := strings.TrimSpace(candidate)
 	if token == "" {
 		return false, nil
 	}
-	envToken := strings.TrimSpace(cfg.APIToken)
-	if envToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(envToken)) == 1 {
-		return true, nil
+	stored, hasStored, err := store.GetSetting(ctx, "api_token", "")
+	if err != nil {
+		return false, err
+	}
+	stored = strings.TrimSpace(stored)
+	if hasStored && stored != "" {
+		return subtle.ConstantTimeCompare([]byte(token), []byte(stored)) == 1, nil
 	}
 	active, err := EnsureAPIToken(ctx, store, cfg)
 	if err != nil {
@@ -344,6 +351,17 @@ func CreateSession(ctx context.Context, store *db.Store) (token string, csrf str
 // DeleteSession removes an admin session by its token hash.
 func DeleteSession(ctx context.Context, store *db.Store, tokenHash string) error {
 	_, err := store.DB.ExecContext(ctx, `DELETE FROM admin_sessions WHERE token_hash = ?`, tokenHash)
+	return err
+}
+
+// DeleteOtherSessions revokes all admin sessions except keepTokenHash.
+// When keepTokenHash is empty, all admin sessions are revoked.
+func DeleteOtherSessions(ctx context.Context, store *db.Store, keepTokenHash string) error {
+	if strings.TrimSpace(keepTokenHash) == "" {
+		_, err := store.DB.ExecContext(ctx, `DELETE FROM admin_sessions`)
+		return err
+	}
+	_, err := store.DB.ExecContext(ctx, `DELETE FROM admin_sessions WHERE token_hash != ?`, keepTokenHash)
 	return err
 }
 

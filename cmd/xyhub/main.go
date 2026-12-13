@@ -217,6 +217,8 @@ func runServer() {
 		Addr:              cfg.ListenAddr(),
 		Handler:           srv.Router(),
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {

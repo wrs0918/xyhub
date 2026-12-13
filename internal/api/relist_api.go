@@ -23,7 +23,7 @@ func (s *Server) handleExposureRelistPreview(w http.ResponseWriter, r *http.Requ
 	ctx := r.Context()
 	eff, err := s.loadEffectiveSettings(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 

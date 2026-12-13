@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +31,8 @@ type effectiveSettings struct {
 	FXRateUSDCNY         float64  `json:"fx_rate_usd_cny"`
 	WatchdogIntervalSec  int      `json:"watchdog_interval_sec"`
 	APIToken             string   `json:"api_token"`
+	APITokenSet          bool     `json:"api_token_set"`
+	APITokenMasked       bool     `json:"api_token_masked"`
 	MCPEndpoint          string   `json:"mcp_endpoint"`
 	AIBaseURL            string   `json:"ai_base_url"`
 	AIAPIKey             string   `json:"-"`
@@ -43,6 +46,7 @@ type effectiveSettings struct {
 	NotifyWeComSecretSet bool     `json:"notify_wecom_secret_set"`
 	NotifyWeComChatIDs   []string `json:"notify_wecom_chat_ids"`
 	NotifyWebhookURL     string   `json:"notify_webhook_url"`
+	NotifyWebhookURLSet  bool     `json:"notify_webhook_url_set"`
 	NotifyEvents         []string `json:"notify_events"`
 	NotifyActiveCount    int      `json:"notify_active_count"`
 	NotifyActiveChannels []string `json:"notify_active_channels"`
@@ -193,6 +197,7 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		FXRateUSDCNY:           fxRate,
 		WatchdogIntervalSec:    watchdogIntervalSec,
 		APIToken:               apiToken,
+		APITokenSet:            strings.TrimSpace(apiToken) != "",
 		MCPEndpoint:            "/mcp",
 		AIBaseURL:              aiBaseURL,
 		AIAPIKey:               aiAPIKey,
@@ -206,6 +211,7 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		NotifyWeComSecretSet:   strings.TrimSpace(botSecret) != "",
 		NotifyWeComChatIDs:     chatIDs,
 		NotifyWebhookURL:       webhookURL,
+		NotifyWebhookURLSet:    strings.TrimSpace(webhookURL) != "",
 		NotifyEvents:           notifyEvents,
 		NotifyActiveCount:      notifyActiveCount,
 		NotifyActiveChannels:   notifyActiveChannels,
@@ -255,13 +261,96 @@ func parseStringList(raw string) []string {
 	return out
 }
 
+func maskAPIToken(tok string) string {
+	t := strings.TrimSpace(tok)
+	if t == "" {
+		return ""
+	}
+	if len(t) <= 10 {
+		return security.Mask
+	}
+	return t[:6] + security.Mask + t[len(t)-4:]
+}
+
+func redactURLSecrets(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return security.Mask
+	}
+	changed := false
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass || u.User.Username() != "" {
+			u.User = url.UserPassword(security.Mask, security.Mask)
+			changed = true
+		}
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k, vals := range q {
+			lk := strings.ToLower(k)
+			if strings.Contains(lk, "key") || strings.Contains(lk, "token") || strings.Contains(lk, "secret") ||
+				strings.Contains(lk, "pass") || strings.Contains(lk, "sign") || strings.Contains(lk, "auth") {
+				for i := range vals {
+					if strings.TrimSpace(vals[i]) != "" {
+						vals[i] = security.Mask
+						changed = true
+					}
+				}
+				q[k] = vals
+			}
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+		}
+	}
+	// Bark / webhook path-embedded secrets (e.g. https://api.day.app/<device_key> or /hook/<token>)
+	hostLower := strings.ToLower(u.Hostname())
+	if strings.Contains(hostLower, "day.app") || strings.Contains(hostLower, "feishu.cn") || strings.Contains(hostLower, "larksuite.com") {
+		segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(segs) > 0 && segs[len(segs)-1] != "" {
+			segs[len(segs)-1] = security.Mask
+			u.Path = "/" + strings.Join(segs, "/")
+			changed = true
+		}
+	}
+	if !changed {
+		return trimmed
+	}
+	return u.String()
+}
+
+func isRedactedPlaceholder(v string) bool {
+	trimmed := strings.TrimSpace(v)
+	return strings.Contains(trimmed, security.Mask) || strings.Contains(strings.ToUpper(trimmed), "%2A%2A%2A")
+}
+
+func (e *effectiveSettings) redactedForAPI(revealAPIToken bool) *effectiveSettings {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	if !revealAPIToken && strings.TrimSpace(cp.APIToken) != "" {
+		cp.APIToken = maskAPIToken(cp.APIToken)
+		cp.APITokenMasked = true
+	} else {
+		cp.APITokenMasked = false
+	}
+	cp.NotifyWebhookURL = redactURLSecrets(cp.NotifyWebhookURL)
+	cp.AIProxyURL = redactURLSecrets(cp.AIProxyURL)
+	return &cp
+}
+
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	eff, err := s.loadEffectiveSettings(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "load settings", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, eff)
+	writeJSON(w, http.StatusOK, eff.redactedForAPI(false))
 }
 
 func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
@@ -352,29 +441,29 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ClearAIAPIKey {
 		_ = s.Store.SetSetting(ctx, "ai_api_key", "")
-	} else if body.AIAPIKey != nil && strings.TrimSpace(*body.AIAPIKey) != "" {
+	} else if body.AIAPIKey != nil && strings.TrimSpace(*body.AIAPIKey) != "" && !isRedactedPlaceholder(*body.AIAPIKey) {
 		_ = s.Store.SetSetting(ctx, "ai_api_key", strings.TrimSpace(*body.AIAPIKey))
 	}
 	if body.AIModel != nil {
 		_ = s.Store.SetSetting(ctx, "ai_model", strings.TrimSpace(*body.AIModel))
 	}
-	if body.AIProxyURL != nil {
+	if body.AIProxyURL != nil && !isRedactedPlaceholder(*body.AIProxyURL) {
 		_ = s.Store.SetSetting(ctx, "ai_proxy_url", strings.TrimSpace(*body.AIProxyURL))
 	}
-	if body.AmapKey != nil {
+	if body.AmapKey != nil && !isRedactedPlaceholder(*body.AmapKey) {
 		_ = s.Store.SetSetting(ctx, "amap_key", strings.TrimSpace(*body.AmapKey))
 	}
 	if body.NotifyWeComBotID != nil {
 		_ = s.Store.SetSetting(ctx, "notify_wecom_bot_id", strings.TrimSpace(*body.NotifyWeComBotID))
 	}
-	if body.NotifyWeComSecret != nil {
+	if body.NotifyWeComSecret != nil && !isRedactedPlaceholder(*body.NotifyWeComSecret) {
 		_ = s.Store.SetSetting(ctx, "notify_wecom_secret", strings.TrimSpace(*body.NotifyWeComSecret))
 	}
 	if body.NotifyWeComChatIDs != nil {
 		raw, _ := json.Marshal(*body.NotifyWeComChatIDs)
 		_ = s.Store.SetSetting(ctx, "notify_wecom_chat_ids", string(raw))
 	}
-	if body.NotifyWebhookURL != nil {
+	if body.NotifyWebhookURL != nil && !isRedactedPlaceholder(*body.NotifyWebhookURL) {
 		_ = s.Store.SetSetting(ctx, "notify_webhook_url", strings.TrimSpace(*body.NotifyWebhookURL))
 	}
 	if body.NotifyEvents != nil {
@@ -470,7 +559,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ClearCookieCloudPassword {
 		_ = s.Store.SetSetting(ctx, "cookiecloud_password", "")
-	} else if body.CookieCloudPassword != nil && strings.TrimSpace(*body.CookieCloudPassword) != "" {
+	} else if body.CookieCloudPassword != nil && strings.TrimSpace(*body.CookieCloudPassword) != "" && !isRedactedPlaceholder(*body.CookieCloudPassword) {
 		_ = s.Store.SetSetting(ctx, "cookiecloud_password", strings.TrimSpace(*body.CookieCloudPassword))
 	}
 
@@ -479,13 +568,13 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "settings.update", "更新系统设置")
 	eff, err := s.loadEffectiveSettings(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "reload settings after patch", err)
 		return
 	}
 	s.EmitEvent("settings.updated", map[string]any{
 		"automation_enabled": eff.AutomationEnabled,
 	})
-	writeJSON(w, http.StatusOK, eff)
+	writeJSON(w, http.StatusOK, eff.redactedForAPI(body.RegenerateAPIToken))
 }
 
 func (s *Server) handleTestAIConnection(w http.ResponseWriter, r *http.Request) {
@@ -501,7 +590,7 @@ func (s *Server) handleTestAIConnection(w http.ResponseWriter, r *http.Request) 
 	}
 	eff, err := s.loadEffectiveSettings(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -581,7 +670,7 @@ func (s *Server) handleListAIModels(w http.ResponseWriter, r *http.Request) {
 	}
 	eff, err := s.loadEffectiveSettings(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -675,7 +764,7 @@ func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 		LIMIT ?
 	`, limit)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -709,7 +798,7 @@ func (s *Server) handleNotificationLogs(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusOK, []any{})
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()

@@ -8,7 +8,9 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -64,6 +66,10 @@ type Server struct {
 	lastLazyChatSync map[string]time.Time
 
 	sseHub *SSEHub
+
+	loginLimiter       *slidingWindowLimiter
+	cookieCloudLimiter *slidingWindowLimiter
+	trustedProxies     []netip.Prefix
 }
 
 // Options configures optional dependencies when constructing a Server.
@@ -130,7 +136,10 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 		readCache:      newJSONTTLCache(),
 		chatSyncCancel:   make(map[int64]context.CancelFunc),
 		lastLazyChatSync: make(map[string]time.Time),
-		sseHub:           NewSSEHub(),
+		sseHub:             NewSSEHub(),
+		loginLimiter:       newSlidingWindowLimiter(15, time.Minute),
+		cookieCloudLimiter: newSlidingWindowLimiter(30, time.Minute),
+		trustedProxies:     cfg.TrustedProxyPrefixes(),
 		watchdogState: WatchdogStatusResp{
 			Enabled:     true,
 			Running:     false,
@@ -300,18 +309,17 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.RealIP)
 
-	// Static uploads & listing images
+	// Static uploads & listing images (directory listing disabled, nosniff enforced)
 	uploadsDir := s.Cfg.UploadsDir
 	if strings.TrimSpace(uploadsDir) == "" {
 		uploadsDir = filepath.Join(s.Cfg.DataDir, "uploads")
 	}
 	_ = os.MkdirAll(uploadsDir, 0o755)
-	r.Handle("/uploads/*", http.StripPrefix("/uploads/", http.FileServer(http.Dir(uploadsDir))))
+	r.Handle("/uploads/*", noSniffStaticHandler("/uploads/", uploadsDir))
 	listingImgDir := filepath.Join(s.Cfg.DataDir, "listing_images")
 	_ = os.MkdirAll(listingImgDir, 0o755)
-	r.Handle("/listing_images/*", http.StripPrefix("/listing_images/", http.FileServer(http.Dir(listingImgDir))))
+	r.Handle("/listing_images/*", noSniffStaticHandler("/listing_images/", listingImgDir))
 
 	// Streamable HTTP MCP endpoint
 	if s.MCPHandler != nil {
@@ -327,6 +335,7 @@ func (s *Server) Router() http.Handler {
 		// Compressed REST endpoints
 		api.Group(func(c chi.Router) {
 			c.Use(s.structuredAPILogMiddleware)
+			c.Use(maxBodyBytesMiddleware(2<<20, 65<<20))
 			c.Use(middleware.Compress(5))
 			c.Use(func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -607,7 +616,7 @@ func (s *Server) handleHealthStatus(w http.ResponseWriter, r *http.Request) {
 		}, nil
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeRawJSON(w, http.StatusOK, raw)
@@ -666,11 +675,162 @@ func writeError(w http.ResponseWriter, status int, detail string) {
 	writeJSON(w, status, map[string]string{"detail": detail})
 }
 
+type noListingFS struct {
+	fs http.FileSystem
+}
+
+func (n noListingFS) Open(name string) (http.File, error) {
+	f, err := n.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, os.ErrNotExist
+	}
+	return f, nil
+}
+
+func noSniffStaticHandler(prefix, dir string) http.Handler {
+	fileSrv := http.StripPrefix(prefix, http.FileServer(noListingFS{fs: http.Dir(dir)}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		fileSrv.ServeHTTP(w, r)
+	})
+}
+
+func writeInternalError(w http.ResponseWriter, r *http.Request, op string, err error) {
+	pathStr := ""
+	method := ""
+	if r != nil {
+		method = r.Method
+		if r.URL != nil {
+			pathStr = redactPathForLog(r.URL.Path)
+		}
+	}
+	slog.Error("internal api error", "op", op, "method", method, "path", pathStr, "err", err)
+	writeError(w, http.StatusInternalServerError, "服务器内部错误，请稍后重试")
+}
+
+func extractPeerIP(remoteAddr string) (netip.Addr, string) {
+	raw := strings.TrimSpace(remoteAddr)
+	host, _, err := net.SplitHostPort(raw)
+	if err != nil {
+		host = raw
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		unmapped := addr.Unmap()
+		return unmapped, unmapped.String()
+	}
+	return netip.Addr{}, host
+}
+
+func (s *Server) isTrustedProxyIP(addr netip.Addr) bool {
+	if !addr.IsValid() || len(s.trustedProxies) == 0 {
+		return false
+	}
+	unmapped := addr.Unmap()
+	for _, p := range s.trustedProxies {
+		if p.Contains(unmapped) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isTrustedProxy(remoteAddr string) bool {
+	addr, _ := extractPeerIP(remoteAddr)
+	return s.isTrustedProxyIP(addr)
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	peerAddr, peerStr := extractPeerIP(r.RemoteAddr)
+	if !s.isTrustedProxyIP(peerAddr) {
+		return peerStr
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		// Walk right-to-left skipping trusted proxies to prevent client-spoofed left entries.
+		var firstValid string
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			if cand == "" {
+				continue
+			}
+			addr, err := netip.ParseAddr(strings.Trim(cand, "[]"))
+			if err != nil {
+				continue
+			}
+			unmapped := addr.Unmap()
+			firstValid = unmapped.String()
+			if !s.isTrustedProxyIP(unmapped) {
+				return unmapped.String()
+			}
+		}
+		if firstValid != "" {
+			return firstValid
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if addr, err := netip.ParseAddr(strings.Trim(xri, "[]")); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	return peerStr
+}
+
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !s.isTrustedProxy(r.RemoteAddr) {
+		return false
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx > 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
+}
+
+func maxBodyBytesMiddleware(defaultLimit, uploadLimit int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			limit := defaultLimit
+			if r.URL != nil && r.URL.Path == "/api/media/upload" {
+				limit = uploadLimit
+			} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "multipart/form-data") {
+				limit = uploadLimit
+			}
+			if r.ContentLength > limit {
+				writeError(w, http.StatusRequestEntityTooLarge, "请求体过大")
+				return
+			}
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 func decodeJSON(r *http.Request, dst any) error {
 	if r.Body == nil {
 		return nil
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		return err
 	}

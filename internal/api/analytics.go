@@ -32,7 +32,7 @@ func (s *Server) handleProfitAnalytics(w http.ResponseWriter, r *http.Request) {
 
 	report, err := analytics.ComputeProfit(r.Context(), s.Store, days, fx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 

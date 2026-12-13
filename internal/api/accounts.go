@@ -96,7 +96,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		ORDER BY id ASC
 	`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -177,7 +177,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 			UPDATE accounts SET nickname = ?, cookie = ?, cookie_status = 'valid', last_error = '', updated_at = ? WHERE id = ?
 		`, nick, cookie, nowStr, existingID)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeInternalError(w, r, "api", err)
 			return
 		}
 		dto, _ := s.queryAccountDTO(ctx, existingID)
@@ -195,7 +195,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		) VALUES (?, ?, ?, 'personal', 1, 0, 'offline', 'valid', '', 0, 0, 0, 0, 0, ?, ?)
 	`, accKey, nick, cookie, nowStr, nowStr)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	id, _ := res.LastInsertId()
@@ -268,7 +268,7 @@ func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request) {
 
 	_, err = s.Store.DB.ExecContext(ctx, "UPDATE accounts SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -323,7 +323,7 @@ func (s *Server) handleReplaceCookie(w http.ResponseWriter, r *http.Request) {
 		`, cookie, nowStr, id)
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if s.ConnMgr != nil {
@@ -354,7 +354,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Store.DB.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -399,7 +399,7 @@ func (s *Server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
 		UPDATE accounts SET seller_type = ?, cookie_status = ?, last_seen_at = ?, last_error = ?, updated_at = ? WHERE id = ?
 	`, sellerType, cookieStatus, nowStr, errText, nowStr, id); uErr != nil {
 		slog.Error("update account capability verify result failed", "account_id", id, "err", uErr)
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存验证状态失败: %v", uErr))
+		writeInternalError(w, r, "保存验证状态失败", uErr)
 		return
 	}
 
@@ -465,7 +465,7 @@ func (s *Server) handleQRStart(w http.ResponseWriter, r *http.Request) {
 		VALUES (?, ?, 'waiting', ?, ?)
 	`, res.SessionID, string(stateJSON), db.FormatUTCTime(exp), db.FormatUTCTime(now))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -494,7 +494,7 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if exp, parseErr := db.ParseUTCTime(expiresRaw); parseErr == nil && db.NowUTC().After(exp) {
@@ -532,7 +532,7 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 		qErr := s.Store.DB.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&dbID)
 		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 			slog.Error("query account during qr poll failed", "account_key", accKey, "err", qErr)
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("查询账号失败: %v", qErr))
+			writeInternalError(w, r, "查询账号失败", qErr)
 			return
 		}
 		if qErr == nil {
@@ -543,7 +543,7 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 				WHERE id = ?
 			`, poll.Cookie, nick, nowStr, nowStr, dbID); updErr != nil {
 				slog.Error("persist refreshed cookie in qr poll failed", "account_id", dbID, "err", updErr)
-				writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存登录凭证失败: %v", updErr))
+				writeInternalError(w, r, "保存登录凭证失败", updErr)
 				return
 			}
 		} else {
@@ -557,7 +557,7 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 			`, accKey, nick, poll.Cookie, nowStr, nowStr, nowStr)
 			if insErr != nil {
 				slog.Error("insert new account in qr poll failed", "account_key", accKey, "err", insErr)
-				writeError(w, http.StatusInternalServerError, fmt.Sprintf("创建账号保存凭证失败: %v", insErr))
+				writeInternalError(w, r, "创建账号保存凭证失败", insErr)
 				return
 			}
 			var idErr error
@@ -624,7 +624,7 @@ func (s *Server) handleStartAccountHistorySync(w http.ResponseWriter, r *http.Re
 			phase = 'items', percent = 5, error = '', message = '同步中...', started_at = excluded.started_at, updated_at = excluded.updated_at
 	`, id, body.Scope, body.Mode, nowStr, nowStr, nowStr); initErr != nil {
 		slog.Error("init sync_states running failed", "account_id", id, "err", initErr)
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("初始化同步状态失败: %v", initErr))
+		writeInternalError(w, r, "初始化同步状态失败", initErr)
 		return
 	}
 

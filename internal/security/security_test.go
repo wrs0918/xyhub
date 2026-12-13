@@ -185,14 +185,29 @@ func TestSSRFValidator(t *testing.T) {
 		{"http://172.16.0.5/internal", ErrSSRFBlocked},
 		{"http://169.254.169.254/latest/meta-data", ErrSSRFBlocked},
 		{"http://100.100.100.200/latest/meta-data", ErrSSRFBlocked},
+		{"http://100.64.0.1/cgnat", ErrSSRFBlocked},
+		{"http://0.0.0.0/zero", ErrSSRFBlocked},
+		{"http://0.1.2.3/zero-net", ErrSSRFBlocked},
 		{"http://metadata.google.internal/computeMetadata/v1/", ErrSSRFBlocked},
+		{"http://metadata.google.internal./computeMetadata/v1/", ErrSSRFBlocked},
+		{"http://metadata./computeMetadata/v1/", ErrSSRFBlocked},
 		{"http://localhost:8080/health", ErrSSRFBlocked},
+		{"http://localhost.:8080/health", ErrSSRFBlocked},
 	}
 
 	for _, tc := range blockedCases {
 		_, err := ValidateURL(ctx, tc.url, noDNS)
 		if !errors.Is(err, tc.wantErr) {
 			t.Errorf("ValidateURL(%q) err=%v, want %v", tc.url, err, tc.wantErr)
+		}
+	}
+
+	// Safe transport blocks trailing-dot metadata and loopback without fallback
+	tr := NewSafeTransport(2e9, false)
+	for _, addr := range []string{"metadata.google.internal.:80", "localhost.:80", "100.64.0.1:80", "0.0.0.0:80"} {
+		_, err := tr.DialContext(ctx, "tcp", addr)
+		if !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("NewSafeTransport.DialContext(%q) err=%v, want ErrSSRFBlocked", addr, err)
 		}
 	}
 

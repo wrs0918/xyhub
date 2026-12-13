@@ -6,7 +6,12 @@ services:
     container_name: xyhub
     restart: unless-stopped
     init: true
+    mem_limit: 1536m
     shm_size: "512mb"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "${PORT:-8080}:8080"
     env_file:
