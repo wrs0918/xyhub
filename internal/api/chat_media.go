@@ -310,7 +310,7 @@ func (s *Server) handleTranscribeChatMessage(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusNotFound, "消息不存在")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -339,7 +339,7 @@ func (s *Server) handleTranscribeChatMessage(w http.ResponseWriter, r *http.Requ
 
 	eff, err := s.loadEffectiveSettings(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	apiKey := firstNonEmptyString(os.Getenv("STT_API_KEY"), eff.AIAPIKey)

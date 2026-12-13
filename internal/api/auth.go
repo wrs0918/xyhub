@@ -24,7 +24,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	storedHash, err := security.EnsureAdminPasswordHash(r.Context(), s.Store, s.Cfg)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -91,7 +91,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 
 	storedHash, err := security.EnsureAdminPasswordHash(r.Context(), s.Store, s.Cfg)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if !security.VerifyPassword(body.CurrentPassword, storedHash) {

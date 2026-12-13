@@ -90,7 +90,7 @@ func (s *Server) queryChannels(ctx context.Context, singleID *int64) ([]channelD
 func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
 	list, err := s.queryChannels(r.Context(), nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -223,7 +223,7 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Store.DB.ExecContext(r.Context(), `DELETE FROM channel_configs WHERE id = ?`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -329,7 +329,7 @@ func (s *Server) handleListRedeemCodes(w http.ResponseWriter, r *http.Request) {
 	limit := parseQueryInt(r, "limit", 200)
 	list, err := s.queryRedeemCodes(r.Context(), conds, args, limit)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -378,7 +378,7 @@ func (s *Server) handleDeleteRedeemCode(w http.ResponseWriter, r *http.Request) 
 	}
 	res, err := s.Store.DB.ExecContext(r.Context(), `UPDATE redeem_codes SET status = 'revoked' WHERE id = ?`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {

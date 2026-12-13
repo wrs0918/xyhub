@@ -335,6 +335,7 @@ func (s *Server) Router() http.Handler {
 		// Compressed REST endpoints
 		api.Group(func(c chi.Router) {
 			c.Use(s.structuredAPILogMiddleware)
+			c.Use(maxBodyBytesMiddleware(2<<20, 65<<20))
 			c.Use(middleware.Compress(5))
 			c.Use(func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -615,7 +616,7 @@ func (s *Server) handleHealthStatus(w http.ResponseWriter, r *http.Request) {
 		}, nil
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeRawJSON(w, http.StatusOK, raw)
@@ -804,11 +805,32 @@ func (s *Server) isHTTPSRequest(r *http.Request) bool {
 	return strings.EqualFold(proto, "https")
 }
 
+func maxBodyBytesMiddleware(defaultLimit, uploadLimit int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			limit := defaultLimit
+			if r.URL != nil && r.URL.Path == "/api/media/upload" {
+				limit = uploadLimit
+			} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "multipart/form-data") {
+				limit = uploadLimit
+			}
+			if r.ContentLength > limit {
+				writeError(w, http.StatusRequestEntityTooLarge, "请求体过大")
+				return
+			}
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 func decodeJSON(r *http.Request, dst any) error {
 	if r.Body == nil {
 		return nil
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		return err
 	}

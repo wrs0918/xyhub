@@ -590,7 +590,7 @@ func (s *Server) handleTestAIConnection(w http.ResponseWriter, r *http.Request) 
 	}
 	eff, err := s.loadEffectiveSettings(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -670,7 +670,7 @@ func (s *Server) handleListAIModels(w http.ResponseWriter, r *http.Request) {
 	}
 	eff, err := s.loadEffectiveSettings(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -764,7 +764,7 @@ func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 		LIMIT ?
 	`, limit)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -798,7 +798,7 @@ func (s *Server) handleNotificationLogs(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusOK, []any{})
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()

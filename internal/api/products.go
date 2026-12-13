@@ -173,7 +173,7 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 func (s *Server) handleListProducts(w http.ResponseWriter, r *http.Request) {
 	list, err := s.queryProducts(r.Context(), nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
@@ -181,7 +181,7 @@ func (s *Server) handleListProducts(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 	if err := db.EnsureStockOpsMigrations(r.Context(), s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -321,7 +321,7 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 	if err := db.EnsureStockOpsMigrations(r.Context(), s.Store.DB); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
@@ -475,7 +475,7 @@ func (s *Server) handleDeleteProduct(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Store.DB.ExecContext(r.Context(), `DELETE FROM products WHERE id = ?`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {

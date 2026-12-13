@@ -160,7 +160,7 @@ func (s *Server) handlePublicCookieCloudGet(w http.ResponseWriter, r *http.Reque
 		ORDER BY id ASC
 	`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -217,13 +217,13 @@ func (s *Server) handlePublicCookieCloudGet(w http.ResponseWriter, r *http.Reque
 	}
 	plainJSON, err := json.Marshal(payload)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 
 	enc, err := xianyu.EncryptCookieCloudPayload(savedUUID, savedPassword, plainJSON)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 

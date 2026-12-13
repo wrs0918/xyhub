@@ -28,7 +28,7 @@ func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
 		ORDER BY id DESC
 	`)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	defer rows.Close()
@@ -84,7 +84,7 @@ func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)
 	`, strings.TrimSpace(body.Name), body.AccountID, strings.TrimSpace(body.Keyword), body.MatchType, body.ReplyText, boolToInt(enabled), nowStr, nowStr)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	id, _ := res.LastInsertId()
@@ -149,7 +149,7 @@ func (s *Server) handlePatchRule(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.Store.DB.ExecContext(r.Context(), "UPDATE reply_rules SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -178,7 +178,7 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Store.DB.ExecContext(r.Context(), `DELETE FROM reply_rules WHERE id = ?`, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -220,7 +220,7 @@ func (s *Server) handlePutAICSConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := xianyu.SaveAICSConfig(r.Context(), s.Store, patch); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	s.Store.InvalidateSettingsCache()

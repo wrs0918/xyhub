@@ -494,3 +494,42 @@ func TestSupplierAndSettingsRedactionContract(t *testing.T) {
 		t.Fatalf("expected one-time plaintext api_token on regenerate, got %+v", setRegen)
 	}
 }
+
+func TestMaxBytesMiddlewareAndInternalErrorRedaction(t *testing.T) {
+	_, router, cfg := newHardeningTestServer(t)
+	headers := map[string]string{"Authorization": "Bearer " + cfg.APIToken}
+
+	// 1. Oversized JSON request (>2MB) returns 413 Request Entity Too Large
+	bigPayload := `{"name":"` + strings.Repeat("a", (2<<20)+1024) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/suppliers", strings.NewReader(bigPayload))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized JSON expected 413, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. writeInternalError returns sanitized detail without leaking raw error
+	recErr := httptest.NewRecorder()
+	writeInternalError(recErr, httptest.NewRequest(http.MethodGet, "/api/orders", nil), "query orders", os.ErrPermission)
+	if recErr.Code != http.StatusInternalServerError {
+		t.Fatalf("writeInternalError status = %d, want 500", recErr.Code)
+	}
+	if strings.Contains(recErr.Body.String(), "permission denied") {
+		t.Fatalf("writeInternalError leaked raw error: %s", recErr.Body.String())
+	}
+
+	// 3. /api/public/redeem error uses unified {"detail": "..."} format
+	recRedeem := doTestJSON(t, router, http.MethodPost, "/api/public/redeem", map[string]string{"code": "NONEXISTENT_CODE"}, nil)
+	if recRedeem.Code != http.StatusNotFound {
+		t.Fatalf("redeem nonexistent code = %d, want 404", recRedeem.Code)
+	}
+	var errPayload map[string]any
+	_ = json.Unmarshal(recRedeem.Body.Bytes(), &errPayload)
+	if _, hasDetail := errPayload["detail"]; !hasDetail || len(errPayload) != 1 {
+		t.Fatalf("expected unified {\"detail\": ...} error payload, got %+v", errPayload)
+	}
+}

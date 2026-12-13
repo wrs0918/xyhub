@@ -144,7 +144,7 @@ func (s *Server) handleListComplianceRules(w http.ResponseWriter, r *http.Reques
 	mode := r.URL.Query().Get("mode")
 	rules, err := compliance.ListRules(r.Context(), s.Store, mode)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("读取合规词库失败: %v", err))
+		writeInternalError(w, r, "读取合规词库失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, rules)
@@ -235,7 +235,7 @@ func (s *Server) handleDeleteComplianceRule(w http.ResponseWriter, r *http.Reque
 	}
 	deleted, err := compliance.DeleteRule(r.Context(), s.Store, id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	if !deleted {
@@ -352,7 +352,7 @@ func (s *Server) handleComplianceAuditInsights(w http.ResponseWriter, r *http.Re
 	accID := parseQueryInt64Ptr(r, "account_id")
 	res, err := compliance.AnalyzeStoreAuditDiff(r.Context(), s.Store, accID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("分析店内卡审数据失败: %v", err))
+		writeInternalError(w, r, "分析店内卡审数据失败", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -551,7 +551,7 @@ func (s *Server) handleWatchdogApplyStrategy(w http.ResponseWriter, r *http.Requ
 		WHERE active = 1 AND LOWER(delivery_mode) = 'supplier'
 	`, strategy, hikePrice, nowStr)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	updatedProducts, _ := res.RowsAffected()

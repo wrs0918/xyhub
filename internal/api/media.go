@@ -158,7 +158,7 @@ func (s *Server) handleAIGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	eff, err := s.loadEffectiveSettings(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeInternalError(w, r, "api", err)
 		return
 	}
 	gen, err := xianyu.GenerateListing(r.Context(), xianyu.AIConfig{

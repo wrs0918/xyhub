@@ -35,13 +35,7 @@ func (s *Server) handlePublicRedeem(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, channels.ErrCodeRevoked), errors.Is(err, channels.ErrCodeExpired), errors.Is(err, channels.ErrCodeUsedClosed):
 			status = http.StatusGone
 		}
-		writeJSON(w, status, map[string]any{
-			"ok":     false,
-			"code":   strings.ToUpper(strings.TrimSpace(body.Code)),
-			"status": "error",
-			"detail": err.Error(),
-			"error":  err.Error(),
-		})
+		writeError(w, status, err.Error())
 		return
 	}
 
@@ -77,8 +71,13 @@ func (s *Server) handlePublicRedeem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSellAuthWebhook(w http.ResponseWriter, r *http.Request) {
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
+	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "读取请求体失败")
 		return
 	}
@@ -144,8 +143,13 @@ func (s *Server) handleDigisellerWebhook(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 	code := strings.TrimSpace(chi.URLParam(r, "code"))
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
+	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "读取请求体失败")
 		return
 	}

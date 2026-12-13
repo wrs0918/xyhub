@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -89,12 +90,29 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
-	if err != nil {
-		writeRPCJSON(w, http.StatusBadRequest, map[string]any{
+	const maxMCPBodyBytes = 4 * 1024 * 1024
+	if r.ContentLength > maxMCPBodyBytes {
+		writeRPCJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      nil,
-			"error":   map[string]any{"code": -32700, "message": "Parse error"},
+			"error":   map[string]any{"code": -32600, "message": "Request body too large"},
+		}, nil)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxMCPBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		status := http.StatusBadRequest
+		msg := "Parse error"
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			status = http.StatusRequestEntityTooLarge
+			msg = "Request body too large"
+		}
+		writeRPCJSON(w, status, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      nil,
+			"error":   map[string]any{"code": -32700, "message": msg},
 		}, nil)
 		return
 	}
