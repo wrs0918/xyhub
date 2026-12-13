@@ -21,7 +21,7 @@ function Progress({ className, value = 0, max = 100, ...props }: ProgressProps) 
     >
       <div
         data-slot="progress-indicator"
-        className="bg-primary h-full transition-all duration-300 ease-out"
+        className="bg-primary h-full transition-[width] duration-300 ease-out"
         style={{ width: `${pct}%` }}
       />
     </div>

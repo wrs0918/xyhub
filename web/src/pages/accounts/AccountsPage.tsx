@@ -4,31 +4,49 @@ import { useNavigate } from 'react-router-dom'
 import {
   AlertCircle,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Copy,
   Download,
   Edit3,
+  ExternalLink,
+  Globe,
+  HeartPulse,
   KeyRound,
   Loader2,
+  MoreHorizontal,
   Plus,
   QrCode,
   RefreshCw,
   ShieldCheck,
-  ShoppingBag,
+  Smartphone,
   Trash2,
-  Wifi,
-  WifiOff,
+  Wand2,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { apiClient, type ChatSyncState, type HistorySyncState } from '@/lib/api'
-import { errorMessage, formatDateTime } from '@/lib/utils'
-import type { Account, AccountPatchPayload } from '@/types/index'
+import { ActionLockButton } from '@/components/common/ActionLockButton'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
+import { CopyableText } from '@/components/common/CopyableText'
 import { EmptyState } from '@/components/common/EmptyState'
-import { PageHeader } from '@/components/common/PageHeader'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
-import { Badge } from '@/components/ui/badge'
+import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
+import { SectionSubNav } from '@/components/common/SectionSubNav'
+import { StatusBadge } from '@/components/common/StatusBadge'
+import { useActionLock } from '@/hooks/useActionLock'
+import { apiClient, type ChatSyncState, type HistorySyncState } from '@/lib/api'
+import { getAccountStatusToneMeta } from '@/lib/status-tokens'
+import { cn, copyToClipboard, errorMessage, formatDateTime } from '@/lib/utils'
+import type {
+  Account,
+  AccountPatchPayload,
+  CookieCloudCredentialsResponse,
+  CookieCloudPullResponse,
+  ReloginLinkResponse,
+} from '@/types/index'
+import { buildQrSvgPath, encodeQrMatrix } from '@/utils/qrcode'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card'
 import {
   Dialog,
   DialogContent,
@@ -37,67 +55,66 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
-import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { BrowserKeeperDialog } from './BrowserKeeperDialog'
 import { QrLoginDialog } from './QrLoginDialog'
 
-const ACCOUNT_SWITCHES: Array<{
-  key: keyof Pick<
-    Account,
-    'enabled' | 'auto_reply' | 'auto_delivery' | 'auto_polish' | 'auto_rate' | 'auto_relist'
-  >
+const INLINE_CAPABILITY_SWITCHES: Array<{
+  key: keyof Pick<Account, 'auto_delivery' | 'auto_reply' | 'auto_polish' | 'auto_rate'>
   label: string
   hint: string
 }> = [
-  { key: 'enabled', label: '启用账号', hint: '保持长连接接收消息与订单' },
-  { key: 'auto_reply', label: '自动回复', hint: '命中规则自动回复买家' },
-  { key: 'auto_delivery', label: '自动发货', hint: '付款后自动执行发货规则' },
-  { key: 'auto_polish', label: '每日擦亮', hint: '按设定整点定时擦亮' },
-  { key: 'auto_rate', label: '自动回评', hint: '确认收货后自动好评' },
-  { key: 'auto_relist', label: '自动续售', hint: '售出后自动重新上架' },
+  { key: 'auto_delivery', label: '自动发货', hint: '买家付款后自动发送卡密或发货内容' },
+  { key: 'auto_reply', label: '自动回复', hint: '按回复规则 24 小时自动响应买家咨询' },
+  { key: 'auto_polish', label: '自动擦亮', hint: '按设定时段自动擦亮在售商品' },
+  { key: 'auto_rate', label: '自动回评', hint: '买家确认收货后自动回评' },
 ]
 
-function cookieStatusBadge(status: string) {
-  if (!status || status === 'valid' || status === 'ok') {
-    return {
-      label: '凭证有效',
-      className: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
-      bad: false,
-    }
+function isCookieExpired(status: string): boolean {
+  if (!status || status === 'valid' || status === 'ok' || status === 'expiring') {
+    return false
   }
-  if (status === 'expiring') {
-    return {
-      label: '即将过期',
-      className: 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-400',
-      bad: false,
-    }
-  }
-  return {
-    label: status === 'expired' ? '登录已失效' : status,
-    className: 'border-destructive/40 bg-destructive/10 text-destructive',
-    bad: true,
-  }
+  return true
 }
 
 function sellerTypeLabel(t: string) {
-  if (t === 'enterprise' || t === 'pro') return '闲鱼专业版'
+  if (t === 'fish_shop' || t === 'enterprise' || t === 'pro') return '鱼小铺'
   if (t === 'personal' || t === 'c2c') return '个人卖家'
+  if (t === 'channel') return '外部渠道'
   return t || '个人卖家'
 }
 
 export function AccountsPage() {
   const qc = useQueryClient()
   const navigate = useNavigate()
+  const { isLocked, runLocked } = useActionLock()
 
   const accountsQuery = useQuery({
     queryKey: ['accounts'],
     queryFn: apiClient.listAccounts,
   })
+
+  const browserStatusQuery = useQuery({
+    queryKey: ['browser-keeper-status'],
+    queryFn: apiClient.getBrowserKeeperStatus,
+    retry: 1,
+    staleTime: 15000,
+  })
+  const browserStatus = browserStatusQuery.data
 
   const syncStatusQuery = useQuery({
     queryKey: ['sync-status-all'],
@@ -132,7 +149,75 @@ export function AccountsPage() {
   const [editingNickId, setEditingNickId] = React.useState<number | null>(null)
   const [editingNickVal, setEditingNickVal] = React.useState('')
   const [verifyingId, setVerifyingId] = React.useState<number | null>(null)
+  const [keepaliveId, setKeepaliveId] = React.useState<number | null>(null)
+  const [browserRefreshId, setBrowserRefreshId] = React.useState<number | null>(null)
+  const [browserDialogTarget, setBrowserDialogTarget] = React.useState<Account | null>(null)
   const [startingSyncId, setStartingSyncId] = React.useState<number | null>(null)
+  const [reloginTarget, setReloginTarget] = React.useState<Account | null>(null)
+  const [reloginLoading, setReloginLoading] = React.useState(false)
+  const [reloginData, setReloginData] = React.useState<ReloginLinkResponse | null>(null)
+  const [reloginError, setReloginError] = React.useState('')
+  const [reloginCopied, setReloginCopied] = React.useState(false)
+  const [advancedOpen, setAdvancedOpen] = React.useState(false)
+
+  // CookieCloud Quick Sync Dialog
+  const [cookieCloudOpen, setCookieCloudOpen] = React.useState(false)
+  const [ccUrl, setCcUrl] = React.useState('')
+  const [ccUuid, setCcUuid] = React.useState('')
+  const [ccPassword, setCcPassword] = React.useState('')
+  const [ccCreds, setCcCreds] = React.useState<CookieCloudCredentialsResponse | null>(null)
+  const [ccPullResult, setCcPullResult] = React.useState<CookieCloudPullResponse | null>(null)
+
+  const settingsQuery = useQuery({
+    queryKey: ['settings'],
+    queryFn: apiClient.getSettings,
+    enabled: cookieCloudOpen,
+  })
+
+  React.useEffect(() => {
+    if (!cookieCloudOpen || !settingsQuery.data) return
+    if (!ccUrl && settingsQuery.data.cookiecloud_url) {
+      setCcUrl(settingsQuery.data.cookiecloud_url)
+    }
+    if (!ccUuid && settingsQuery.data.cookiecloud_uuid) {
+      setCcUuid(settingsQuery.data.cookiecloud_uuid)
+    }
+  }, [cookieCloudOpen, settingsQuery.data, ccUrl, ccUuid])
+
+  const ccGenMutation = useMutation({
+    mutationFn: () => apiClient.generateCookieCloudCredentials(),
+    onSuccess: (res) => {
+      setCcCreds(res)
+      setCcUuid(res.uuid)
+      setCcPassword(res.password)
+      toast.success('已生成本地 CookieCloud 接收端凭据')
+      void qc.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (err) => toast.error(errorMessage(err, '生成 CookieCloud 凭据失败')),
+  })
+
+  const ccPullMutation = useMutation({
+    mutationFn: () =>
+      apiClient.pullCookieCloud({
+        ...(ccUrl.trim() ? { url: ccUrl.trim() } : {}),
+        ...(ccUuid.trim() ? { uuid: ccUuid.trim() } : {}),
+        ...(ccPassword.trim() ? { password: ccPassword.trim() } : {}),
+      }),
+    onSuccess: (res) => {
+      setCcPullResult(res)
+      if (res.success) {
+        toast.success(
+          res.message ||
+            `已同步 ${res.nickname || res.account_id}（合并 ${res.cookies_merged} 条凭证）`
+        )
+        void qc.invalidateQueries({ queryKey: ['accounts'] })
+        void qc.invalidateQueries({ queryKey: ['dashboard'] })
+      } else {
+        toast.warning(res.message || '未拉取到有效闲鱼登录凭证')
+      }
+    },
+    onError: (err) => toast.error(errorMessage(err, 'CookieCloud 同步失败')),
+  })
 
   const createMutation = useMutation({
     mutationFn: () => apiClient.createAccount(newNickname.trim(), newCookie.trim()),
@@ -142,6 +227,7 @@ export function AccountsPage() {
       setNewCookie('')
       setPasteOpen(false)
       void qc.invalidateQueries({ queryKey: ['accounts'] })
+      void qc.invalidateQueries({ queryKey: ['dashboard'] })
     },
     onError: (err) => toast.error(errorMessage(err, '添加账号失败')),
   })
@@ -163,10 +249,11 @@ export function AccountsPage() {
       )
     },
     onSuccess: () => {
-      toast.success('账号 Cookie 已更新并重新连接')
+      toast.success('账号凭证已更新并自动重连')
       setReplaceTarget(null)
       setReplaceCookie('')
       void qc.invalidateQueries({ queryKey: ['accounts'] })
+      void qc.invalidateQueries({ queryKey: ['dashboard'] })
     },
     onError: (err) => toast.error(errorMessage(err, '更新 Cookie 失败')),
   })
@@ -174,48 +261,176 @@ export function AccountsPage() {
   const deleteMutation = useMutation({
     mutationFn: (id: number) => apiClient.deleteAccount(id),
     onSuccess: () => {
-      toast.success('闲鱼账号已删除')
+      toast.success('已移除该闲鱼账号')
       setDeleteTarget(null)
       void qc.invalidateQueries({ queryKey: ['accounts'] })
+      void qc.invalidateQueries({ queryKey: ['dashboard'] })
     },
-    onError: (err) => toast.error(errorMessage(err, '删除账号失败')),
+    onError: (err) => toast.error(errorMessage(err, '移除账号失败')),
   })
 
   const handleVerify = async (acc: Account) => {
-    setVerifyingId(acc.id)
-    try {
-      const res = await apiClient.verifyAccount(acc.id)
-      void qc.invalidateQueries({ queryKey: ['accounts'] })
-      if (res.ok) {
-        toast.success(`${acc.nickname || acc.account_id}：${res.message || '登录状态正常'}`)
-      } else {
-        toast.error(`${acc.nickname || acc.account_id}：${res.message || '验证未通过'}`)
+    if (verifyingId === acc.id || isLocked(`acc:verify:${acc.id}`)) return
+    await runLocked(`acc:verify:${acc.id}`, async () => {
+      setVerifyingId(acc.id)
+      try {
+        const res = await apiClient.verifyAccount(acc.id)
+        void qc.invalidateQueries({ queryKey: ['accounts'] })
+        void qc.invalidateQueries({ queryKey: ['dashboard'] })
+        if (res.ok) {
+          toast.success(`${acc.nickname || acc.account_id}：在线连接正常 ${res.message || ''}`.trim())
+        } else {
+          toast.error(
+            `${acc.nickname || acc.account_id}：${res.message || '登录已过期，请扫码恢复登录'}`
+          )
+        }
+      } catch (err) {
+        toast.error(errorMessage(err, '检测在线状态失败'))
+      } finally {
+        setVerifyingId(null)
       }
-    } catch (err) {
-      toast.error(errorMessage(err, '在线验证失败'))
-    } finally {
-      setVerifyingId(null)
-    }
+    })
   }
 
+  const handleKeepalive = async (acc: Account) => {
+    if (keepaliveId === acc.id || isLocked(`acc:keepalive:${acc.id}`)) return
+    await runLocked(`acc:keepalive:${acc.id}`, async () => {
+      setKeepaliveId(acc.id)
+      try {
+        const res = await apiClient.keepaliveAccount(acc.id)
+        void qc.invalidateQueries({ queryKey: ['accounts'] })
+        void qc.invalidateQueries({ queryKey: ['dashboard'] })
+        const ka = res.keepalive
+        if (ka?.success) {
+          toast.success(
+            `${acc.nickname || acc.account_id}：会话续期成功${ka.cookie_rotated ? '（已刷新登录凭证）' : ''}`
+          )
+        } else {
+          toast.error(
+            `${acc.nickname || acc.account_id}：${ka?.message || '续期未通过，请扫码恢复登录'}`
+          )
+        }
+      } catch (err) {
+        toast.error(errorMessage(err, '执行续期保活失败'))
+      } finally {
+        setKeepaliveId(null)
+      }
+    })
+  }
+
+  const handleBrowserRefresh = async (acc: Account) => {
+    if (browserRefreshId === acc.id || isLocked(`acc:browser-refresh:${acc.id}`)) return
+    await runLocked(`acc:browser-refresh:${acc.id}`, async () => {
+      setBrowserRefreshId(acc.id)
+      try {
+        const res = await apiClient.refreshAccountBrowser(acc.id)
+        void qc.invalidateQueries({ queryKey: ['accounts'] })
+        void qc.invalidateQueries({ queryKey: ['browser-keeper-status'] })
+        void qc.invalidateQueries({ queryKey: ['dashboard'] })
+        const rf = res.refresh
+        const label = acc.nickname || acc.account_id
+        if (rf?.success) {
+          if (rf.cookie_rotated) {
+            toast.success(
+              `${label}：浏览器续期成功，已刷新登录凭证（${rf.cookies_count} 条 Cookie）`
+            )
+          } else {
+            toast.success(
+              `${label}：${rf.message || '浏览器会话有效，当前凭证无需轮换'}`
+            )
+          }
+        } else if (rf?.risk_blocked) {
+          toast.warning(
+            `${label}：${rf.message || '触发安全滑块验证，请点击「长效托管登录 / 过滑块」完成验证'}`
+          )
+        } else {
+          toast.error(
+            `${label}：${rf?.message || '浏览器续期未通过，请打开托管浏览器重新扫码登录'}`
+          )
+        }
+      } catch (err) {
+        toast.error(errorMessage(err, '执行浏览器续期失败'))
+      } finally {
+        setBrowserRefreshId(null)
+      }
+    })
+  }
+
+  const handleOpenRelogin = async (acc: Account) => {
+    if (reloginLoading || isLocked(`acc:relogin:${acc.id}`)) return
+    await runLocked(`acc:relogin:${acc.id}`, async () => {
+      setReloginTarget(acc)
+      setReloginLoading(true)
+      setReloginData(null)
+      setReloginError('')
+      setReloginCopied(false)
+      try {
+        const res = await apiClient.createReloginLink(acc.id)
+        setReloginData(res)
+      } catch (err) {
+        setReloginError(errorMessage(err, '生成远程重登链接失败'))
+      } finally {
+        setReloginLoading(false)
+      }
+    })
+  }
+
+  const reloginUrl = React.useMemo(() => {
+    if (!reloginData) return ''
+    if (reloginData.url && /^https?:\/\//i.test(reloginData.url)) return reloginData.url
+    const origin = typeof window !== 'undefined' ? window.location.origin : ''
+    const path = reloginData.path || `/m/relogin?token=${encodeURIComponent(reloginData.token)}`
+    return `${origin}${path.startsWith('/') ? path : `/${path}`}`
+  }, [reloginData])
+
+  const reloginQrSvg = React.useMemo(() => {
+    if (!reloginUrl) return null
+    const matrix = encodeQrMatrix(reloginUrl)
+    return matrix ? buildQrSvgPath(matrix, 2) : null
+  }, [reloginUrl])
+
   const handleStartSync = async (acc: Account, mode: 'full' | 'incremental') => {
-    setStartingSyncId(acc.id)
-    try {
-      await apiClient.startHistorySync(acc.id, { scope: 'all', mode })
-      void apiClient
-        .startChatSync(acc.id, mode === 'full' ? 'history' : 'incremental')
-        .catch(() => null)
-      toast.success(
-        mode === 'full'
-          ? '已启动全量历史同步（只记录商品/订单/聊天，不会触发自动发货）'
-          : '已启动增量同步'
-      )
-      void qc.invalidateQueries({ queryKey: ['sync-status-all'] })
-    } catch (err) {
-      toast.error(errorMessage(err, '启动同步任务失败'))
-    } finally {
-      setStartingSyncId(null)
-    }
+    if (startingSyncId === acc.id || isLocked(`acc:sync:${acc.id}`)) return
+    await runLocked(`acc:sync:${acc.id}`, async () => {
+      setStartingSyncId(acc.id)
+      try {
+        await apiClient.startHistorySync(acc.id, { scope: 'all', mode })
+        void apiClient
+          .startChatSync(acc.id, mode === 'full' ? 'history' : 'incremental')
+          .catch(() => null)
+        toast.success(
+          mode === 'full'
+            ? '已开始同步商品与历史订单（历史订单仅归档记录，不会重复发货）'
+            : '正在增量同步最新商品与会话'
+        )
+        void qc.invalidateQueries({ queryKey: ['sync-status-all'] })
+      } catch (err) {
+        toast.error(errorMessage(err, '启动同步任务失败'))
+      } finally {
+        setStartingSyncId(null)
+      }
+    })
+  }
+
+  const handleToggleAccountSwitch = (
+    id: number,
+    switchKey: string,
+    checked: boolean
+  ) => {
+    const lockKey = `acc:switch:${id}:${switchKey}`
+    if (isLocked(lockKey)) return
+    void runLocked(lockKey, () =>
+      patchMutation.mutateAsync({ id, patch: { [switchKey]: checked } })
+    )
+  }
+
+  const handleSaveNickname = (id: number, nickname: string) => {
+    const lockKey = `acc:nick:${id}`
+    if (isLocked(lockKey)) return
+    setEditingNickId(null)
+    void runLocked(lockKey, () =>
+      patchMutation.mutateAsync({ id, patch: { nickname: nickname.trim() } })
+    )
   }
 
   const historyMap = React.useMemo(() => {
@@ -231,82 +446,137 @@ export function AccountsPage() {
   }, [syncStatusQuery.data?.chat])
 
   const needsAttention = accounts.filter(
-    (a) => !a.enabled || !a.ws_connected || cookieStatusBadge(a.cookie_status).bad
+    (a) =>
+      !a.enabled ||
+      !a.ws_connected ||
+      isCookieExpired(a.cookie_status) ||
+      a.keepalive_status === 'expired' ||
+      a.keepalive_status === 'session_expired'
+  )
+
+  const workspaceNavItems = React.useMemo(
+    () => [
+      {
+        to: '/accounts',
+        label: '闲鱼账号',
+        badge: accounts.length > 0 ? accounts.length : undefined,
+      },
+      { to: '/settings?tab=basic', label: '交易与自动评价' },
+      { to: '/settings?tab=notify', label: '消息通知' },
+      { to: '/settings?tab=ai', label: 'AI 客服与文案' },
+      { to: '/settings?tab=advanced', label: '安全与系统' },
+    ],
+    [accounts.length]
   )
 
   return (
-    <div className="space-y-6">
-      <PageHeader
-        title="闲鱼账号管理"
-        description="扫码绑定多闲鱼账号、实时监控 WebSocket 在线状态与 Cookie 有效性，支持全量/增量历史数据同步。"
+    <div className="space-y-5 min-w-0">
+      <h1 className="sr-only">闲鱼账号管理</h1>
+
+      {/* Single Unified 5-Tab Workspace Bar + Primary Action */}
+      <SectionSubNav
+        items={workspaceNavItems}
         actions={
           <>
-            <Button type="button" size="sm" onClick={() => setQrOpen(true)}>
-              <QrCode className="size-4" />
-              扫码添加账号
-            </Button>
-            <Button type="button" variant="outline" size="sm" onClick={() => setPasteOpen(true)}>
-              <Plus className="size-4" />
-              粘贴 Cookie
-            </Button>
             <Button
               type="button"
-              variant="ghost"
-              size="icon-sm"
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
               onClick={() => {
                 void accountsQuery.refetch()
                 void syncStatusQuery.refetch()
+                void browserStatusQuery.refetch()
               }}
-              title="刷新账号状态"
+              aria-label="刷新闲鱼账号状态"
             >
-              <RefreshCw className={`size-4 ${accountsQuery.isFetching ? 'animate-spin' : ''}`} />
+              <RefreshCw
+                className={cn('size-3.5', accountsQuery.isFetching && 'animate-spin')}
+              />
+              刷新
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 text-xs font-medium"
+              onClick={() => setQrOpen(true)}
+            >
+              <Plus className="size-3.5" />
+              扫码添加账号
             </Button>
           </>
         }
       />
 
+      {/* Calm Single-Line Attention Strip */}
       {accounts.length > 0 && needsAttention.length > 0 && (
-        <Alert className="border-amber-500/40 bg-amber-500/10">
-          <AlertCircle className="size-4 text-amber-600" />
-          <AlertTitle className="text-amber-800 dark:text-amber-300">
-            有 {needsAttention.length} 个账号未在线或凭证异常
-          </AlertTitle>
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span>掉线或 Cookie 失效的账号将无法接收买家消息与自动发货，建议重新扫码续期。</span>
-            <Button type="button" variant="outline" size="sm" onClick={() => setQrOpen(true)}>
-              <QrCode className="size-3.5" />
-              立即重新扫码
-            </Button>
-          </AlertDescription>
-        </Alert>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] px-4 py-2.5 text-xs">
+          <div className="flex items-center gap-2 text-foreground">
+            <AlertCircle className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              当前有 <strong className="tabular-nums">{needsAttention.length}</strong> 个账号未保持在线或登录已过期，离线期间无法自动接单发货。
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            className="h-8 text-xs font-medium"
+            onClick={() => setQrOpen(true)}
+          >
+            <QrCode className="size-3.5" />
+            扫码恢复登录
+          </Button>
+        </div>
       )}
 
+      {/* Accounts Horizontal Rows */}
       {accountsQuery.isLoading ? (
-        <div className="grid gap-4 lg:grid-cols-2">
-          <Skeleton className="h-72 rounded-xl" />
-          <Skeleton className="h-72 rounded-xl" />
+        <div className="space-y-3">
+          <Skeleton className="h-24 w-full rounded-lg" />
+          <Skeleton className="h-24 w-full rounded-lg" />
         </div>
       ) : accounts.length === 0 ? (
         <EmptyState
           icon={QrCode}
-          title="尚未连接任何闲鱼账号"
-          description="使用手机闲鱼 App 扫码即可安全登录并自动保持在线，无需抓包。"
+          title="尚未绑定闲鱼账号"
+          description="使用手机闲鱼 App 扫码即可绑定账号，系统将每 25 分钟自动保活续期并实时监听订单与会话。"
           action={
-            <>
-              <Button type="button" onClick={() => setQrOpen(true)}>
-                <QrCode className="size-4" />
-                立即扫码连接
-              </Button>
-              <Button type="button" variant="outline" onClick={() => setPasteOpen(true)}>
-                手动粘贴 Cookie
-              </Button>
-            </>
+            <Button
+              type="button"
+              className="min-h-10 px-5 text-sm font-medium"
+              onClick={() => setQrOpen(true)}
+            >
+              <Plus className="size-4" />
+              扫码添加账号
+            </Button>
           }
         />
       ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className="space-y-3">
           {accounts.map((acc) => {
-            const cBadge = cookieStatusBadge(acc.cookie_status)
+            const expired =
+              isCookieExpired(acc.cookie_status) ||
+              acc.keepalive_status === 'expired' ||
+              acc.keepalive_status === 'session_expired'
+            const riskBlocked = acc.keepalive_status === 'risk_blocked'
+            const healthyOnline = acc.enabled && acc.ws_connected && !expired && !riskBlocked
+
+            const accToneMeta = expired
+              ? getAccountStatusToneMeta('expired')
+              : riskBlocked
+                ? getAccountStatusToneMeta('risk_blocked')
+                : getAccountStatusToneMeta(acc)
+
+            const statusLabel = !acc.enabled
+              ? '已停用'
+              : expired
+                ? '登录过期'
+                : riskBlocked
+                  ? '需验证'
+                  : healthyOnline
+                    ? '在线'
+                    : '连接中'
+
             const hSync = historyMap.get(acc.id)
             const cSync = chatMap.get(acc.id)
             const syncRunning =
@@ -319,29 +589,49 @@ export function AccountsPage() {
               return hp ?? cp ?? (syncRunning ? 25 : 0)
             })()
 
+            const hasFooterInfo =
+              syncRunning ||
+              Boolean(hSync?.error) ||
+              hSync?.status === 'success' ||
+              Boolean(acc.keepalive_error || acc.last_error)
+
+            const browserAvailable = Boolean(browserStatus?.available)
+            const hasBrowserProfile = Boolean(
+              browserStatus?.profiled_accounts?.[String(acc.id)]
+            )
+            const browserUnavailableTip =
+              browserStatus?.error ||
+              (browserStatusQuery.isLoading
+                ? '正在检测容器托管浏览器环境…'
+                : '当前环境未检测到可用 Chromium 浏览器内核')
+
             return (
-              <Card key={acc.id} className="flex flex-col justify-between">
-                <CardHeader className="pb-3">
-                  <div className="flex items-start gap-3">
-                    <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/12 text-base font-bold text-primary">
+              <div
+                key={acc.id}
+                className="rounded-lg border border-border bg-card transition-colors"
+              >
+                {/* Main Horizontal Row */}
+                <div className="flex flex-col gap-4 p-4 xl:flex-row xl:items-center xl:justify-between">
+                  {/* Left: Avatar/Initial + Nickname + Copyable ID + StatusBadge */}
+                  <div className="flex items-start gap-3 min-w-0 xl:w-[290px] shrink-0">
+                    <div className="flex size-9 shrink-0 items-center justify-center rounded-md border border-border bg-muted/60 text-sm font-semibold text-foreground">
                       {(acc.nickname || acc.account_id || '闲').slice(0, 1).toUpperCase()}
                     </div>
+
                     <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {editingNickId === acc.id ? (
                           <div className="flex items-center gap-1">
                             <Input
+                              aria-label="修改账号备注名"
                               value={editingNickVal}
                               onChange={(e) => setEditingNickVal(e.target.value)}
-                              className="h-7 w-40 text-xs"
+                              className="h-7 w-36 text-xs"
+                              placeholder="备注名称"
                               autoFocus
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter') {
-                                  patchMutation.mutate({
-                                    id: acc.id,
-                                    patch: { nickname: editingNickVal.trim() },
-                                  })
-                                  setEditingNickId(null)
+                                  handleSaveNickname(acc.id, editingNickVal)
                                 } else if (e.key === 'Escape') {
                                   setEditingNickId(null)
                                 }
@@ -350,13 +640,10 @@ export function AccountsPage() {
                             <Button
                               type="button"
                               size="icon-sm"
-                              onClick={() => {
-                                patchMutation.mutate({
-                                  id: acc.id,
-                                  patch: { nickname: editingNickVal.trim() },
-                                })
-                                setEditingNickId(null)
-                              }}
+                              className="size-7"
+                              aria-label="保存备注名"
+                              disabled={isLocked(`acc:nick:${acc.id}`)}
+                              onClick={() => handleSaveNickname(acc.id, editingNickVal)}
                             >
                               <Check className="size-3.5" />
                             </Button>
@@ -364,6 +651,8 @@ export function AccountsPage() {
                               type="button"
                               variant="ghost"
                               size="icon-sm"
+                              className="size-7"
+                              aria-label="取消修改备注名"
                               onClick={() => setEditingNickId(null)}
                             >
                               <X className="size-3.5" />
@@ -371,236 +660,448 @@ export function AccountsPage() {
                           </div>
                         ) : (
                           <>
-                            <h3 className="truncate text-base font-semibold">
-                              {acc.nickname || `闲鱼号 ${acc.account_id}`}
-                            </h3>
-                            <Button
+                            <h2 className="truncate text-sm font-semibold text-foreground">
+                              {acc.nickname || `闲鱼账号 ${acc.account_id}`}
+                            </h2>
+                            <button
                               type="button"
-                              variant="ghost"
-                              size="icon-sm"
                               onClick={() => {
                                 setEditingNickId(acc.id)
                                 setEditingNickVal(acc.nickname || '')
                               }}
-                              title="修改备注名"
+                              title="修改备注名称"
+                              aria-label={`修改 ${acc.nickname || acc.account_id} 的备注名`}
+                              className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
                             >
                               <Edit3 className="size-3" />
-                            </Button>
-                          </>
-                        )}
-                        <Badge variant="secondary" className="text-[11px]">
-                          {sellerTypeLabel(acc.seller_type)}
-                        </Badge>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                        <span>
-                          ID: <code className="text-foreground">{acc.account_id}</code>
-                        </span>
-                        <span>活跃：{formatDateTime(acc.last_seen_at)}</span>
-                      </div>
-                    </div>
-                  </div>
-                </CardHeader>
-
-                <CardContent className="space-y-4 pb-3">
-                  {/* Status badges */}
-                  <div className="flex flex-wrap items-center gap-2">
-                    {!acc.enabled ? (
-                      <Badge variant="secondary" className="gap-1">
-                        <WifiOff className="size-3" /> 已停用
-                      </Badge>
-                    ) : acc.ws_connected ? (
-                      <Badge
-                        variant="outline"
-                        className="gap-1 border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-                      >
-                        <Wifi className="size-3" /> WS 在线
-                      </Badge>
-                    ) : (
-                      <Badge
-                        variant="outline"
-                        className="gap-1 border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-400"
-                      >
-                        <WifiOff className="size-3" /> 等待连接
-                      </Badge>
-                    )}
-
-                    <Badge variant="outline" className={cBadge.className}>
-                      {cBadge.label}
-                    </Badge>
-                  </div>
-
-                  {acc.last_error && (
-                    <Alert variant="destructive" className="py-2">
-                      <AlertCircle className="size-4" />
-                      <AlertDescription className="text-xs break-all">
-                        {acc.last_error}
-                      </AlertDescription>
-                    </Alert>
-                  )}
-
-                  {/* History & Incremental Sync Panel */}
-                  <div className="space-y-2.5 rounded-lg border bg-muted/30 p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="text-xs font-semibold">商品 / 订单 / 聊天同步</div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {hSync?.last_sync_at || hSync?.last_full_sync_at
-                            ? `上次同步：${formatDateTime(hSync.last_sync_at || hSync.last_full_sync_at)}`
-                            : '历史数据只导入记录，不会触发自动发货'}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={
-                            syncRunning || startingSyncId === acc.id || !acc.enabled || cBadge.bad
-                          }
-                          onClick={() => void handleStartSync(acc, 'incremental')}
-                        >
-                          <RefreshCw className="size-3" />
-                          增量同步
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={
-                            syncRunning || startingSyncId === acc.id || !acc.enabled || cBadge.bad
-                          }
-                          onClick={() => void handleStartSync(acc, 'full')}
-                        >
-                          {syncRunning || startingSyncId === acc.id ? (
-                            <Loader2 className="size-3 animate-spin" />
-                          ) : (
-                            <Download className="size-3" />
-                          )}
-                          全量导入
-                        </Button>
-                      </div>
-                    </div>
-
-                    {(syncRunning || hSync?.error || hSync?.status === 'success') && (
-                      <div className="space-y-1.5 pt-1">
-                        {syncRunning && (
-                          <>
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="text-muted-foreground">
-                                {hSync?.message || '正在同步历史商品、订单与会话…'}
-                              </span>
-                              <span className="font-medium tabular-nums">{syncPercent}%</span>
-                            </div>
-                            <Progress value={syncPercent} className="h-1.5" />
-                          </>
-                        )}
-                        {hSync?.error && (
-                          <p className="text-[11px] text-destructive">{hSync.error}</p>
-                        )}
-                        {!syncRunning && hSync?.status === 'success' && (
-                          <div className="flex items-center justify-between text-[11px] text-emerald-700 dark:text-emerald-400">
-                            <span>
-                              同步完成
-                              {hSync.counts?.items_synced !== undefined
-                                ? ` · 商品 ${hSync.counts.items_synced}`
-                                : ''}
-                              {hSync.counts?.fetched !== undefined
-                                ? ` · 订单 ${hSync.counts.fetched}`
-                                : ''}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => navigate(`/items?account_id=${acc.id}`)}
-                              className="inline-flex items-center gap-1 text-primary hover:underline cursor-pointer"
-                            >
-                              <ShoppingBag className="size-3" />
-                              去绑定商品
                             </button>
-                          </div>
+                          </>
+                        )}
+                        <StatusBadge
+                          tone={accToneMeta.tone}
+                          label={statusLabel}
+                          dot={accToneMeta.dot}
+                          pulse={accToneMeta.pulse}
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                        <CopyableText
+                          value={acc.account_id}
+                          label="闲鱼账号ID"
+                          truncateMaxWidth="max-w-[140px]"
+                          className="text-xs text-muted-foreground"
+                        />
+                        <span>·</span>
+                        <span>{sellerTypeLabel(acc.seller_type)}</span>
+                        {(acc.last_keepalive_at || acc.last_seen_at) && (
+                          <RelativeTimeTicker
+                            value={acc.last_keepalive_at || acc.last_seen_at}
+                            prefix="· "
+                          />
                         )}
                       </div>
-                    )}
+
+                      <div className="pt-0.5 flex flex-wrap items-center gap-1.5">
+                        {hasBrowserProfile ? (
+                          <StatusBadge
+                            tone="success"
+                            icon={<Globe className="size-3" />}
+                            label="长效浏览器托管已就绪"
+                            title="已保存 30 天持久化浏览器环境，支持自动无感续期"
+                          />
+                        ) : (
+                          <StatusBadge
+                            tone="neutral"
+                            icon={<Globe className="size-3" />}
+                            label="尚未建立浏览器托管"
+                            title="建议通过「长效托管登录 / 过滑块」完成一次登录，避免 24 小时过期掉线"
+                          />
+                        )}
+                      </div>
+                    </div>
                   </div>
 
-                  <Separator />
-
-                  {/* Per-account automation switches */}
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                    {ACCOUNT_SWITCHES.map((sw) => (
+                  {/* Middle: Inline Capability Toggles */}
+                  <div className="flex flex-wrap items-center gap-2 xl:flex-1 xl:justify-center">
+                    {INLINE_CAPABILITY_SWITCHES.map((sw) => (
                       <div
                         key={sw.key}
-                        className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2"
                         title={sw.hint}
+                        className="inline-flex min-h-9 items-center gap-2 rounded-md border border-border/70 bg-muted/20 px-2.5 py-1"
                       >
-                        <span className="text-xs font-medium truncate">{sw.label}</span>
+                        <span className="text-xs font-medium text-foreground whitespace-nowrap">
+                          {sw.label}
+                        </span>
                         <Switch
                           checked={Boolean(acc[sw.key])}
-                          disabled={patchMutation.isPending}
+                          disabled={
+                            isLocked(`acc:switch:${acc.id}:${sw.key}`) ||
+                            isLocked(`acc:del:${acc.id}`)
+                          }
                           onCheckedChange={(checked) =>
-                            patchMutation.mutate({ id: acc.id, patch: { [sw.key]: checked } })
+                            handleToggleAccountSwitch(acc.id, sw.key, checked)
                           }
                           aria-label={`${acc.nickname || acc.account_id} ${sw.label}`}
                         />
                       </div>
                     ))}
                   </div>
-                </CardContent>
 
-                <CardFooter className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  {/* Right: Concise Actions */}
+                  <div className="flex flex-wrap items-center gap-1.5 xl:justify-end">
+                    {!acc.enabled ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        className="h-8 px-2.5 text-xs"
+                        disabled={isLocked(`acc:switch:${acc.id}:enabled`)}
+                        onClick={() => handleToggleAccountSwitch(acc.id, 'enabled', true)}
+                      >
+                        {isLocked(`acc:switch:${acc.id}:enabled`) && (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        )}
+                        启用账号
+                      </Button>
+                    ) : (expired || riskBlocked) ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        className="h-8 px-2.5 text-xs"
+                        onClick={() => setQrOpen(true)}
+                      >
+                        <QrCode className="size-3.5" />
+                        扫码恢复
+                      </Button>
+                    ) : null}
+
+                    <span
+                      title={
+                        browserAvailable
+                          ? '打开容器内托管浏览器，完成扫码或滑块验证以保存 30 天长效会话'
+                          : browserUnavailableTip
+                      }
+                      className="inline-flex"
+                    >
+                      <Button
+                        type="button"
+                        variant={hasBrowserProfile ? 'outline' : 'secondary'}
+                        size="sm"
+                        className="h-8 px-2.5 text-xs"
+                        disabled={!browserAvailable}
+                        onClick={() => setBrowserDialogTarget(acc)}
+                      >
+                        <Globe className="size-3.5" />
+                        长效托管登录 / 过滑块
+                      </Button>
+                    </span>
+
+                    <span
+                      title={
+                        browserAvailable
+                          ? '使用容器托管浏览器无感续期并轮换最新登录凭证'
+                          : browserUnavailableTip
+                      }
+                      className="inline-flex"
+                    >
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-8 px-2.5 text-xs"
+                        disabled={
+                          !browserAvailable ||
+                          browserRefreshId === acc.id ||
+                          isLocked(`acc:browser-refresh:${acc.id}`)
+                        }
+                        onClick={() => void handleBrowserRefresh(acc)}
+                      >
+                        {browserRefreshId === acc.id ||
+                        isLocked(`acc:browser-refresh:${acc.id}`) ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="size-3.5" />
+                        )}
+                        浏览器续期
+                      </Button>
+                    </span>
+
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
-                      disabled={verifyingId === acc.id}
+                      className="h-8 px-2.5 text-xs"
+                      disabled={verifyingId === acc.id || isLocked(`acc:verify:${acc.id}`)}
                       onClick={() => void handleVerify(acc)}
                     >
-                      {verifyingId === acc.id ? (
+                      {verifyingId === acc.id || isLocked(`acc:verify:${acc.id}`) ? (
                         <Loader2 className="size-3.5 animate-spin" />
                       ) : (
                         <ShieldCheck className="size-3.5" />
                       )}
-                      校验状态
+                      检测状态
                     </Button>
+
                     <Button
                       type="button"
-                      variant={cBadge.bad ? 'default' : 'outline'}
+                      variant="outline"
                       size="sm"
-                      onClick={() => setQrOpen(true)}
+                      className="h-8 px-2.5 text-xs"
+                      disabled={isLocked(`acc:relogin:${acc.id}`)}
+                      onClick={() => void handleOpenRelogin(acc)}
                     >
-                      <QrCode className="size-3.5" />
-                      重新扫码
+                      {isLocked(`acc:relogin:${acc.id}`) ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Smartphone className="size-3.5" />
+                      )}
+                      远程重登链接
                     </Button>
+
                     <Button
                       type="button"
-                      variant="ghost"
+                      variant="outline"
                       size="sm"
-                      onClick={() => {
-                        setReplaceTarget(acc)
-                        setReplaceNickname(acc.nickname || '')
-                        setReplaceCookie('')
-                      }}
+                      className="h-8 px-2.5 text-xs"
+                      disabled={
+                        syncRunning ||
+                        startingSyncId === acc.id ||
+                        isLocked(`acc:sync:${acc.id}`) ||
+                        !acc.enabled ||
+                        expired
+                      }
+                      onClick={() => void handleStartSync(acc, 'full')}
                     >
-                      <KeyRound className="size-3.5" />
-                      换 Cookie
+                      {syncRunning ||
+                      startingSyncId === acc.id ||
+                      isLocked(`acc:sync:${acc.id}`) ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Download className="size-3.5" />
+                      )}
+                      同步历史
                     </Button>
+
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          className="size-8"
+                          aria-label={`${acc.nickname || acc.account_id} 更多操作`}
+                        >
+                          <MoreHorizontal className="size-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="w-52">
+                        <DropdownMenuLabel className="text-xs">账号操作</DropdownMenuLabel>
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setEditingNickId(acc.id)
+                            setEditingNickVal(acc.nickname || '')
+                          }}
+                        >
+                          <Edit3 className="size-3.5" />
+                          修改备注名称
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={
+                            keepaliveId === acc.id || isLocked(`acc:keepalive:${acc.id}`)
+                          }
+                          onClick={() => void handleKeepalive(acc)}
+                        >
+                          <HeartPulse className="size-3.5" />
+                          立即续期保活
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => setQrOpen(true)}>
+                          <QrCode className="size-3.5" />
+                          重新扫码登录
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={
+                            syncRunning ||
+                            startingSyncId === acc.id ||
+                            isLocked(`acc:sync:${acc.id}`) ||
+                            !acc.enabled ||
+                            expired
+                          }
+                          onClick={() => void handleStartSync(acc, 'incremental')}
+                        >
+                          <RefreshCw className="size-3.5" />
+                          快速刷新最新商品与消息
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setReplaceTarget(acc)
+                            setReplaceNickname(acc.nickname || '')
+                            setReplaceCookie('')
+                          }}
+                        >
+                          <KeyRound className="size-3.5" />
+                          手动替换 Cookie
+                        </DropdownMenuItem>
+
+                        <DropdownMenuSeparator />
+                        <DropdownMenuCheckboxItem
+                          checked={Boolean(acc.auto_relist)}
+                          disabled={isLocked(`acc:switch:${acc.id}:auto_relist`)}
+                          onCheckedChange={(checked) =>
+                            handleToggleAccountSwitch(acc.id, 'auto_relist', Boolean(checked))
+                          }
+                        >
+                          售出后自动补上架
+                        </DropdownMenuCheckboxItem>
+                        <DropdownMenuCheckboxItem
+                          checked={Boolean(acc.enabled)}
+                          disabled={isLocked(`acc:switch:${acc.id}:enabled`)}
+                          onCheckedChange={(checked) =>
+                            handleToggleAccountSwitch(acc.id, 'enabled', Boolean(checked))
+                          }
+                        >
+                          启用后台连接
+                        </DropdownMenuCheckboxItem>
+
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          variant="destructive"
+                          disabled={isLocked(`acc:del:${acc.id}`)}
+                          onClick={() => setDeleteTarget(acc)}
+                        >
+                          <Trash2 className="size-3.5" />
+                          移除账号
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
                   </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    className="text-destructive hover:text-destructive"
-                    onClick={() => setDeleteTarget(acc)}
-                    title="删除账号"
-                  >
-                    <Trash2 className="size-4" />
-                  </Button>
-                </CardFooter>
-              </Card>
+                </div>
+
+                {/* Subtle Conditional Footer Strip for Sync Progress or Error */}
+                {hasFooterInfo && (
+                  <div className="space-y-1.5 border-t border-border/60 bg-muted/20 px-4 py-2.5 text-xs">
+                    {(acc.keepalive_error || acc.last_error) && (
+                      <div className="flex items-start gap-1.5 text-destructive break-all">
+                        <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                        <span>{acc.keepalive_error || acc.last_error}</span>
+                      </div>
+                    )}
+
+                    {syncRunning && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-muted-foreground">
+                            {hSync?.message || '正在同步闲鱼商品、历史订单与聊天记录…'}
+                          </span>
+                          <span className="font-medium tabular-nums">{syncPercent}%</span>
+                        </div>
+                        <Progress value={syncPercent} className="h-1.5" />
+                      </div>
+                    )}
+
+                    {hSync?.error && (
+                      <p className="break-all text-[11px] text-destructive">{hSync.error}</p>
+                    )}
+
+                    {!syncRunning && hSync?.status === 'success' && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+                        <span>
+                          最近同步完成
+                          {hSync.counts?.items_synced !== undefined
+                            ? ` · 商品 ${hSync.counts.items_synced} 件`
+                            : ''}
+                          {hSync.counts?.fetched !== undefined
+                            ? ` · 订单 ${hSync.counts.fetched} 笔`
+                            : ''}
+                          {(hSync.last_sync_at || hSync.last_full_sync_at) &&
+                            ` · ${formatDateTime(hSync.last_sync_at || hSync.last_full_sync_at)}`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/items?account_id=${acc.id}`)}
+                          className="font-medium text-foreground hover:underline cursor-pointer"
+                        >
+                          管理该账号商品
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             )
           })}
         </div>
       )}
+
+      {/* Quiet Collapsible Advanced CookieCloud / Manual Cookie Access */}
+      <div className="rounded-lg border border-border bg-card">
+        <button
+          type="button"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((v) => !v)}
+          className="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-muted/30 transition-colors cursor-pointer rounded-lg"
+        >
+          <span className="text-xs font-medium text-muted-foreground">
+            高级接入方式 (CookieCloud / 手动 Cookie)
+          </span>
+          {advancedOpen ? (
+            <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+          )}
+        </button>
+
+        {advancedOpen && (
+          <div className="space-y-3 border-t border-border/60 px-4 py-3.5">
+            <p className="text-xs text-muted-foreground">
+              日常推荐使用右上角「扫码添加账号」。如需通过浏览器 CookieCloud 扩展同步登录态或手动导入抓包 Cookie，可使用以下工具：
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-9 text-xs"
+                onClick={() => {
+                  setCcPullResult(null)
+                  setCookieCloudOpen(true)
+                }}
+              >
+                <Cloud className="size-3.5" />
+                CookieCloud 浏览器同步
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-9 text-xs"
+                onClick={() => setPasteOpen(true)}
+              >
+                <Plus className="size-3.5" />
+                手动粘贴 Cookie 添加账号
+              </Button>
+              {accounts.map((acc) => (
+                <Button
+                  key={acc.id}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="min-h-9 text-xs"
+                  onClick={() => {
+                    setReplaceTarget(acc)
+                    setReplaceNickname(acc.nickname || '')
+                    setReplaceCookie('')
+                  }}
+                >
+                  <KeyRound className="size-3.5" />
+                  替换「{acc.nickname || acc.account_id}」Cookie
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* QR Login Dialog */}
       <QrLoginDialog
@@ -609,6 +1110,25 @@ export function AccountsPage() {
         onSuccess={(msg) => {
           toast.success(msg)
           void qc.invalidateQueries({ queryKey: ['accounts'] })
+          void qc.invalidateQueries({ queryKey: ['dashboard'] })
+        }}
+      />
+
+      {/* Persistent Chromium Browser Keeper Dialog */}
+      <BrowserKeeperDialog
+        open={Boolean(browserDialogTarget)}
+        account={browserDialogTarget}
+        onOpenChange={(open) => {
+          if (!open) {
+            setBrowserDialogTarget(null)
+            void qc.invalidateQueries({ queryKey: ['browser-keeper-status'] })
+          }
+        }}
+        onSuccess={(msg) => {
+          toast.success(msg)
+          void qc.invalidateQueries({ queryKey: ['accounts'] })
+          void qc.invalidateQueries({ queryKey: ['browser-keeper-status'] })
+          void qc.invalidateQueries({ queryKey: ['dashboard'] })
         }}
       />
 
@@ -616,26 +1136,28 @@ export function AccountsPage() {
       <Dialog open={pasteOpen} onOpenChange={setPasteOpen}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>粘贴 Cookie 添加闲鱼账号</DialogTitle>
+            <DialogTitle>手动粘贴 Cookie 添加账号</DialogTitle>
             <DialogDescription>
-              从浏览器开发者工具复制 goofish.com 请求头里的完整 Cookie 字符串。
+              粘贴浏览器开发者工具中 goofish.com 请求头的完整 Cookie 字符串。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-1">
             <div className="space-y-1.5">
-              <Label htmlFor="new-acc-nick">账号备注名（选填）</Label>
+              <Label htmlFor="new-acc-nick">备注名称（选填）</Label>
               <Input
                 id="new-acc-nick"
-                placeholder="例如：主号-数码虚拟店"
+                placeholder="例如：主号-数字商品店"
                 value={newNickname}
                 onChange={(e) => setNewNickname(e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="new-acc-cookie">完整 Cookie *</Label>
+              <Label htmlFor="new-acc-cookie">完整 Cookie 字符串 *</Label>
               <Textarea
                 id="new-acc-cookie"
                 rows={5}
+                spellCheck={false}
+                autoComplete="off"
                 className="font-mono text-xs"
                 placeholder="unb=221...; cookie2=...; _m_h5_tk=...; _tb_token_=..."
                 value={newCookie}
@@ -644,17 +1166,26 @@ export function AccountsPage() {
             </div>
           </div>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setPasteOpen(false)}>
-              取消
-            </Button>
             <Button
               type="button"
-              disabled={!newCookie.trim() || createMutation.isPending}
-              onClick={() => createMutation.mutate()}
+              variant="outline"
+              className="min-h-9"
+              onClick={() => setPasteOpen(false)}
             >
-              {createMutation.isPending && <Loader2 className="size-4 animate-spin" />}
-              保存账号
+              取消
             </Button>
+            <ActionLockButton
+              lockKey="acc:create"
+              className="min-h-9"
+              externalLoading={createMutation.isPending}
+              loadingText="正在保存…"
+              disabled={!newCookie.trim()}
+              onAction={() =>
+                runLocked('acc:create', () => createMutation.mutateAsync())
+              }
+            >
+              保存账号
+            </ActionLockButton>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -664,15 +1195,15 @@ export function AccountsPage() {
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>
-              更新 Cookie：{replaceTarget?.nickname || replaceTarget?.account_id}
+              替换 Cookie：{replaceTarget?.nickname || replaceTarget?.account_id}
             </DialogTitle>
             <DialogDescription>
-              Cookie 过期或风控恢复后，粘贴最新 Cookie 覆盖并自动重连。
+              粘贴最新的 goofish.com Cookie 覆盖原凭证并自动重连。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-1">
             <div className="space-y-1.5">
-              <Label htmlFor="rep-nick">备注昵称</Label>
+              <Label htmlFor="rep-nick">备注名称</Label>
               <Input
                 id="rep-nick"
                 value={replaceNickname}
@@ -684,6 +1215,8 @@ export function AccountsPage() {
               <Textarea
                 id="rep-cookie"
                 rows={5}
+                spellCheck={false}
+                autoComplete="off"
                 className="font-mono text-xs"
                 placeholder="unb=...; cookie2=...; _m_h5_tk=..."
                 value={replaceCookie}
@@ -692,16 +1225,322 @@ export function AccountsPage() {
             </div>
           </div>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setReplaceTarget(null)}>
-              取消
-            </Button>
             <Button
               type="button"
-              disabled={!replaceCookie.trim() || replaceCookieMutation.isPending}
-              onClick={() => replaceCookieMutation.mutate()}
+              variant="outline"
+              className="min-h-9"
+              onClick={() => setReplaceTarget(null)}
             >
-              {replaceCookieMutation.isPending && <Loader2 className="size-4 animate-spin" />}
+              取消
+            </Button>
+            <ActionLockButton
+              lockKey={`acc:replace:${replaceTarget?.id ?? 'none'}`}
+              className="min-h-9"
+              externalLoading={replaceCookieMutation.isPending}
+              loadingText="正在替换…"
+              disabled={!replaceCookie.trim() || !replaceTarget}
+              onAction={() => {
+                if (!replaceTarget) return
+                return runLocked(`acc:replace:${replaceTarget.id}`, () =>
+                  replaceCookieMutation.mutateAsync()
+                )
+              }}
+            >
               确认替换
+            </ActionLockButton>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Mobile PC-Free Relogin Link Dialog */}
+      <Dialog
+        open={Boolean(reloginTarget)}
+        onOpenChange={(o) => {
+          if (!o) {
+            setReloginTarget(null)
+            setReloginData(null)
+            setReloginError('')
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              远程重登链接：{reloginTarget?.nickname || reloginTarget?.account_id}
+            </DialogTitle>
+            <DialogDescription>
+              将下方一次性链接发送到手机打开（或使用手机扫码），无需登录后台即可直接唤起闲鱼 App 恢复连接。
+            </DialogDescription>
+          </DialogHeader>
+
+          {reloginLoading ? (
+            <div className="flex flex-col items-center gap-2 py-8 text-xs text-muted-foreground">
+              <Loader2 className="size-6 animate-spin text-foreground" />
+              正在生成一次性安全链接…
+            </div>
+          ) : reloginError ? (
+            <Alert variant="destructive">
+              <AlertCircle className="size-4" />
+              <AlertDescription className="text-xs">{reloginError}</AlertDescription>
+            </Alert>
+          ) : (
+            <div className="space-y-4">
+              {reloginQrSvg && (
+                <div className="mx-auto flex size-48 items-center justify-center rounded-lg border border-border bg-white p-2.5">
+                  <svg
+                    viewBox={reloginQrSvg.viewBox}
+                    className="size-full"
+                    shapeRendering="crispEdges"
+                    role="img"
+                    aria-label="远程重登链接二维码"
+                  >
+                    <rect width="100%" height="100%" fill="#ffffff" />
+                    <path d={reloginQrSvg.d} fill="#111827" />
+                  </svg>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <Input
+                  readOnly
+                  aria-label="远程重登专属链接"
+                  value={reloginUrl}
+                  className="h-9 font-mono text-xs"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="min-h-9 shrink-0"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(reloginUrl)
+                    if (ok) {
+                      setReloginCopied(true)
+                      toast.success('重登链接已复制')
+                      window.setTimeout(() => setReloginCopied(false), 1800)
+                    }
+                  }}
+                >
+                  {reloginCopied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                  {reloginCopied ? '已复制' : '复制链接'}
+                </Button>
+              </div>
+
+              <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs space-y-1 text-muted-foreground">
+                {reloginData?.expires_at && (
+                  <div>
+                    有效期至：
+                    <span className="font-medium text-foreground tabular-nums">
+                      {formatDateTime(reloginData.expires_at)}
+                    </span>
+                    （单次有效，完成后自动失效）
+                  </div>
+                )}
+                <div>
+                  启用消息通知后，当账号登录过期时系统会自动推送此远程重登链接。
+                </div>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter className="flex items-center justify-between sm:justify-between">
+            {reloginUrl ? (
+              <Button asChild type="button" variant="ghost" className="min-h-9">
+                <a href={reloginUrl} target="_blank" rel="noreferrer">
+                  <ExternalLink className="size-3.5" />
+                  预览重登页
+                </a>
+              </Button>
+            ) : (
+              <span />
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              className="min-h-9"
+              onClick={() => setReloginTarget(null)}
+            >
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* CookieCloud Quick Sync Dialog */}
+      <Dialog open={cookieCloudOpen} onOpenChange={setCookieCloudOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>CookieCloud 浏览器凭证同步</DialogTitle>
+            <DialogDescription>
+              配合桌面浏览器 CookieCloud 扩展加密同步闲鱼登录态与风控验证凭证。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <ActionLockButton
+                lockKey="acc:cc:gen"
+                size="sm"
+                className="min-h-9"
+                externalLoading={ccGenMutation.isPending}
+                loadingText="生成中…"
+                onAction={() =>
+                  runLocked('acc:cc:gen', () => ccGenMutation.mutateAsync())
+                }
+              >
+                <Wand2 className="size-3.5" />
+                生成本地接收凭据
+              </ActionLockButton>
+              <ActionLockButton
+                lockKey="acc:cc:pull"
+                variant="outline"
+                size="sm"
+                className="min-h-9"
+                externalLoading={ccPullMutation.isPending}
+                loadingText="同步中…"
+                onAction={() =>
+                  runLocked('acc:cc:pull', () => ccPullMutation.mutateAsync())
+                }
+              >
+                <RefreshCw className="size-3.5" />
+                立即拉取同步
+              </ActionLockButton>
+            </div>
+
+            <div className="space-y-2.5 rounded-lg border border-border bg-muted/25 p-3 text-xs">
+              <div className="space-y-1">
+                <Label htmlFor="acc-cc-push-url" className="text-[11px] text-muted-foreground">
+                  本地接收端服务器地址
+                </Label>
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    id="acc-cc-push-url"
+                    readOnly
+                    value={
+                      ccCreds?.push_server_url ||
+                      `${typeof window !== 'undefined' ? window.location.origin : ''}/api/public/cookiecloud`
+                    }
+                    className="h-8 font-mono text-xs"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon-sm"
+                    aria-label="复制接收端服务器地址"
+                    onClick={async () => {
+                      const val =
+                        ccCreds?.push_server_url ||
+                        `${typeof window !== 'undefined' ? window.location.origin : ''}/api/public/cookiecloud`
+                      if (await copyToClipboard(val)) toast.success('服务器地址已复制')
+                    }}
+                  >
+                    <Copy className="size-3.5" />
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="acc-cc-uuid" className="text-[11px] text-muted-foreground">
+                    UUID
+                  </Label>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      id="acc-cc-uuid"
+                      spellCheck={false}
+                      autoComplete="off"
+                      value={ccUuid}
+                      onChange={(e) => setCcUuid(e.target.value)}
+                      placeholder="UUID"
+                      className="h-8 font-mono text-xs"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="icon-sm"
+                      aria-label="复制 CookieCloud UUID"
+                      disabled={!ccUuid.trim()}
+                      onClick={async () => {
+                        if (await copyToClipboard(ccUuid.trim())) toast.success('UUID 已复制')
+                      }}
+                    >
+                      <Copy className="size-3.5" />
+                    </Button>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="acc-cc-pwd" className="text-[11px] text-muted-foreground">
+                    端对端加密密码
+                  </Label>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      id="acc-cc-pwd"
+                      type={ccCreds ? 'text' : 'password'}
+                      spellCheck={false}
+                      autoComplete="off"
+                      value={ccPassword}
+                      onChange={(e) => setCcPassword(e.target.value)}
+                      placeholder={
+                        settingsQuery.data?.cookiecloud_password_set
+                          ? '•••••••• 已保存，留空沿用'
+                          : '端对端加密密码'
+                      }
+                      className="h-8 font-mono text-xs"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="icon-sm"
+                      aria-label="复制端对端加密密码"
+                      disabled={!ccPassword.trim()}
+                      onClick={async () => {
+                        if (await copyToClipboard(ccPassword.trim()))
+                          toast.success('端对端加密密码已复制')
+                      }}
+                    >
+                      <Copy className="size-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="acc-cc-url" className="text-xs">
+                外部 CookieCloud URL（选填，留空则从本地接收端读取）
+              </Label>
+              <Input
+                id="acc-cc-url"
+                spellCheck={false}
+                autoComplete="off"
+                placeholder="https://cookiecloud.example.com"
+                value={ccUrl}
+                onChange={(e) => setCcUrl(e.target.value)}
+              />
+            </div>
+
+            {ccPullResult && (
+              <Alert>
+                <Cloud className="size-4" />
+                <AlertDescription className="text-xs space-y-1">
+                  <div className="font-medium text-foreground">{ccPullResult.message}</div>
+                  <div className="text-muted-foreground">
+                    账号：{ccPullResult.nickname || ccPullResult.account_id} · 合并{' '}
+                    {ccPullResult.cookies_merged} 条 Cookie
+                    {ccPullResult.has_x5sec ? ' · 含验证凭证' : ''}
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              className="min-h-9"
+              onClick={() => setCookieCloudOpen(false)}
+            >
+              关闭
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -710,13 +1549,19 @@ export function AccountsPage() {
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         onOpenChange={(o) => !o && setDeleteTarget(null)}
-        title={`删除闲鱼账号「${deleteTarget?.nickname || deleteTarget?.account_id || ''}」？`}
-        description="将停止该账号的后台连接与自动任务，不会删除闲鱼平台上的真实宝贝。"
-        confirmLabel="确认删除"
+        title={`移除闲鱼账号「${deleteTarget?.nickname || deleteTarget?.account_id || ''}」？`}
+        description="仅解除本后台对该账号的连接与自动化任务，不会影响闲鱼平台上的商品与历史订单。"
+        confirmLabel="确认移除"
         variant="destructive"
-        loading={deleteMutation.isPending}
+        loading={
+          deleteMutation.isPending ||
+          (deleteTarget ? isLocked(`acc:del:${deleteTarget.id}`) : false)
+        }
         onConfirm={() => {
-          if (deleteTarget) deleteMutation.mutate(deleteTarget.id)
+          if (deleteTarget) {
+            const id = deleteTarget.id
+            void runLocked(`acc:del:${id}`, () => deleteMutation.mutateAsync(id))
+          }
         }}
       />
     </div>

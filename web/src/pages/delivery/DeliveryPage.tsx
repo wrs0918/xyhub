@@ -1,7 +1,5 @@
 import * as React from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { Activity, Database, Truck, Waypoints } from 'lucide-react'
-import { PageHeader } from '@/components/common/PageHeader'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { SuppliersTab, type CatalogItem } from './SuppliersTab'
 import { RulesTab, type RulePrefill } from './RulesTab'
@@ -9,15 +7,22 @@ import { StockTab } from './StockTab'
 import { WatchdogTab } from './WatchdogTab'
 import type { SupplierRecord } from '@/types/index'
 
-type DeliveryTabKey = 'suppliers' | 'rules' | 'stock' | 'watchdog'
+type DeliveryTabKey = 'rules' | 'stock' | 'suppliers' | 'watchdog'
 
-const VALID_TABS: DeliveryTabKey[] = ['suppliers', 'rules', 'stock', 'watchdog']
+const VALID_TABS: DeliveryTabKey[] = ['rules', 'stock', 'suppliers', 'watchdog']
+
+const TAB_ITEMS: Array<{ key: DeliveryTabKey; label: string }> = [
+  { key: 'rules', label: '发货规则' },
+  { key: 'stock', label: '卡密库存' },
+  { key: 'suppliers', label: '自动货源' },
+  { key: 'watchdog', label: '缺货保护' },
+]
 
 function normalizeTab(raw?: string | null): DeliveryTabKey {
   if (raw && (VALID_TABS as string[]).includes(raw)) {
     return raw as DeliveryTabKey
   }
-  return 'suppliers'
+  return 'rules'
 }
 
 export function DeliveryPage() {
@@ -51,35 +56,21 @@ export function DeliveryPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <PageHeader
-        title="货源与自动履约"
-        description="统一管理上游货源 API、自动发货规则、本地卡密库及上游库存与成本倒挂巡检。"
-      />
+    <div className="space-y-4">
+      <h1 className="sr-only">自动发货</h1>
 
       <Tabs value={activeTab} onValueChange={handleTabChange} className="space-y-4">
-        <TabsList className="grid w-full max-w-xl grid-cols-4">
-          <TabsTrigger value="suppliers" className="gap-1.5">
-            <Waypoints className="size-3.5" />
-            <span>货源</span>
-          </TabsTrigger>
-          <TabsTrigger value="rules" className="gap-1.5">
-            <Truck className="size-3.5" />
-            <span>发货规则</span>
-          </TabsTrigger>
-          <TabsTrigger value="stock" className="gap-1.5">
-            <Database className="size-3.5" />
-            <span>卡密库存</span>
-          </TabsTrigger>
-          <TabsTrigger value="watchdog" className="gap-1.5">
-            <Activity className="size-3.5" />
-            <span>上游巡检</span>
-          </TabsTrigger>
+        <TabsList className="flex h-auto min-h-10 w-full flex-wrap items-center justify-start gap-6 rounded-none border-b border-border bg-transparent p-0">
+          {TAB_ITEMS.map((item) => (
+            <TabsTrigger
+              key={item.key}
+              value={item.key}
+              className="relative -mb-px min-h-10 rounded-none border-0 border-b-2 border-transparent px-0.5 py-2.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:font-semibold data-[state=active]:text-primary data-[state=active]:shadow-none dark:data-[state=active]:border-blue-400 dark:data-[state=active]:text-blue-300"
+            >
+              {item.label}
+            </TabsTrigger>
+          ))}
         </TabsList>
-
-        <TabsContent value="suppliers">
-          <SuppliersTab onQuickCreateRule={handleQuickCreateRule} />
-        </TabsContent>
 
         <TabsContent value="rules">
           <RulesTab
@@ -91,6 +82,10 @@ export function DeliveryPage() {
 
         <TabsContent value="stock">
           <StockTab initialProductId={stockProductId} />
+        </TabsContent>
+
+        <TabsContent value="suppliers">
+          <SuppliersTab onQuickCreateRule={handleQuickCreateRule} />
         </TabsContent>
 
         <TabsContent value="watchdog">

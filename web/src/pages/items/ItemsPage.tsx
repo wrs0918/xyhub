@@ -2,45 +2,48 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowUpDown,
   ArrowUpFromLine,
   ChevronLeft,
   ChevronRight,
-  Edit3,
   Eye,
   Heart,
   Image as ImageIcon,
   Link2,
+  Loader2,
   MoreHorizontal,
   Plus,
   RefreshCw,
   Search,
+  Shield,
   ShoppingBag,
-  Sparkles,
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
+import { getShelfStatusToneMeta } from '@/lib/status-tokens'
 import {
   cn,
   errorMessage,
   formatPrice,
-  formatRelativeTime,
   resolveMediaUrl,
 } from '@/lib/utils'
-import type { ItemEditResponse, XianyuItem } from '@/types/index'
-import { PageHeader } from '@/components/common/PageHeader'
+import type { DeliveryMode, ItemEditResponse, XianyuItem } from '@/types/index'
+import { SectionSubNav } from '@/components/common/SectionSubNav'
 import { EmptyState } from '@/components/common/EmptyState'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
+import { CopyableText } from '@/components/common/CopyableText'
 import { ImageLightbox } from '@/components/common/ImageLightbox'
+import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
+import { StatusBadge } from '@/components/common/StatusBadge'
 import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Switch } from '@/components/ui/switch'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   Select,
   SelectContent,
@@ -80,28 +83,31 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Skeleton } from '@/components/ui/skeleton'
+import { ExposurePanel } from './ExposurePanel'
 
 type StatusFilter = 'all' | 'online' | 'auditing' | 'offline' | 'sold'
 
-const STATUS_BADGE: Record<
-  string,
-  { label: string; variant: 'success' | 'warning' | 'secondary' | 'info' | 'outline' }
-> = {
-  online: { label: '在售', variant: 'success' },
-  auditing: { label: '审核中', variant: 'warning' },
-  offline: { label: '已下架', variant: 'secondary' },
-  sold: { label: '已售出', variant: 'info' },
+const DELIVERY_MODE_LABEL: Record<DeliveryMode | string, string> = {
+  text: '固定内容（网盘/教程）',
+  stock: '一单一码卡密',
+  supplier: '上游货源代发',
+  webhook: '自定义 Webhook',
 }
 
 export function ItemsPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const [searchParams] = useSearchParams()
+  const { isLocked, runLocked } = useActionLock()
+  const [searchParams, setSearchParams] = useSearchParams()
+
+  const isExposureView = searchParams.get('tab') === 'exposure'
 
   const [accountFilter, setAccountFilter] = useState<string>(
     searchParams.get('accountId') || 'all'
   )
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(
+    searchParams.get('unbound') === '1' ? 'online' : 'all'
+  )
   const [unboundOnly, setUnboundOnly] = useState<boolean>(
     searchParams.get('unbound') === '1'
   )
@@ -147,10 +153,38 @@ export function ItemsPage() {
         accountFilter !== 'all' ? { account_id: Number(accountFilter) } : {}
       ),
   })
+  const listingsCountQuery = useQuery({
+    queryKey: ['listings'],
+    queryFn: () => apiClient.listListings(),
+  })
+  const exposureQuery = useQuery({
+    queryKey: ['exposure-insights', accountFilter !== 'all' ? Number(accountFilter) : 'all'],
+    queryFn: () =>
+      apiClient.getExposureInsights(
+        accountFilter !== 'all' ? Number(accountFilter) : undefined
+      ),
+  })
 
   const accounts = accountsQuery.data ?? []
   const products = productsQuery.data ?? []
   const allItems = itemsQuery.data ?? []
+  const templateCount = useMemo(
+    () => (listingsCountQuery.data ?? []).filter((l) => !l.source_listing_id).length,
+    [listingsCountQuery.data]
+  )
+
+  const oosMap = useMemo(() => {
+    const map = new Map<string, { oos_protected?: boolean; pre_oos_price_cny?: number | null }>()
+    for (const ins of exposureQuery.data?.items ?? []) {
+      if (ins.oos_protected) {
+        map.set(`${ins.account_id}-${ins.item_id}`, {
+          oos_protected: ins.oos_protected,
+          pre_oos_price_cny: ins.pre_oos_price_cny,
+        })
+      }
+    }
+    return map
+  }, [exposureQuery.data?.items])
 
   const accountNameMap = useMemo(() => {
     const map = new Map<number, string>()
@@ -175,6 +209,13 @@ export function ItemsPage() {
     return counts
   }, [allItems])
 
+  const unboundOnlineCount = useMemo(
+    () => allItems.filter((i) => i.status === 'online' && !i.product_id).length,
+    [allItems]
+  )
+
+  const unpolishedCount = exposureQuery.data?.summary?.unpolished_online ?? 0
+
   const filteredItems = useMemo(() => {
     const kw = searchText.trim().toLowerCase()
     return allItems.filter((item) => {
@@ -190,31 +231,50 @@ export function ItemsPage() {
 
   const invalidateItems = () => {
     void queryClient.invalidateQueries({ queryKey: ['items'] })
+    void queryClient.invalidateQueries({ queryKey: ['exposure-insights'] })
     void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
   }
 
   const handleSyncItems = async () => {
+    if (syncingAccount || isLocked('items:sync')) return
     const targetIds =
       accountFilter !== 'all'
         ? [Number(accountFilter)]
         : accounts.filter((a) => a.enabled).map((a) => a.id)
     if (targetIds.length === 0) {
-      toast.info('暂无可用的在线闲鱼账号')
+      toast.info('暂无可用的在线闲鱼账号，请先前往「账号与设置」扫码绑定')
       return
     }
-    setSyncingAccount(true)
-    try {
-      let totalSynced = 0
-      for (const id of targetIds) {
-        const res = await apiClient.syncAccountItems(id, 'all')
-        totalSynced += res.synced ?? 0
+    await runLocked('items:sync', async () => {
+      setSyncingAccount(true)
+      try {
+        let totalSynced = 0
+        for (const id of targetIds) {
+          const res = await apiClient.syncAccountItems(id, 'all')
+          totalSynced += res.synced ?? 0
+        }
+        invalidateItems()
+        toast.success(`已同步 ${targetIds.length} 个账号，共拉取 ${totalSynced} 件商品`)
+      } catch (err) {
+        toast.error(errorMessage(err, '同步商品失败'))
+      } finally {
+        setSyncingAccount(false)
       }
-      invalidateItems()
-      toast.success(`已同步 ${targetIds.length} 个账号，共 ${totalSynced} 件商品`)
-    } catch (err) {
-      toast.error(errorMessage(err, '同步商品失败'))
-    } finally {
-      setSyncingAccount(false)
+    })
+  }
+
+  const handleToggleUnboundFilter = () => {
+    if (isExposureView) {
+      const nextParams = new URLSearchParams(searchParams)
+      nextParams.delete('tab')
+      setSearchParams(nextParams, { replace: true })
+    }
+    if (unboundOnly) {
+      setUnboundOnly(false)
+      setStatusFilter('all')
+    } else {
+      setStatusFilter('online')
+      setUnboundOnly(true)
     }
   }
 
@@ -222,7 +282,7 @@ export function ItemsPage() {
     mutationFn: (item: XianyuItem) => apiClient.shelveItem(item.item_id, item.account_id),
     onSuccess: (res) => {
       invalidateItems()
-      toast.success(res.message || '商品已上架')
+      toast.success(res.message || '商品已重新上架')
     },
     onError: (err) => toast.error(errorMessage(err, '上架失败')),
   })
@@ -240,7 +300,7 @@ export function ItemsPage() {
     mutationFn: (item: XianyuItem) => apiClient.polishItem(item.item_id, item.account_id),
     onSuccess: (res) => {
       invalidateItems()
-      toast.success(res.message || '擦亮成功')
+      toast.success(res.message || '擦亮成功，排名已刷新')
     },
     onError: (err) => toast.error(errorMessage(err, '擦亮失败')),
   })
@@ -263,10 +323,14 @@ export function ItemsPage() {
       item: XianyuItem
       productId: number | null
     }) => apiClient.bindItemProduct(item.item_id, productId, item.account_id),
-    onSuccess: () => {
+    onSuccess: (_, vars) => {
       setBindingItem(null)
       invalidateItems()
-      toast.success('发货规则绑定已更新')
+      toast.success(
+        vars.productId
+          ? '已绑定自动发货规则，买家付款后将自动发货'
+          : '已取消自动发货绑定（改为手动发货）'
+      )
     },
     onError: (err) => toast.error(errorMessage(err, '绑定发货规则失败')),
   })
@@ -290,16 +354,44 @@ export function ItemsPage() {
     onSuccess: (res, vars) => {
       if (vars.dryRun) {
         setDryRunPreview(res)
-        toast.info('已生成试运行修改预览')
+        toast.info('已生成修改预演对比，确认无误后点击保存即可')
       } else {
         setEditingItem(null)
         setDryRunPreview(null)
         invalidateItems()
-        toast.success(res.message || '商品修改已提交')
+        toast.success(res.message || '商品价格与描述已同步到闲鱼')
       }
     },
     onError: (err) => toast.error(errorMessage(err, '修改商品失败')),
   })
+
+  const handlePolishItem = (item: XianyuItem) => {
+    void runLocked(`polish:${item.item_id}`, () => polishMutation.mutateAsync(item))
+  }
+
+  const handleShelveItem = (item: XianyuItem) => {
+    void runLocked(`shelve:${item.item_id}`, () => shelveMutation.mutateAsync(item))
+  }
+
+  const handleUnshelveItem = (item: XianyuItem) => {
+    void runLocked(`unshelve:${item.item_id}`, () => unshelveMutation.mutateAsync(item))
+  }
+
+  const handleDeleteItem = (item: XianyuItem) => {
+    void runLocked(`delete:${item.item_id}`, () => deleteMutation.mutateAsync(item))
+  }
+
+  const handleBindItem = (item: XianyuItem, productId: number | null) => {
+    void runLocked(`bind:${item.item_id}`, () =>
+      bindMutation.mutateAsync({ item, productId })
+    )
+  }
+
+  const handleEditItem = (item: XianyuItem, dryRun: boolean) => {
+    void runLocked(`edit:${item.item_id}:${dryRun ? 'dry' : 'live'}`, () =>
+      editMutation.mutateAsync({ item, dryRun })
+    )
+  }
 
   const openEditSheet = (item: XianyuItem) => {
     setEditingItem(item)
@@ -312,7 +404,13 @@ export function ItemsPage() {
 
   const openBindDialog = (item: XianyuItem) => {
     setBindingItem(item)
-    setSelectedProductId(item.product_id ? String(item.product_id) : 'none')
+    if (item.product_id) {
+      setSelectedProductId(String(item.product_id))
+    } else if (products.length === 1) {
+      setSelectedProductId(String(products[0].id))
+    } else {
+      setSelectedProductId('none')
+    }
   }
 
   const ITEM_PAGE_SIZE = 20
@@ -338,159 +436,306 @@ export function ItemsPage() {
     [sortedItems, safePageIndex]
   )
 
+  const statusTabs = useMemo(() => {
+    const base: Array<{ key: StatusFilter; label: string; count: number }> = [
+      { key: 'all', label: '全部', count: statusCounts.all },
+      { key: 'online', label: '在售', count: statusCounts.online },
+      { key: 'auditing', label: '审核中', count: statusCounts.auditing },
+      { key: 'offline', label: '已下架', count: statusCounts.offline },
+    ]
+    if (statusCounts.sold > 0 || statusFilter === 'sold') {
+      base.push({ key: 'sold', label: '已售出', count: statusCounts.sold })
+    }
+    return base
+  }, [statusCounts, statusFilter])
+
   return (
-    <div className="space-y-5">
-      <PageHeader
-        title="在售商品管理"
-        description="统一管理各闲鱼账号在线/下架商品，支持试运行改价、擦亮与发货规则绑定"
-        badge={<Badge variant="secondary">共 {allItems.length} 件</Badge>}
+    <div className="space-y-4">
+      <h1 className="sr-only">{isExposureView ? '曝光擦亮' : '在售商品'}</h1>
+
+      {/* Single Clean Underline Hub Bar + Right Actions */}
+      <SectionSubNav
+        items={[
+          {
+            to: '/items',
+            label: '在售商品',
+            badge: allItems.length > 0 ? allItems.length : undefined,
+          },
+          {
+            to: '/items?tab=exposure',
+            label: '曝光擦亮',
+            badge: unpolishedCount > 0 ? unpolishedCount : undefined,
+          },
+          {
+            to: '/cards',
+            label: '商品模板',
+            badge: templateCount > 0 ? templateCount : undefined,
+          },
+        ]}
         actions={
           <>
             <Button
+              type="button"
               variant="outline"
               size="sm"
-              disabled={syncingAccount}
+              className="h-8 px-3 text-xs"
+              disabled={syncingAccount || isLocked('items:sync')}
               onClick={() => void handleSyncItems()}
             >
-              <RefreshCw className={cn('size-4', syncingAccount && 'animate-spin')} />
-              {syncingAccount ? '同步中…' : '同步闲鱼商品'}
+              <RefreshCw
+                className={cn(
+                  'size-3.5',
+                  (syncingAccount || isLocked('items:sync')) && 'animate-spin'
+                )}
+              />
+              {syncingAccount || isLocked('items:sync') ? '同步中…' : '同步商品'}
             </Button>
-            <Button size="sm" onClick={() => navigate('/publish')}>
-              <Plus className="size-4" />
-              发布新商品
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 px-3 text-xs font-medium"
+              onClick={() => navigate('/publish')}
+            >
+              <Plus className="size-3.5" />
+              发布商品
             </Button>
           </>
         }
       />
 
-      {/* Filter Toolbar */}
-      <div className="flex flex-col gap-3 rounded-xl border bg-card p-3.5 lg:flex-row lg:items-center lg:justify-between">
-        <Tabs
-          value={statusFilter}
-          onValueChange={(v) => setStatusFilter(v as StatusFilter)}
-        >
-          <TabsList>
-            <TabsTrigger value="all">全部 ({statusCounts.all})</TabsTrigger>
-            <TabsTrigger value="online">在售 ({statusCounts.online})</TabsTrigger>
-            <TabsTrigger value="auditing">审核中 ({statusCounts.auditing})</TabsTrigger>
-            <TabsTrigger value="offline">下架 ({statusCounts.offline})</TabsTrigger>
-            <TabsTrigger value="sold">已售 ({statusCounts.sold})</TabsTrigger>
-          </TabsList>
-        </Tabs>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <Select value={accountFilter} onValueChange={setAccountFilter}>
-            <SelectTrigger className="w-[170px] h-9">
-              <SelectValue placeholder="全部账号" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">全部闲鱼账号</SelectItem>
-              {accounts.map((acc) => (
-                <SelectItem key={acc.id} value={String(acc.id)}>
-                  {acc.nickname || acc.account_id}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          <div className="relative w-full sm:w-[220px]">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-              placeholder="搜索标题 / 商品 ID…"
-              className="pl-8 h-9"
-            />
-          </div>
-
-          <label className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer select-none">
-            <Switch checked={unboundOnly} onCheckedChange={setUnboundOnly} />
-            <span>仅看未绑定</span>
-          </label>
-        </div>
-      </div>
-
-      {/* Data Table */}
-      {itemsQuery.isLoading ? (
-        <div className="space-y-2">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <Skeleton key={i} className="h-16 w-full rounded-lg" />
-          ))}
-        </div>
-      ) : filteredItems.length === 0 ? (
-        <EmptyState
-          icon={ShoppingBag}
-          title="没有匹配的商品"
-          description="尝试调整筛选条件，或点击右上角「同步闲鱼商品」从线上拉取列表。"
-          action={
-            <Button variant="outline" size="sm" onClick={() => void handleSyncItems()}>
-              <RefreshCw className="size-4" />
-              立即同步商品
-            </Button>
-          }
+      {isExposureView ? (
+        <ExposurePanel
+          accountId={accountFilter !== 'all' ? Number(accountFilter) : undefined}
+          accountNameMap={accountNameMap}
         />
       ) : (
-        <div className="space-y-3">
-          <div className="rounded-xl border bg-card">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>封面</TableHead>
-                  <TableHead>商品信息</TableHead>
-                  <TableHead>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="-ml-2 h-8 px-2"
-                      onClick={() =>
-                        setPriceSort((prev) =>
-                          prev === null ? 'asc' : prev === 'asc' ? 'desc' : null
-                        )
-                      }
+        <>
+          {/* Slim 1-Line Warning Bar ONLY when unboundOnlineCount > 0 */}
+          {unboundOnlineCount > 0 && (
+            <div
+              role="region"
+              aria-label="未绑定自动发货提醒"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/90 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-950 shadow-2xs dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="size-3.5 shrink-0 text-amber-700 dark:text-amber-300" />
+                <span>
+                  <strong className="font-semibold">
+                    {unboundOnlineCount} 件在售商品未绑定自动发货
+                  </strong>
+                  <span className="hidden sm:inline text-amber-800/90 dark:text-amber-200/90">
+                    {' '}
+                    — 买家拍下需人工处理，点击规则列可快速完成绑定
+                  </span>
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0 border-amber-300/90 bg-white px-2.5 text-xs font-medium text-amber-950 shadow-2xs hover:bg-amber-100/60 hover:text-amber-950 dark:border-amber-400/35 dark:bg-amber-950/40 dark:text-amber-100 dark:hover:bg-amber-500/20"
+                onClick={handleToggleUnboundFilter}
+              >
+                {unboundOnly ? '显示全部商品' : '筛选未绑定'}
+              </Button>
+            </div>
+          )}
+
+          {/* Clean Single-Row Search & Status Filter Bar */}
+          <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+            <div
+              role="tablist"
+              aria-label="商品状态筛选"
+              className="inline-flex flex-wrap items-center gap-1 rounded-lg border bg-muted/40 p-1 text-xs w-fit"
+            >
+              {statusTabs.map((tab) => {
+                const active = statusFilter === tab.key
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setStatusFilter(tab.key)}
+                    className={cn(
+                      'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      active
+                        ? 'bg-card font-semibold text-primary shadow-2xs dark:bg-primary/20 dark:text-blue-200'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    <span>{tab.label}</span>
+                    <span
+                      className={cn(
+                        'font-mono text-[11px] tabular-nums',
+                        active
+                          ? 'text-primary dark:text-blue-200'
+                          : 'text-muted-foreground'
+                      )}
                     >
-                      价格
-                      <ArrowUpDown className="size-3.5" />
+                      {tab.count}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {accounts.length > 0 ? (
+                <Select value={accountFilter} onValueChange={setAccountFilter}>
+                  <SelectTrigger
+                    aria-label="按闲鱼账号筛选"
+                    className="h-9 w-full sm:w-[155px] text-xs"
+                  >
+                    <SelectValue placeholder="全部闲鱼账号" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">全部闲鱼账号</SelectItem>
+                    {accounts.map((acc) => (
+                      <SelectItem key={acc.id} value={String(acc.id)}>
+                        {acc.nickname || acc.account_id}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : null}
+
+              <div className="relative w-full sm:w-[220px]">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  aria-label="搜索商品标题或商品 ID"
+                  spellCheck={false}
+                  autoComplete="off"
+                  value={searchText}
+                  onChange={(e) => setSearchText(e.target.value)}
+                  placeholder="搜索商品标题或 ID…"
+                  className="h-9 pl-8 text-xs"
+                />
+              </div>
+
+              <label className="flex h-9 items-center gap-2 rounded-md border bg-card px-2.5 text-xs text-muted-foreground cursor-pointer select-none hover:text-foreground">
+                <Switch
+                  checked={unboundOnly}
+                  onCheckedChange={setUnboundOnly}
+                  aria-label="仅看未绑规则商品"
+                />
+                <span>仅未绑定</span>
+              </label>
+            </div>
+          </div>
+
+          <h2 className="sr-only">商品列表</h2>
+
+          {/* Loading / Empty / Responsive Mobile Cards + Desktop Table */}
+          {itemsQuery.isLoading ? (
+            <div className="space-y-2.5">
+              {Array.from({ length: 5 }).map((_, i) => (
+                <Skeleton key={i} className="h-20 w-full rounded-lg" />
+              ))}
+            </div>
+          ) : filteredItems.length === 0 ? (
+            <EmptyState
+              icon={ShoppingBag}
+              title={
+                allItems.length === 0
+                  ? '暂无已同步的闲鱼商品'
+                  : unboundOnly
+                    ? '当前没有未绑定自动发货的商品'
+                    : '未找到匹配筛选条件的商品'
+              }
+              description={
+                allItems.length === 0
+                  ? '可点击「同步商品」拉取闲鱼在售列表，或直接点击「发布商品」上架。'
+                  : unboundOnly
+                    ? '当前筛选范围内在售商品均已绑定自动发货规则。'
+                    : '可尝试切换状态筛选或清空搜索关键词。'
+              }
+              action={
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {unboundOnly ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setUnboundOnly(false)
+                        setStatusFilter('all')
+                      }}
+                    >
+                      查看全部商品
                     </Button>
-                  </TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead>绑定发货规则</TableHead>
-                  <TableHead>曝光 / 想要</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
+                  ) : null}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={syncingAccount || isLocked('items:sync')}
+                    onClick={() => void handleSyncItems()}
+                  >
+                    <RefreshCw
+                      className={cn(
+                        'size-3.5',
+                        (syncingAccount || isLocked('items:sync')) && 'animate-spin'
+                      )}
+                    />
+                    {syncingAccount || isLocked('items:sync') ? '同步中…' : '同步商品'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => navigate('/publish')}
+                  >
+                    <Plus className="size-3.5" />
+                    发布商品
+                  </Button>
+                </div>
+              }
+            />
+          ) : (
+            <div className="space-y-3">
+              {/* Mobile Responsive Card List (< md) */}
+              <div className="space-y-2.5 md:hidden">
                 {pagedItems.map((item) => {
                   const imgs = item.image_urls ?? []
                   const cover = imgs[0] ? resolveMediaUrl(imgs[0]) : ''
                   const accName =
                     item.account_nickname ||
                     accountNameMap.get(item.account_id) ||
-                    `#${item.account_id}`
-                  const st = STATUS_BADGE[item.status] ?? {
-                    label: item.status || '未知',
-                    variant: 'outline' as const,
+                    `账号 #${item.account_id}`
+                  const extraItem = item as XianyuItem & {
+                    oos_protected?: boolean
+                    pre_oos_price_cny?: number | null
                   }
+                  const oosInfo = oosMap.get(`${item.account_id}-${item.item_id}`) ?? {
+                    oos_protected: extraItem.oos_protected,
+                    pre_oos_price_cny: extraItem.pre_oos_price_cny,
+                  }
+                  const shelfMeta = getShelfStatusToneMeta(item.status, oosInfo)
                   const boundName =
                     item.product_name ||
                     (item.product_id ? productNameMap.get(item.product_id) : null)
                   const isOnline = item.status === 'online'
                   const isAuditing = item.status === 'auditing'
+
                   return (
-                    <TableRow key={item.id}>
-                      <TableCell>
+                    <div
+                      key={item.id}
+                      className="rounded-lg border bg-card p-3.5 space-y-3"
+                    >
+                      {/* Cover + Title + Price */}
+                      <div className="flex items-start gap-3">
                         <button
                           type="button"
                           disabled={imgs.length === 0}
+                          aria-label={imgs.length > 0 ? `查看「${item.title}」大图` : '无封面图'}
                           onClick={() =>
                             imgs.length > 0 &&
                             setLightbox({ open: true, images: imgs, title: item.title })
                           }
                           className={cn(
-                            'relative flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-lg border bg-muted',
-                            imgs.length > 0 &&
-                              'cursor-pointer hover:ring-2 hover:ring-primary/50'
+                            'relative flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-md border bg-muted',
+                            imgs.length > 0 && 'cursor-pointer hover:ring-1 hover:ring-foreground/30'
                           )}
-                          title={imgs.length > 0 ? '点击查看大图' : '无封面图'}
                         >
                           {cover ? (
                             <img
@@ -503,184 +748,554 @@ export function ItemsPage() {
                             <ImageIcon className="size-4 text-muted-foreground" />
                           )}
                           {imgs.length > 1 && (
-                            <span className="absolute right-0.5 bottom-0.5 rounded bg-black/65 px-1 text-[10px] font-medium text-white">
+                            <span className="absolute right-0.5 bottom-0.5 rounded bg-black/70 px-1 text-[10px] font-medium text-white tabular-nums">
                               {imgs.length}
                             </span>
                           )}
                         </button>
-                      </TableCell>
-                      <TableCell>
-                        <div className="min-w-[220px] max-w-[360px] space-y-1">
-                          <div className="line-clamp-2 text-sm font-medium leading-snug">
+
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="line-clamp-2 text-sm font-medium leading-snug text-foreground">
                             {item.title}
                           </div>
-                          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                            <span className="font-mono">{item.item_id}</span>
-                            <span>·</span>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-sm font-semibold text-foreground tabular-nums">
+                              {formatPrice(item.price_cny)}
+                            </span>
+                            <StatusBadge
+                              tone={shelfMeta.tone}
+                              label={shelfMeta.shortLabel || shelfMeta.label}
+                              dot={shelfMeta.dot}
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                             <span>{accName}</span>
-                            {item.polished_at && (
+                            <span>·</span>
+                            <span className="tabular-nums">
+                              浏览 {item.view_count ?? 0} / 想要 {item.want_count ?? 0}
+                            </span>
+                            {item.item_id && (
                               <>
                                 <span>·</span>
-                                <span>擦亮 {formatRelativeTime(item.polished_at)}</span>
+                                <CopyableText
+                                  value={item.item_id}
+                                  label="商品ID"
+                                  truncateMaxWidth="max-w-[120px]"
+                                  className="text-xs"
+                                />
                               </>
                             )}
                           </div>
                         </div>
-                      </TableCell>
-                      <TableCell>
-                        <div className="space-y-0.5 tabular-nums">
-                          <div className="font-semibold text-foreground">
-                            {formatPrice(item.price_cny)}
-                          </div>
-                          <div className="text-xs text-muted-foreground">
-                            库存 {item.quantity ?? 0}
-                          </div>
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant={st.variant}>{st.label}</Badge>
-                      </TableCell>
-                      <TableCell>
-                        {boundName ? (
+                      </div>
+
+                      {/* Effortless 1-Tap Bind Rule Button */}
+                      <button
+                        type="button"
+                        disabled={isLocked(`bind:${item.item_id}`)}
+                        onClick={() => openBindDialog(item)}
+                        className={cn(
+                          'flex min-h-9 w-full items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-left text-xs transition-colors cursor-pointer disabled:opacity-60',
+                          boundName
+                            ? 'border-border bg-muted/35 text-foreground hover:bg-accent/50'
+                            : isOnline
+                              ? 'border-amber-500/40 bg-amber-500/12 font-medium text-amber-800 hover:bg-amber-500/18 dark:text-amber-300'
+                              : 'border-dashed border-border text-muted-foreground hover:bg-accent/40 hover:text-foreground'
+                        )}
+                      >
+                        <span className="flex items-center gap-2 min-w-0 truncate">
+                          <span
+                            className={cn(
+                              'size-1.5 shrink-0 rounded-full',
+                              boundName
+                                ? 'bg-emerald-500'
+                                : isOnline
+                                  ? 'bg-amber-500'
+                                  : 'bg-muted-foreground/50'
+                            )}
+                          />
+                          <span className="truncate">
+                            {boundName ? `已绑定：${boundName}` : '未绑发货规则 · 点击绑定'}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-[11px] text-muted-foreground">
+                          {boundName ? '更换' : '绑定'}
+                        </span>
+                      </button>
+
+                      {/* Mobile Action Row */}
+                      <div className="grid grid-cols-3 gap-2 border-t pt-2.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="min-h-9 text-xs"
+                          disabled={
+                            isLocked(`edit:${item.item_id}:live`) ||
+                            isLocked(`delete:${item.item_id}`)
+                          }
+                          onClick={() => openEditSheet(item)}
+                        >
+                          改价
+                        </Button>
+
+                        {isOnline ? (
                           <Button
-                            variant="ghost"
+                            type="button"
+                            variant="outline"
                             size="sm"
-                            className="h-auto px-2 py-1 text-xs"
-                            onClick={() => openBindDialog(item)}
+                            className="min-h-9 text-xs"
+                            disabled={
+                              isLocked(`polish:${item.item_id}`) ||
+                              isLocked(`unshelve:${item.item_id}`)
+                            }
+                            onClick={() => handlePolishItem(item)}
                           >
-                            <Link2 className="size-3.5 text-emerald-500" />
-                            <span className="max-w-[140px] truncate">{boundName}</span>
+                            {isLocked(`polish:${item.item_id}`) && (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            )}
+                            擦亮
+                          </Button>
+                        ) : !isAuditing ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="min-h-9 text-xs"
+                            disabled={isLocked(`shelve:${item.item_id}`)}
+                            onClick={() => handleShelveItem(item)}
+                          >
+                            {isLocked(`shelve:${item.item_id}`) && (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            )}
+                            上架
                           </Button>
                         ) : (
                           <Button
+                            type="button"
                             variant="outline"
                             size="sm"
-                            className="h-7 px-2 text-xs text-amber-600 border-amber-500/40 hover:bg-amber-500/10"
-                            onClick={() => openBindDialog(item)}
+                            disabled
+                            className="min-h-9 text-xs"
                           >
-                            未绑定
+                            审核中
                           </Button>
                         )}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex items-center gap-3 text-xs text-muted-foreground tabular-nums">
-                          <span className="inline-flex items-center gap-1">
-                            <Eye className="size-3.5" />
-                            {item.view_count ?? 0}
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <Heart className="size-3.5" />
-                            {item.want_count ?? 0}
-                          </span>
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex items-center justify-end gap-1">
-                          <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            title="编辑商品"
-                            onClick={() => openEditSheet(item)}
-                          >
-                            <Edit3 className="size-4" />
-                          </Button>
-                          {isOnline && (
+
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
                             <Button
-                              variant="ghost"
-                              size="icon-sm"
-                              title="擦亮商品"
-                              disabled={polishMutation.isPending}
-                              onClick={() => polishMutation.mutate(item)}
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="min-h-9 text-xs"
+                              aria-label={`更多操作：${item.title}`}
                             >
-                              <Sparkles className="size-4 text-amber-500" />
+                              <MoreHorizontal className="size-4" />
                             </Button>
-                          )}
-                          <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                              <Button variant="ghost" size="icon-sm" aria-label="更多操作">
-                                <MoreHorizontal className="size-4" />
-                              </Button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
-                              <DropdownMenuItem onClick={() => openEditSheet(item)}>
-                                <Edit3 className="size-4" />
-                                编辑价格 / 文案
-                              </DropdownMenuItem>
-                              <DropdownMenuItem onClick={() => openBindDialog(item)}>
-                                <Link2 className="size-4" />
-                                绑定发货规则
-                              </DropdownMenuItem>
-                              {isOnline ? (
-                                <DropdownMenuItem
-                                  onClick={() => unshelveMutation.mutate(item)}
-                                >
-                                  <ArrowDownToLine className="size-4" />
-                                  下架商品
-                                </DropdownMenuItem>
-                              ) : !isAuditing ? (
-                                <DropdownMenuItem
-                                  onClick={() => shelveMutation.mutate(item)}
-                                >
-                                  <ArrowUpFromLine className="size-4" />
-                                  重新上架
-                                </DropdownMenuItem>
-                              ) : null}
-                              {isOnline && (
-                                <DropdownMenuItem
-                                  onClick={() => polishMutation.mutate(item)}
-                                >
-                                  <Sparkles className="size-4" />
-                                  立即擦亮
-                                </DropdownMenuItem>
-                              )}
-                              <DropdownMenuSeparator />
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <DropdownMenuItem
+                              disabled={isLocked(`bind:${item.item_id}`)}
+                              onClick={() => openBindDialog(item)}
+                            >
+                              <Link2 className="size-4" />
+                              绑定发货规则
+                            </DropdownMenuItem>
+                            {isOnline ? (
                               <DropdownMenuItem
-                                variant="destructive"
-                                onClick={() => setDeletingItem(item)}
+                                disabled={
+                                  isLocked(`unshelve:${item.item_id}`) ||
+                                  isLocked(`polish:${item.item_id}`)
+                                }
+                                onClick={() => handleUnshelveItem(item)}
                               >
-                                <Trash2 className="size-4" />
-                                删除商品
+                                <ArrowDownToLine className="size-4" />
+                                下架商品
                               </DropdownMenuItem>
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        </div>
-                      </TableCell>
-                    </TableRow>
+                            ) : !isAuditing ? (
+                              <DropdownMenuItem
+                                disabled={isLocked(`shelve:${item.item_id}`)}
+                                onClick={() => handleShelveItem(item)}
+                              >
+                                <ArrowUpFromLine className="size-4" />
+                                重新上架
+                              </DropdownMenuItem>
+                            ) : null}
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              variant="destructive"
+                              disabled={
+                                isLocked(`delete:${item.item_id}`) ||
+                                isLocked(`shelve:${item.item_id}`) ||
+                                isLocked(`unshelve:${item.item_id}`)
+                              }
+                              onClick={() => setDeletingItem(item)}
+                            >
+                              <Trash2 className="size-4" />
+                              从闲鱼删除
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>
+                    </div>
                   )
                 })}
-              </TableBody>
-            </Table>
-          </div>
+              </div>
 
-          {/* Pagination */}
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <div>
-              显示第 {safePageIndex * ITEM_PAGE_SIZE + 1} -{' '}
-              {Math.min((safePageIndex + 1) * ITEM_PAGE_SIZE, sortedItems.length)}{' '}
-              条，共 {sortedItems.length} 条
+              {/* Desktop Table (>= md) */}
+              <div className="hidden md:block min-w-0 max-w-full overflow-hidden rounded-lg border bg-card">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-14">封面</TableHead>
+                      <TableHead>商品信息</TableHead>
+                      <TableHead>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="-ml-2 h-8 px-2 text-xs font-medium"
+                          onClick={() =>
+                            setPriceSort((prev) =>
+                              prev === null ? 'asc' : prev === 'asc' ? 'desc' : null
+                            )
+                          }
+                        >
+                          售价
+                          <ArrowUpDown className="size-3.5" />
+                        </Button>
+                      </TableHead>
+                      <TableHead>状态</TableHead>
+                      <TableHead>自动发货规则</TableHead>
+                      <TableHead>浏览 / 想要</TableHead>
+                      <TableHead className="text-right">操作</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {pagedItems.map((item) => {
+                      const imgs = item.image_urls ?? []
+                      const cover = imgs[0] ? resolveMediaUrl(imgs[0]) : ''
+                      const accName =
+                        item.account_nickname ||
+                        accountNameMap.get(item.account_id) ||
+                        `#${item.account_id}`
+                      const extraItem = item as XianyuItem & {
+                        oos_protected?: boolean
+                        pre_oos_price_cny?: number | null
+                      }
+                      const oosInfo = oosMap.get(`${item.account_id}-${item.item_id}`) ?? {
+                        oos_protected: extraItem.oos_protected,
+                        pre_oos_price_cny: extraItem.pre_oos_price_cny,
+                      }
+                      const shelfMeta = getShelfStatusToneMeta(item.status, oosInfo)
+                      const boundName =
+                        item.product_name ||
+                        (item.product_id ? productNameMap.get(item.product_id) : null)
+                      const isOnline = item.status === 'online'
+                      const isAuditing = item.status === 'auditing'
+
+                      return (
+                        <TableRow key={item.id}>
+                          <TableCell>
+                            <button
+                              type="button"
+                              disabled={imgs.length === 0}
+                              aria-label={imgs.length > 0 ? `查看「${item.title}」大图` : '无封面图'}
+                              onClick={() =>
+                                imgs.length > 0 &&
+                                setLightbox({ open: true, images: imgs, title: item.title })
+                              }
+                              className={cn(
+                                'relative flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-md border bg-muted',
+                                imgs.length > 0 &&
+                                  'cursor-pointer hover:ring-1 hover:ring-foreground/30'
+                              )}
+                              title={imgs.length > 0 ? '点击查看大图' : '无封面图'}
+                            >
+                              {cover ? (
+                                <img
+                                  src={cover}
+                                  alt={item.title}
+                                  className="size-full object-cover"
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <ImageIcon className="size-4 text-muted-foreground" />
+                              )}
+                              {imgs.length > 1 && (
+                                <span className="absolute right-0.5 bottom-0.5 rounded bg-black/70 px-1 text-[10px] font-medium text-white tabular-nums">
+                                  {imgs.length}
+                                </span>
+                              )}
+                            </button>
+                          </TableCell>
+                          <TableCell>
+                            <div className="max-w-[260px] space-y-0.5 whitespace-normal">
+                              <div className="line-clamp-2 text-sm font-medium leading-snug">
+                                {item.title}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                                <span className="truncate max-w-[110px]">{accName}</span>
+                                {item.item_id && (
+                                  <>
+                                    <span>·</span>
+                                    <CopyableText
+                                      value={item.item_id}
+                                      label="商品ID"
+                                      truncateMaxWidth="max-w-[110px]"
+                                      className="text-xs"
+                                    />
+                                  </>
+                                )}
+                                {item.polished_at && (
+                                  <>
+                                    <span>·</span>
+                                    <RelativeTimeTicker
+                                      value={item.polished_at}
+                                      prefix="擦亮 "
+                                    />
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          </TableCell>
+                          <TableCell className="whitespace-nowrap">
+                            <div className="space-y-0.5 tabular-nums">
+                              <div className="font-medium text-foreground">
+                                {formatPrice(item.price_cny)}
+                              </div>
+                              <div className="text-xs text-muted-foreground">
+                                库存 {item.quantity ?? 0}
+                              </div>
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <div className="space-y-0.5">
+                              <StatusBadge
+                                tone={shelfMeta.tone}
+                                label={shelfMeta.shortLabel}
+                                dot={shelfMeta.dot}
+                                title={shelfMeta.label}
+                              />
+                              {isOnline &&
+                                oosInfo?.oos_protected &&
+                                oosInfo.pre_oos_price_cny != null && (
+                                  <div className="text-[11px] text-muted-foreground tabular-nums whitespace-nowrap">
+                                    原价 {formatPrice(oosInfo.pre_oos_price_cny)}
+                                  </div>
+                                )}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            {boundName ? (
+                              <button
+                                type="button"
+                                title={`已绑定：${boundName}（点击更换）`}
+                                disabled={isLocked(`bind:${item.item_id}`)}
+                                onClick={() => openBindDialog(item)}
+                                className="inline-flex max-w-[210px] items-center gap-1.5 rounded-md border border-border bg-muted/35 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent cursor-pointer disabled:opacity-60"
+                              >
+                                <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                                <span className="truncate">已绑定：{boundName}</span>
+                              </button>
+                            ) : isOnline ? (
+                              <button
+                                type="button"
+                                disabled={isLocked(`bind:${item.item_id}`)}
+                                onClick={() => openBindDialog(item)}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/12 px-2.5 py-1 text-xs font-medium text-amber-800 transition-colors hover:bg-amber-500/20 dark:text-amber-300 cursor-pointer whitespace-nowrap disabled:opacity-60"
+                              >
+                                <span className="size-1.5 shrink-0 rounded-full bg-amber-500" />
+                                <span>未绑发货规则 · 点击绑定</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isLocked(`bind:${item.item_id}`)}
+                                onClick={() => openBindDialog(item)}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-dashed border-border px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground cursor-pointer whitespace-nowrap disabled:opacity-60"
+                              >
+                                <span>未绑发货规则 · 点击绑定</span>
+                              </button>
+                            )}
+                          </TableCell>
+                          <TableCell className="whitespace-nowrap">
+                            <div className="flex items-center gap-2.5 text-xs text-muted-foreground tabular-nums">
+                              <span className="inline-flex items-center gap-1" title="浏览人数">
+                                <Eye className="size-3.5" />
+                                {item.view_count ?? 0}
+                              </span>
+                              <span className="inline-flex items-center gap-1" title="想要人数">
+                                <Heart className="size-3.5" />
+                                {item.want_count ?? 0}
+                              </span>
+                            </div>
+                          </TableCell>
+                          <TableCell className="whitespace-nowrap">
+                            <div className="flex items-center justify-end gap-1">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-8 px-2.5 text-xs"
+                                title="修改售价与描述"
+                                disabled={
+                                  isLocked(`edit:${item.item_id}:live`) ||
+                                  isLocked(`delete:${item.item_id}`)
+                                }
+                                onClick={() => openEditSheet(item)}
+                              >
+                                改价
+                              </Button>
+                              {isOnline ? (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-8 px-2.5 text-xs"
+                                  title="擦亮刷新排名"
+                                  disabled={
+                                    isLocked(`polish:${item.item_id}`) ||
+                                    isLocked(`unshelve:${item.item_id}`)
+                                  }
+                                  onClick={() => handlePolishItem(item)}
+                                >
+                                  {isLocked(`polish:${item.item_id}`) && (
+                                    <Loader2 className="size-3.5 animate-spin" />
+                                  )}
+                                  擦亮
+                                </Button>
+                              ) : !isAuditing ? (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-8 px-2.5 text-xs"
+                                  disabled={isLocked(`shelve:${item.item_id}`)}
+                                  onClick={() => handleShelveItem(item)}
+                                >
+                                  {isLocked(`shelve:${item.item_id}`) && (
+                                    <Loader2 className="size-3.5 animate-spin" />
+                                  )}
+                                  上架
+                                </Button>
+                              ) : null}
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    aria-label={`更多操作：${item.title}`}
+                                  >
+                                    <MoreHorizontal className="size-4" />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end">
+                                  <DropdownMenuItem
+                                    disabled={
+                                      isLocked(`edit:${item.item_id}:live`) ||
+                                      isLocked(`delete:${item.item_id}`)
+                                    }
+                                    onClick={() => openEditSheet(item)}
+                                  >
+                                    修改售价与商品描述
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    disabled={isLocked(`bind:${item.item_id}`)}
+                                    onClick={() => openBindDialog(item)}
+                                  >
+                                    <Link2 className="size-4" />
+                                    绑定自动发货规则
+                                  </DropdownMenuItem>
+                                  {isOnline ? (
+                                    <DropdownMenuItem
+                                      disabled={
+                                        isLocked(`unshelve:${item.item_id}`) ||
+                                        isLocked(`polish:${item.item_id}`)
+                                      }
+                                      onClick={() => handleUnshelveItem(item)}
+                                    >
+                                      <ArrowDownToLine className="size-4" />
+                                      下架商品
+                                    </DropdownMenuItem>
+                                  ) : !isAuditing ? (
+                                    <DropdownMenuItem
+                                      disabled={isLocked(`shelve:${item.item_id}`)}
+                                      onClick={() => handleShelveItem(item)}
+                                    >
+                                      <ArrowUpFromLine className="size-4" />
+                                      重新上架
+                                    </DropdownMenuItem>
+                                  ) : null}
+                                  {oosInfo.oos_protected && (
+                                    <DropdownMenuItem
+                                      onClick={() => navigate('/delivery/watchdog')}
+                                    >
+                                      <Shield className="size-4" />
+                                      查看缺货保护设置
+                                    </DropdownMenuItem>
+                                  )}
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    variant="destructive"
+                                    disabled={
+                                      isLocked(`delete:${item.item_id}`) ||
+                                      isLocked(`shelve:${item.item_id}`) ||
+                                      isLocked(`unshelve:${item.item_id}`)
+                                    }
+                                    onClick={() => setDeletingItem(item)}
+                                  >
+                                    <Trash2 className="size-4" />
+                                    从闲鱼删除
+                                  </DropdownMenuItem>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
+
+              {/* Pagination */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                <div className="tabular-nums">
+                  显示第 {safePageIndex * ITEM_PAGE_SIZE + 1} -{' '}
+                  {Math.min((safePageIndex + 1) * ITEM_PAGE_SIZE, sortedItems.length)} 件，共{' '}
+                  {sortedItems.length} 件商品
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 px-2.5 text-xs"
+                    disabled={safePageIndex <= 0}
+                    onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
+                  >
+                    <ChevronLeft className="size-3.5" />
+                    上一页
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 px-2.5 text-xs"
+                    disabled={safePageIndex >= totalPages - 1}
+                    onClick={() => setPageIndex((p) => Math.min(totalPages - 1, p + 1))}
+                  >
+                    下一页
+                    <ChevronRight className="size-3.5" />
+                  </Button>
+                </div>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={safePageIndex <= 0}
-                onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
-              >
-                <ChevronLeft className="size-4" />
-                上一页
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={safePageIndex >= totalPages - 1}
-                onClick={() => setPageIndex((p) => Math.min(totalPages - 1, p + 1))}
-              >
-                下一页
-                <ChevronRight className="size-4" />
-              </Button>
-            </div>
-          </div>
-        </div>
+          )}
+        </>
       )}
 
       {/* Lightbox */}
@@ -691,7 +1306,7 @@ export function ItemsPage() {
         onClose={() => setLightbox((prev) => ({ ...prev, open: false }))}
       />
 
-      {/* Inline Edit Sheet with dry_run Diff Preview */}
+      {/* Inline Edit Sheet */}
       <Sheet
         open={Boolean(editingItem)}
         onOpenChange={(open) => {
@@ -703,9 +1318,9 @@ export function ItemsPage() {
       >
         <SheetContent className="sm:max-w-lg overflow-y-auto">
           <SheetHeader>
-            <SheetTitle>编辑在售商品</SheetTitle>
+            <SheetTitle>修改商品售价与描述</SheetTitle>
             <SheetDescription>
-              支持先执行试运行（Dry-Run）预览字段变更 Diff，确认后再提交到闲鱼。
+              修改后点击「保存并同步」即可更新闲鱼线上商品，也可先执行预演对比改动字段。
             </SheetDescription>
           </SheetHeader>
 
@@ -719,9 +1334,9 @@ export function ItemsPage() {
                   onChange={(e) => setEditTitle(e.target.value)}
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 gap-3 [&>*]:min-w-0">
                 <div className="space-y-1.5">
-                  <Label htmlFor="edit-price">售价 (CNY)</Label>
+                  <Label htmlFor="edit-price">售价 (¥)</Label>
                   <Input
                     id="edit-price"
                     type="number"
@@ -753,12 +1368,12 @@ export function ItemsPage() {
               </div>
 
               {dryRunPreview && (
-                <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 p-3 space-y-2">
+                <div className="rounded-lg border bg-muted/30 p-3 space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-sky-700 dark:text-sky-300">
-                      试运行 Diff 预览
+                    <span className="text-xs font-semibold text-foreground">
+                      修改预演对比（未提交闲鱼）
                     </span>
-                    <Badge variant="info">Dry-Run</Badge>
+                    <StatusBadge tone="warning" label="预演检查" dot />
                   </div>
                   <p className="text-xs text-muted-foreground">{dryRunPreview.message}</p>
                   {dryRunPreview.diff && (
@@ -773,71 +1388,189 @@ export function ItemsPage() {
 
           <SheetFooter className="gap-2 sm:flex-row sm:justify-end">
             <Button
+              type="button"
               variant="outline"
-              disabled={!editingItem || editMutation.isPending}
-              onClick={() =>
-                editingItem && editMutation.mutate({ item: editingItem, dryRun: true })
+              className="min-h-9"
+              disabled={
+                !editingItem ||
+                editMutation.isPending ||
+                isLocked(`edit:${editingItem.item_id}:dry`) ||
+                isLocked(`edit:${editingItem.item_id}:live`)
               }
+              onClick={() => editingItem && handleEditItem(editingItem, true)}
             >
-              试运行预览 Diff
+              {editingItem && isLocked(`edit:${editingItem.item_id}:dry`) && (
+                <Loader2 className="size-4 animate-spin" />
+              )}
+              预演对比
             </Button>
             <Button
-              disabled={!editingItem || editMutation.isPending}
-              onClick={() =>
-                editingItem && editMutation.mutate({ item: editingItem, dryRun: false })
+              type="button"
+              className="min-h-9"
+              disabled={
+                !editingItem ||
+                editMutation.isPending ||
+                isLocked(`edit:${editingItem.item_id}:dry`) ||
+                isLocked(`edit:${editingItem.item_id}:live`)
               }
+              onClick={() => editingItem && handleEditItem(editingItem, false)}
             >
-              {editMutation.isPending ? '提交中…' : '确认保存并同步'}
+              {editingItem &&
+                (editMutation.isPending ||
+                  isLocked(`edit:${editingItem.item_id}:live`)) && (
+                  <Loader2 className="size-4 animate-spin" />
+                )}
+              {editingItem &&
+              (editMutation.isPending || isLocked(`edit:${editingItem.item_id}:live`))
+                ? '正在同步…'
+                : '保存并同步'}
             </Button>
           </SheetFooter>
         </SheetContent>
       </Sheet>
 
-      {/* Bind Delivery Product Dialog */}
+      {/* Crisp Auto-Delivery Rule Picker Dialog */}
       <Dialog
         open={Boolean(bindingItem)}
         onOpenChange={(open) => !open && setBindingItem(null)}
       >
-        <DialogContent>
+        <DialogContent className="sm:max-w-lg max-h-[85vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>绑定自动发货规则</DialogTitle>
-            <DialogDescription>
-              为「{bindingItem?.title}」绑定发货规则后，买家拍下付款将自动按规则履约。
+            <DialogTitle className="text-base font-semibold">绑定自动发货规则</DialogTitle>
+            <DialogDescription className="text-xs leading-relaxed">
+              为「{bindingItem?.title}」指定发货规则后，买家付款即由系统自动交付固定内容、卡密或代发商品。
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-2 py-2">
-            <Label>选择发货规则</Label>
-            <Select value={selectedProductId} onValueChange={setSelectedProductId}>
-              <SelectTrigger>
-                <SelectValue placeholder="请选择发货规则" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="none">不绑定（仅手动发货）</SelectItem>
-                {products.map((p) => (
-                  <SelectItem key={p.id} value={String(p.id)}>
-                    {p.name} ({p.sku_code}) · ¥{p.default_price_cny}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setBindingItem(null)}>
+
+          {products.length === 0 ? (
+            <div className="rounded-lg border border-dashed bg-muted/25 p-5 text-center space-y-3">
+              <p className="text-sm font-medium text-foreground">
+                暂无可用的自动发货规则
+              </p>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                请先前往「自动发货」创建一条发货规则，完成后即可在此一键绑定。
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  setBindingItem(null)
+                  navigate('/delivery/rules')
+                }}
+              >
+                前往创建发货规则
+              </Button>
+            </div>
+          ) : (
+            <div className="min-w-0 space-y-2 py-1">
+              <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                {products.map((p) => {
+                  const selected = selectedProductId === String(p.id)
+                  const modeLabel =
+                    DELIVERY_MODE_LABEL[p.delivery_mode] ?? p.delivery_mode
+                  return (
+                    <label
+                      key={p.id}
+                      className={cn(
+                        'flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition-colors',
+                        selected
+                          ? 'border-primary bg-primary/[0.05] ring-1 ring-primary/20 dark:border-blue-400 dark:bg-primary/15'
+                          : 'border-border bg-card hover:bg-muted/40'
+                      )}
+                    >
+                      <input
+                        type="radio"
+                        name="bind-delivery-rule"
+                        value={String(p.id)}
+                        checked={selected}
+                        onChange={() => setSelectedProductId(String(p.id))}
+                        className="mt-0.5 accent-primary"
+                      />
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-sm font-medium text-foreground">
+                            {p.name}
+                          </span>
+                          <span className="text-xs text-muted-foreground tabular-nums">
+                            {formatPrice(p.default_price_cny)}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                          <span>{modeLabel}</span>
+                          {p.delivery_mode === 'stock' && (
+                            <span>· 可用卡密 {p.stock_available}</span>
+                          )}
+                          {p.sku_code && <span className="font-mono">· {p.sku_code}</span>}
+                        </div>
+                      </div>
+                    </label>
+                  )
+                })}
+
+                <label
+                  className={cn(
+                    'flex cursor-pointer items-center gap-3 rounded-lg border p-3 transition-colors',
+                    selectedProductId === 'none'
+                      ? 'border-primary bg-primary/[0.05] ring-1 ring-primary/20 dark:border-blue-400 dark:bg-primary/15'
+                      : 'border-border bg-card hover:bg-muted/40'
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="bind-delivery-rule"
+                    value="none"
+                    checked={selectedProductId === 'none'}
+                    onChange={() => setSelectedProductId('none')}
+                    className="accent-primary"
+                  />
+                  <div className="text-xs text-muted-foreground">
+                    暂不绑定（买家付款后由人工手动发货）
+                  </div>
+                </label>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter className="gap-2 sm:flex-row">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-9"
+              onClick={() => setBindingItem(null)}
+            >
               取消
             </Button>
-            <Button
-              disabled={!bindingItem || bindMutation.isPending}
-              onClick={() =>
-                bindingItem &&
-                bindMutation.mutate({
-                  item: bindingItem,
-                  productId:
-                    selectedProductId === 'none' ? null : Number(selectedProductId),
-                })
-              }
-            >
-              {bindMutation.isPending ? '保存中…' : '保存绑定'}
-            </Button>
+            {products.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                className="min-h-9"
+                disabled={
+                  !bindingItem ||
+                  bindMutation.isPending ||
+                  isLocked(`bind:${bindingItem.item_id}`)
+                }
+                onClick={() =>
+                  bindingItem &&
+                  handleBindItem(
+                    bindingItem,
+                    selectedProductId === 'none' ? null : Number(selectedProductId)
+                  )
+                }
+              >
+                {bindingItem &&
+                (bindMutation.isPending || isLocked(`bind:${bindingItem.item_id}`)) ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : null}
+                {bindingItem &&
+                (bindMutation.isPending || isLocked(`bind:${bindingItem.item_id}`))
+                  ? '保存中…'
+                  : selectedProductId === 'none'
+                    ? '设为手动发货'
+                    : '确认绑定'}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -846,17 +1579,20 @@ export function ItemsPage() {
       <ConfirmDialog
         open={Boolean(deletingItem)}
         onOpenChange={(open) => !open && setDeletingItem(null)}
-        title="确认删除该闲鱼商品？"
+        title="确认从闲鱼删除这件商品？"
         description={
           deletingItem
-            ? `将从闲鱼端删除「${deletingItem.title}」(${deletingItem.item_id})，此操作不可撤销。`
+            ? `将从闲鱼线上彻底删除「${deletingItem.title}」，删除后不可恢复（如仅暂停销售，建议选择「下架商品」）。`
             : undefined
         }
         confirmLabel="确认删除"
         variant="destructive"
-        loading={deleteMutation.isPending}
+        loading={
+          deleteMutation.isPending ||
+          (deletingItem ? isLocked(`delete:${deletingItem.item_id}`) : false)
+        }
         onConfirm={() => {
-          if (deletingItem) deleteMutation.mutate(deletingItem)
+          if (deletingItem) handleDeleteItem(deletingItem)
         }}
       />
     </div>

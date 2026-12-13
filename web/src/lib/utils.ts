@@ -153,25 +153,29 @@ export function errorMessage(err: unknown, fallback = '操作失败'): string {
 }
 
 export type ChannelBadgeVariant = 'default' | 'info' | 'success' | 'warning' | 'secondary'
+export type ChannelBadgeTone = 'success' | 'warning' | 'danger' | 'neutral'
 
-const CHANNEL_META_MAP: Record<string, { label: string; variant: ChannelBadgeVariant }> = {
-  xianyu: { label: '闲鱼', variant: 'warning' },
-  ggsel: { label: 'GGSel', variant: 'info' },
-  digiseller: { label: 'GGSel', variant: 'info' },
-  sellauth: { label: 'SellAuth', variant: 'default' },
-  redeem: { label: '提卡页', variant: 'success' },
-  inbound: { label: 'Webhook', variant: 'secondary' },
-  webhook: { label: 'Webhook', variant: 'secondary' },
+const CHANNEL_META_MAP: Record<
+  string,
+  { label: string; variant: ChannelBadgeVariant; tone: ChannelBadgeTone }
+> = {
+  xianyu: { label: '闲鱼', variant: 'secondary', tone: 'neutral' },
+  ggsel: { label: 'GGSel', variant: 'secondary', tone: 'neutral' },
+  digiseller: { label: 'GGSel', variant: 'secondary', tone: 'neutral' },
+  sellauth: { label: 'SellAuth', variant: 'secondary', tone: 'neutral' },
+  redeem: { label: '提卡页', variant: 'secondary', tone: 'neutral' },
+  inbound: { label: 'Webhook', variant: 'secondary', tone: 'neutral' },
+  webhook: { label: 'Webhook', variant: 'secondary', tone: 'neutral' },
 }
 
 export function getChannelMeta(
   code: string | null | undefined,
   fallbackLabel?: string
-): { label: string; variant: ChannelBadgeVariant } {
+): { label: string; variant: ChannelBadgeVariant; tone: ChannelBadgeTone } {
   const key = (code || 'xianyu').toLowerCase()
   const found = CHANNEL_META_MAP[key]
   if (found) {
     return fallbackLabel ? { ...found, label: fallbackLabel } : found
   }
-  return { label: fallbackLabel || code || '闲鱼', variant: 'secondary' }
+  return { label: fallbackLabel || code || '闲鱼', variant: 'secondary', tone: 'neutral' }
 }

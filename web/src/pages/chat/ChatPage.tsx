@@ -3,16 +3,20 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  ArrowLeft,
   Bot,
   CheckCheck,
-  ExternalLink,
+  Eye,
   FileText,
+  History,
   Loader2,
   MessageCircle,
+  MoreHorizontal,
   Package,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShoppingBag,
@@ -26,15 +30,26 @@ import {
   errorMessage,
   formatDateTime,
   formatPrice,
-  formatRelativeTime,
   parseApiDate,
 } from '@/lib/utils'
 import type { ChatMessagePayload, ChatMessageRecord, OrderRecord } from '@/types/index'
-import { PageHeader } from '@/components/common/PageHeader'
+import { useActionLock } from '@/hooks/useActionLock'
+import { useRealtimeConnected } from '@/hooks/useRealtimeEvents'
+import { CopyableText } from '@/components/common/CopyableText'
+import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
+import { StatusBadge } from '@/components/common/StatusBadge'
+import { getOrderStatusToneMeta } from '@/lib/status-tokens'
+import { SectionSubNav } from '@/components/common/SectionSubNav'
 import { EmptyState } from '@/components/common/EmptyState'
 import { ImageLightbox } from '@/components/common/ImageLightbox'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Switch } from '@/components/ui/switch'
@@ -46,12 +61,11 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AutoReplyPage } from './AutoReplyPage'
 import {
-  formatOrderStatusLabel,
-  getOrderStatusBadgeVariant,
+  OrderDrawer,
+  type OpenChatTarget,
 } from '../orders/OrderDrawer'
 
 interface NormalizedConversation {
@@ -105,6 +119,29 @@ interface ConversationMessagesPage {
   nextBefore: number | null
 }
 
+const QUICK_REPLIES = [
+  {
+    label: '有货秒发',
+    text: '您好，在售商品均有现货，拍下付款后系统会自动发出。',
+  },
+  {
+    label: '查收记录',
+    text: '您好，发货内容已自动发送到当前聊天窗口，请向上翻阅查收。',
+  },
+  {
+    label: '一口价说明',
+    text: '您好，店内商品均为实价微利销售，暂不支持议价，直接拍下即可自动发货。',
+  },
+  {
+    label: '售后说明',
+    text: '您好，如使用中遇到任何问题请直接留言并附上截图，看到后会第一时间协助处理。',
+  },
+  {
+    label: '提醒收货',
+    text: '您好，如商品使用正常，麻烦抽空确认收货，感谢支持。',
+  },
+] as const
+
 function parseTimestampMs(raw: string): number {
   if (!raw) return Number.NaN
   const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T')
@@ -114,6 +151,9 @@ function parseTimestampMs(raw: string): number {
 function payloadRichness(msg: NormalizedMessage): number {
   let score = msg.orderNo ? 1 : 0
   if (!msg.payload) return score
+  if (msg.payload.recalled === true) score += 3
+  if (msg.payload.peer_read === true) score += 2
+  else if (typeof msg.payload.peer_read === 'boolean') score += 1
   for (const val of Object.values(msg.payload)) {
     if (Array.isArray(val)) {
       if (val.length > 0) score += 2
@@ -235,7 +275,6 @@ async function fetchConversations(
         : items.length
     return { items, total }
   } catch {
-    // Fallback to /messages aggregation
     const msgs = await apiClient.listMessages({ account_id: accountId, limit })
     const map = new Map<string, NormalizedConversation>()
     for (const m of msgs) {
@@ -323,7 +362,6 @@ async function fetchConversationMessages(
       if (opts?.before !== undefined) {
         throw err
       }
-      // Fallback below
     }
   }
   const msgs: ChatMessageRecord[] = await apiClient.listMessages({
@@ -362,6 +400,15 @@ function ChatWorkspace(props: ChatPageProps) {
   const queryClient = useQueryClient()
   const [searchParams] = useSearchParams()
 
+  const [mobileShowThread, setMobileShowThread] = useState<boolean>(() =>
+    Boolean(
+      searchParams.get('conversationId') ||
+        searchParams.get('buyerId') ||
+        searchParams.get('orderNo') ||
+        props.initialConversation
+    )
+  )
+
   const [accountFilter, setAccountFilter] = useState<string>(
     searchParams.get('accountId') || 'all'
   )
@@ -374,8 +421,11 @@ function ChatWorkspace(props: ChatPageProps) {
     index: number
     title?: string
   } | null>(null)
+  const { isLocked, runLocked } = useActionLock()
+  const sendingLockRef = useRef<Set<string>>(new Set())
+  const composerRef = useRef<HTMLTextAreaElement | null>(null)
+  const [drawerOrderSnapshot, setDrawerOrderSnapshot] = useState<OrderRecord | null>(null)
   const [transcripts, setTranscripts] = useState<Record<number, string>>({})
-  const [transcribingIds, setTranscribingIds] = useState<Record<number, boolean>>({})
   const [selectedKey, setSelectedKey] = useState<string>(() => {
     const acc = searchParams.get('accountId') || props.initialConversation?.accountId
     const cid =
@@ -399,12 +449,10 @@ function ChatWorkspace(props: ChatPageProps) {
     ? `${targetAccountId}|${targetConversationId}|${targetBuyerId}|${targetOrderNo}|${targetItemId}`
     : ''
 
-  // Pagination & thread sync state
   const [convLimit, setConvLimit] = useState(200)
   const syncedConvAtRef = useRef<Record<string, number>>({})
   const pendingSyncConvRef = useRef<Record<string, boolean>>({})
   const prevActiveKeyRef = useRef<string>('')
-  const [manualSyncing, setManualSyncing] = useState(false)
   const [olderMessagesByConv, setOlderMessagesByConv] = useState<
     Record<string, NormalizedMessage[]>
   >({})
@@ -414,27 +462,24 @@ function ChatWorkspace(props: ChatPageProps) {
   const [olderNextBeforeByConv, setOlderNextBeforeByConv] = useState<
     Record<string, number | null>
   >({})
-  const [loadingOlder, setLoadingOlder] = useState(false)
 
-  // Composer & AI Takeover state
+  const sseConnected = useRealtimeConnected()
   const [draftText, setDraftText] = useState('')
   const [dryRun, setDryRun] = useState(false)
-  const [sending, setSending] = useState(false)
-  const [togglingAiPause, setTogglingAiPause] = useState(false)
   const [aiPauseOverrides, setAiPauseOverrides] = useState<
     Record<string, string | null>
   >({})
-  const [nowMs, setNowMs] = useState(() => Date.now())
   const threadEndRef = useRef<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000)
-    return () => window.clearInterval(timer)
-  }, [])
 
   const accountsQuery = useQuery({
     queryKey: ['accounts'],
     queryFn: () => apiClient.listAccounts(),
+  })
+
+  const aiCsConfigQuery = useQuery({
+    queryKey: ['ai-cs-config'],
+    queryFn: () => apiClient.getAiCsConfig(),
+    retry: 1,
   })
 
   const syncStatusQuery = useQuery({
@@ -443,7 +488,11 @@ function ChatWorkspace(props: ChatPageProps) {
       apiClient.chatSyncStatus(
         accountFilter !== 'all' ? Number(accountFilter) : undefined
       ),
-    refetchInterval: 5000,
+    refetchInterval: (query) => {
+      const running = query.state.data?.items?.some((s) => s.status === 'running')
+      if (running) return 3_000
+      return sseConnected ? 120_000 : 15_000
+    },
     retry: 1,
   })
 
@@ -455,7 +504,7 @@ function ChatWorkspace(props: ChatPageProps) {
         convLimit
       ),
     placeholderData: (prev) => prev,
-    refetchInterval: 10_000,
+    refetchInterval: sseConnected ? 120_000 : 10_000,
   })
 
   const ordersQuery = useQuery({
@@ -468,6 +517,14 @@ function ChatWorkspace(props: ChatPageProps) {
   })
 
   const accounts = accountsQuery.data ?? []
+  const aiCsConfig = aiCsConfigQuery.data
+  const accountById = useMemo(() => {
+    const map = new Map<number, (typeof accounts)[number]>()
+    for (const acc of accounts) {
+      map.set(acc.id, acc)
+    }
+    return map
+  }, [accounts])
   const conversations = conversationsQuery.data?.items ?? []
   const conversationsTotal =
     conversationsQuery.data?.total ?? conversations.length
@@ -492,6 +549,7 @@ function ChatWorkspace(props: ChatPageProps) {
 
   useEffect(() => {
     if (!hasTargetParam) return
+    setMobileShowThread(true)
     if (resetTargetRef.current !== targetSignature) {
       resetTargetRef.current = targetSignature
       setRoleFilter('all')
@@ -591,28 +649,27 @@ function ChatWorkspace(props: ChatPageProps) {
     return filteredConversations[0] ?? null
   }, [conversations, filteredConversations, selectedKey, isResolvingUrlTarget])
 
-  if (activeConv?.key && prevActiveKeyRef.current !== activeConv.key) {
-    prevActiveKeyRef.current = activeConv.key
-    const now = Date.now()
-    const lastSynced = syncedConvAtRef.current[activeConv.key] ?? 0
-    if (now - lastSynced >= 25_000) {
-      pendingSyncConvRef.current[activeConv.key] = true
-    }
-  }
-
   const messagesQuery = useQuery({
     queryKey: ['chat-messages', activeConv?.key],
     queryFn: () => {
       const conv = activeConv!
-      const shouldSync = Boolean(pendingSyncConvRef.current[conv.key])
+      const now = Date.now()
+      const switchedConv = prevActiveKeyRef.current !== conv.key
+      if (switchedConv) {
+        prevActiveKeyRef.current = conv.key
+      }
+      const lastSynced = syncedConvAtRef.current[conv.key] ?? 0
+      const shouldSync =
+        Boolean(pendingSyncConvRef.current[conv.key]) ||
+        (switchedConv && now - lastSynced >= 25_000)
       if (shouldSync) {
         delete pendingSyncConvRef.current[conv.key]
-        syncedConvAtRef.current[conv.key] = Date.now()
+        syncedConvAtRef.current[conv.key] = now
       }
       return fetchConversationMessages(conv, { sync: shouldSync, limit: 100 })
     },
     enabled: Boolean(activeConv),
-    refetchInterval: 8000,
+    refetchInterval: sseConnected ? 120_000 : 8_000,
   })
 
   const activeConvKey = activeConv?.key ?? ''
@@ -644,51 +701,53 @@ function ChatWorkspace(props: ChatPageProps) {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [activeConv?.key, lastLatestMessageKey])
 
+  const manualSyncing = activeConvKey ? isLocked(`chat:refresh:${activeConvKey}`) : false
+  const loadingOlder = activeConvKey ? isLocked(`chat:older:${activeConvKey}`) : false
+  const sending = activeConvKey ? isLocked(`chat:send:${activeConvKey}`) : false
+  const togglingAiPause = activeConvKey ? isLocked(`chat:ai-pause:${activeConvKey}`) : false
+
   const handleRefreshThread = async () => {
     if (!activeConv) return
-    setManualSyncing(true)
-    try {
-      pendingSyncConvRef.current[activeConv.key] = true
+    const conv = activeConv
+    await runLocked(`chat:refresh:${conv.key}`, async () => {
+      pendingSyncConvRef.current[conv.key] = true
       await messagesQuery.refetch()
       void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
-    } finally {
-      setManualSyncing(false)
-    }
+    })
   }
 
   const handleLoadOlderMessages = async () => {
     if (
       !activeConv ||
       activeConv.localId === null ||
-      nextBefore === null ||
-      loadingOlder
+      nextBefore === null
     ) {
       return
     }
-    const convKey = activeConv.key
-    setLoadingOlder(true)
-    try {
-      const page = await fetchConversationMessages(activeConv, {
-        before: nextBefore,
-        limit: 100,
-      })
-      setOlderMessagesByConv((prev) => ({
-        ...prev,
-        [convKey]: [...page.items, ...(prev[convKey] ?? [])],
-      }))
-      setOlderHasMoreByConv((prev) => ({
-        ...prev,
-        [convKey]: page.hasMore,
-      }))
-      setOlderNextBeforeByConv((prev) => ({
-        ...prev,
-        [convKey]: page.nextBefore,
-      }))
-    } catch (err) {
-      toast.error(errorMessage(err, '加载更早历史消息失败'))
-    } finally {
-      setLoadingOlder(false)
-    }
+    const conv = activeConv
+    const cursor = nextBefore
+    await runLocked(`chat:older:${conv.key}`, async () => {
+      try {
+        const page = await fetchConversationMessages(conv, {
+          before: cursor,
+          limit: 100,
+        })
+        setOlderMessagesByConv((prev) => ({
+          ...prev,
+          [conv.key]: [...page.items, ...(prev[conv.key] ?? [])],
+        }))
+        setOlderHasMoreByConv((prev) => ({
+          ...prev,
+          [conv.key]: page.hasMore,
+        }))
+        setOlderNextBeforeByConv((prev) => ({
+          ...prev,
+          [conv.key]: page.nextBefore,
+        }))
+      } catch (err) {
+        toast.error(errorMessage(err, '加载历史消息失败'))
+      }
+    })
   }
 
   const relatedOrders = useMemo<OrderRecord[]>(() => {
@@ -702,80 +761,102 @@ function ChatWorkspace(props: ChatPageProps) {
   }, [activeConv, allOrders])
 
   const handleStartSync = async (mode: 'incremental' | 'history') => {
-    try {
-      await apiClient.startChatSync(
-        accountFilter !== 'all' ? Number(accountFilter) : null,
-        mode
-      )
-      await syncStatusQuery.refetch()
-      toast.success(mode === 'history' ? '已启动全量历史聊天同步' : '已触发增量消息同步')
-    } catch (err) {
-      toast.error(errorMessage(err, '触发聊天同步失败'))
-    }
+    await runLocked(`chat:sync:${mode}`, async () => {
+      try {
+        await apiClient.startChatSync(
+          accountFilter !== 'all' ? Number(accountFilter) : null,
+          mode
+        )
+        await syncStatusQuery.refetch()
+        toast.success(mode === 'history' ? '已启动全量历史聊天同步' : '已触发会话增量同步')
+      } catch (err) {
+        toast.error(errorMessage(err, '触发会话同步失败'))
+      }
+    })
   }
 
   const handleCancelSync = async (accId: number) => {
-    try {
-      await apiClient.cancelChatSync(accId)
-      await syncStatusQuery.refetch()
-      toast.info('已请求停止同步')
-    } catch (err) {
-      toast.error(errorMessage(err, '取消同步失败'))
-    }
+    await runLocked(`chat:cancel-sync:${accId}`, async () => {
+      try {
+        await apiClient.cancelChatSync(accId)
+        await syncStatusQuery.refetch()
+        toast.info('已停止同步')
+      } catch (err) {
+        toast.error(errorMessage(err, '停止同步失败'))
+      }
+    })
   }
 
   const handleMarkRead = async (conv: NormalizedConversation) => {
     if (conv.localId === null || conv.unreadCount <= 0) return
-    try {
-      await api(`/chat/conversations/${conv.localId}/read`, { method: 'POST' })
-      void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
-    } catch {
-      // Ignore silent read-mark failures
-    }
+    await runLocked(`chat:read:${conv.key}`, async () => {
+      try {
+        await api(`/chat/conversations/${conv.localId}/read`, { method: 'POST' })
+        void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
+      } catch {
+        // Ignore silent read-mark failures
+      }
+    })
+  }
+
+  const handleApplyQuickReply = (text: string) => {
+    setDraftText(text)
+    requestAnimationFrame(() => {
+      composerRef.current?.focus()
+    })
   }
 
   const handleSendReply = async () => {
-    if (!activeConv || !draftText.trim()) return
-    setSending(true)
+    const conv = activeConv
+    const content = draftText.trim()
+    if (!conv || !content) return
+    const lockKey = `chat:send:${conv.key}`
+    if (sendingLockRef.current.has(lockKey) || isLocked(lockKey)) return
+    sendingLockRef.current.add(lockKey)
+    const isDryRun = dryRun
     try {
-      if (activeConv.localId !== null) {
-        const res = await api<{ ok?: boolean; message?: string }>(
-          `/chat/conversations/${activeConv.localId}/reply`,
-          {
-            method: 'POST',
-            body: { content: draftText.trim(), dry_run: dryRun },
+      await runLocked(lockKey, async () => {
+        try {
+          if (conv.localId !== null) {
+            const res = await api<{ ok?: boolean; message?: string }>(
+              `/chat/conversations/${conv.localId}/reply`,
+              {
+                method: 'POST',
+                body: { content, dry_run: isDryRun },
+              }
+            )
+            toast.success(
+              isDryRun
+                ? res.message || '试运行校验通过（未实际发送）'
+                : '回复已发送'
+            )
+          } else {
+            const res = await apiClient.sendMessage({
+              account_id: conv.accountId,
+              conversation_id: conv.conversationId,
+              receiver_id: conv.buyerId,
+              content,
+              dry_run: isDryRun,
+            })
+            toast.success(res.message || (isDryRun ? '试运行通过' : '消息已发送'))
           }
-        )
-        toast.success(
-          dryRun
-            ? res.message || '试运行校验通过（未真实发送）'
-            : '回复已发送'
-        )
-      } else {
-        const res = await apiClient.sendMessage({
-          account_id: activeConv.accountId,
-          conversation_id: activeConv.conversationId,
-          receiver_id: activeConv.buyerId,
-          content: draftText.trim(),
-          dry_run: dryRun,
-        })
-        toast.success(res.message || (dryRun ? '试运行通过' : '消息已发送'))
-      }
-      if (!dryRun) {
-        setDraftText('')
-        setAiPauseOverrides((prev) => {
-          if (!Object.prototype.hasOwnProperty.call(prev, activeConv.key)) return prev
-          const next = { ...prev }
-          delete next[activeConv.key]
-          return next
-        })
-        void queryClient.invalidateQueries({ queryKey: ['chat-messages', activeConv.key] })
-        void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
-      }
-    } catch (err) {
-      toast.error(errorMessage(err, '发送消息失败'))
+          if (!isDryRun) {
+            setDraftText((prev) => (prev.trim() === content ? '' : prev))
+            setAiPauseOverrides((prev) => {
+              if (!Object.prototype.hasOwnProperty.call(prev, conv.key)) return prev
+              const next = { ...prev }
+              delete next[conv.key]
+              return next
+            })
+            void queryClient.invalidateQueries({ queryKey: ['chat-messages', conv.key] })
+            void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
+          }
+        } catch (err) {
+          toast.error(errorMessage(err, '发送消息失败'))
+        }
+      })
     } finally {
-      setSending(false)
+      sendingLockRef.current.delete(lockKey)
     }
   }
 
@@ -785,7 +866,7 @@ function ChatWorkspace(props: ChatPageProps) {
       ? aiPauseOverrides[conv.key]
       : conv.aiPausedUntil
     const parsed = parseApiDate(rawUntil)
-    const remainingMs = parsed ? parsed.getTime() - nowMs : 0
+    const remainingMs = parsed ? parsed.getTime() - Date.now() : 0
     if (remainingMs > 0) {
       return {
         isPaused: true,
@@ -796,60 +877,146 @@ function ChatWorkspace(props: ChatPageProps) {
     return { isPaused: false, remainingMinutes: 0, untilIso: null as string | null }
   }
 
+  const isConvAiActive = (conv: NormalizedConversation | null): boolean => {
+    if (!conv || conv.role === 'buyer') return false
+    const account = accountById.get(conv.accountId)
+    return Boolean(
+      aiCsConfig?.ai_cs_enabled &&
+        aiCsConfig?.ai_enabled &&
+        aiCsConfig?.ai_api_key_set &&
+        (account?.auto_reply ?? true)
+    )
+  }
+
   const activeAiPause = getConvAiPauseInfo(activeConv)
+  const activeConvAiActive = isConvAiActive(activeConv)
 
   const handleToggleAiPause = async () => {
-    if (!activeConv || activeConv.localId === null) {
-      toast.info('当前会话尚未同步入库，请先刷新同步后再切换托管状态')
+    const conv = activeConv
+    const localId = conv?.localId ?? null
+    if (!conv || localId === null) {
+      toast.info('当前会话尚未同步入库，请刷新后再切换托管状态')
       return
     }
     const nextPaused = !activeAiPause.isPaused
-    setTogglingAiPause(true)
-    try {
-      const res = await apiClient.setConversationAiPause(activeConv.localId, {
-        paused: nextPaused,
-      })
-      const nextUntil = res.ai_paused_until ?? null
-      setNowMs(Date.now())
-      setAiPauseOverrides((prev) => ({
-        ...prev,
-        [activeConv.key]: nextUntil,
-      }))
-      void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
-      toast.success(
-        nextPaused
-          ? '已暂停该会话 AI 自动回复（人工接管中）'
-          : '已恢复该会话 AI 托管'
-      )
-    } catch (err) {
-      toast.error(errorMessage(err, '切换 AI 托管状态失败'))
-    } finally {
-      setTogglingAiPause(false)
-    }
+    await runLocked(`chat:ai-pause:${conv.key}`, async () => {
+      try {
+        const res = await apiClient.setConversationAiPause(localId, {
+          paused: nextPaused,
+        })
+        const nextUntil = res.ai_paused_until ?? null
+        setAiPauseOverrides((prev) => ({
+          ...prev,
+          [conv.key]: nextUntil,
+        }))
+        void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
+        toast.success(
+          nextPaused
+            ? '已暂停该会话 AI 自动回复'
+            : '已恢复该会话 AI 托管'
+        )
+      } catch (err) {
+        toast.error(errorMessage(err, '切换 AI 托管状态失败'))
+      }
+    })
   }
 
   const openOrderDetail = (orderNo: string) => {
+    const trimmed = (orderNo || '').trim()
+    if (!trimmed) return
     if (props.onOpenOrder) {
-      props.onOpenOrder(orderNo)
+      props.onOpenOrder(trimmed)
       return
     }
-    navigate(`/orders?q=${encodeURIComponent(orderNo)}`)
+    const localMatch = allOrders.find((o) => o.order_no === trimmed)
+    if (localMatch) {
+      setDrawerOrderSnapshot(localMatch)
+      return
+    }
+    void runLocked(`chat:open-order:${trimmed}`, async () => {
+      try {
+        const fetched = await apiClient.listOrders({ q: trimmed, limit: 10 })
+        const exact = fetched.find((o) => o.order_no === trimmed) ?? fetched[0]
+        if (exact) {
+          setDrawerOrderSnapshot(exact)
+        } else {
+          navigate(`/orders?q=${encodeURIComponent(trimmed)}`)
+        }
+      } catch {
+        navigate(`/orders?q=${encodeURIComponent(trimmed)}`)
+      }
+    })
+  }
+
+  const drawerOrder = useMemo(() => {
+    if (!drawerOrderSnapshot) return null
+    return allOrders.find((o) => o.id === drawerOrderSnapshot.id) ?? drawerOrderSnapshot
+  }, [allOrders, drawerOrderSnapshot])
+
+  const handleOpenChatFromDrawer = (target: OpenChatTarget) => {
+    const match =
+      (target.conversationId
+        ? conversations.find(
+            (c) =>
+              c.accountId === target.accountId &&
+              c.conversationId === target.conversationId
+          )
+        : undefined) ??
+      (target.orderNo
+        ? conversations.find(
+            (c) => c.accountId === target.accountId && c.orderNo === target.orderNo
+          )
+        : undefined) ??
+      (target.buyerId
+        ? conversations.find(
+            (c) => c.accountId === target.accountId && c.buyerId === target.buyerId
+          )
+        : undefined)
+
+    if (match) {
+      setSelectedKey(match.key)
+      setMobileShowThread(true)
+      return
+    }
+
+    const params = new URLSearchParams()
+    params.set('accountId', String(target.accountId))
+    if (target.conversationId) params.set('conversationId', target.conversationId)
+    if (target.buyerId) params.set('buyerId', target.buyerId)
+    if (target.orderNo) params.set('orderNo', target.orderNo)
+    if (target.itemId) params.set('itemId', target.itemId)
+    navigate(`/chat?${params.toString()}`)
   }
 
   const handleTranscribe = async (msgId: number) => {
-    setTranscribingIds((prev) => ({ ...prev, [msgId]: true }))
-    try {
-      const res = await apiClient.transcribeMessage(msgId)
-      if (res.transcript) {
-        setTranscripts((prev) => ({ ...prev, [msgId]: res.transcript }))
-      } else {
-        toast.info('未识别到有效语音内容')
+    await runLocked(`chat:transcribe:${msgId}`, async () => {
+      try {
+        const res = await apiClient.transcribeMessage(msgId)
+        if (res.transcript) {
+          setTranscripts((prev) => ({ ...prev, [msgId]: res.transcript }))
+        } else {
+          toast.info('未识别到有效语音内容')
+        }
+      } catch (err) {
+        toast.error(errorMessage(err, '语音转文字失败'))
       }
-    } catch (err) {
-      toast.error(errorMessage(err, '语音转文字失败'))
-    } finally {
-      setTranscribingIds((prev) => ({ ...prev, [msgId]: false }))
-    }
+    })
+  }
+
+  const handleRecallMessage = async (msgId: number) => {
+    const convKey = activeConv?.key
+    await runLocked(`chat:recall:${msgId}`, async () => {
+      try {
+        await apiClient.recallMessage(msgId)
+        toast.success('消息已撤回')
+        if (convKey) {
+          void queryClient.invalidateQueries({ queryKey: ['chat-messages', convKey] })
+        }
+        void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
+      } catch (err) {
+        toast.error(errorMessage(err, '撤回消息失败'))
+      }
+    })
   }
 
   const totalUnread = useMemo(
@@ -857,93 +1024,142 @@ function ChatWorkspace(props: ChatPageProps) {
     [conversations]
   )
 
+  const hasSyncBanner = Boolean(activeSync || riskPausedSync)
+
   return (
-    <div className="space-y-4">
-      <PageHeader
-        title="客服会话工作台"
-        description="三栏式买家 IM 会话中心，实时查看关联订单、快捷回复与历史聊天同步"
-        badge={
-          totalUnread > 0 ? (
-            <Badge variant="destructive">未读 {totalUnread}</Badge>
-          ) : (
-            <Badge variant="secondary">{conversationsTotal} 个会话</Badge>
-          )
-        }
+    <div className="space-y-3">
+      <h1 className="sr-only">客服会话</h1>
+
+      {/* Flush Top Underline Nav + Sync Action (No PageHeader!) */}
+      <SectionSubNav
+        items={[
+          {
+            to: '/chat',
+            label: '会话收件箱',
+            badge: totalUnread > 0 ? totalUnread : undefined,
+          },
+          {
+            to: '/rules',
+            label: '自动回复与 AI 客服',
+          },
+        ]}
         actions={
           <>
+            <span className="hidden sm:inline text-xs text-muted-foreground tabular-nums">
+              {conversationsTotal} 个会话
+            </span>
             <Button
+              type="button"
               variant="outline"
               size="sm"
-              onClick={() => navigate('/rules')}
-            >
-              <Bot className="size-4" />
-              自动回复规则
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
+              className="h-8 px-2.5 text-xs"
+              disabled={isLocked('chat:sync:incremental')}
               onClick={() => void handleStartSync('incremental')}
             >
-              <RefreshCw className={cn('size-4', activeSync && 'animate-spin')} />
-              增量同步
+              <RefreshCw
+                className={cn(
+                  'size-3.5',
+                  (activeSync || isLocked('chat:sync:incremental')) && 'animate-spin'
+                )}
+              />
+              {isLocked('chat:sync:incremental') ? '同步中…' : '同步会话'}
             </Button>
-            <Button size="sm" onClick={() => void handleStartSync('history')}>
-              全量历史同步
-            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label="更多同步选项"
+                  className="h-8 w-8 p-0 text-muted-foreground hover:text-foreground"
+                >
+                  <MoreHorizontal className="size-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-40 text-xs">
+                <DropdownMenuItem
+                  className="text-xs"
+                  disabled={isLocked('chat:sync:history')}
+                  onClick={() => void handleStartSync('history')}
+                >
+                  <History className="size-3.5" />
+                  全量历史同步
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </>
         }
       />
 
       {/* Chat Sync Status Banner */}
-      {(activeSync || riskPausedSync) && (
+      {hasSyncBanner && (
         <div
           className={cn(
-            'flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs',
+            'flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs',
             riskPausedSync
-              ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
-              : 'border-sky-500/40 bg-sky-500/10 text-sky-800 dark:text-sky-300'
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+              : 'border-border bg-muted/45 text-foreground'
           )}
         >
           <div className="flex items-center gap-2">
             {riskPausedSync ? (
-              <AlertTriangle className="size-4 shrink-0" />
+              <AlertTriangle className="size-3.5 shrink-0" />
             ) : (
-              <RefreshCw className="size-4 shrink-0 animate-spin" />
+              <RefreshCw className="size-3.5 shrink-0 animate-spin" />
             )}
             <span>
               {riskPausedSync
-                ? `账号 #${riskPausedSync.account_id} 触发闲鱼频率风控已自动暂停同步（冷却至 ${formatDateTime(riskPausedSync.risk_paused_until)}）`
-                : `正在同步账号 #${activeSync?.account_id} 聊天记录：会话 ${activeSync?.conversations_done ?? 0}/${activeSync?.conversations_total ?? '?'} · 已导入 ${activeSync?.messages_imported ?? 0} 条消息`}
+                ? `账号 #${riskPausedSync.account_id} 触发频率保护已暂停同步（冷却至 ${formatDateTime(riskPausedSync.risk_paused_until)}）`
+                : `正在同步账号 #${activeSync?.account_id}：会话 ${activeSync?.conversations_done ?? 0}/${activeSync?.conversations_total ?? '?'} · 已导入 ${activeSync?.messages_imported ?? 0} 条`}
             </span>
           </div>
           {activeSync && (
             <Button
+              type="button"
               variant="ghost"
               size="sm"
               className="h-6 px-2 text-xs"
+              disabled={isLocked(`chat:cancel-sync:${activeSync.account_id}`)}
               onClick={() => void handleCancelSync(activeSync.account_id)}
             >
-              <Square className="size-3" />
+              {isLocked(`chat:cancel-sync:${activeSync.account_id}`) ? (
+                <Loader2 className="size-3 animate-spin" />
+              ) : (
+                <Square className="size-3" />
+              )}
               停止
             </Button>
           )}
         </div>
       )}
 
-      {/* 3-Pane IM Workspace */}
-      <div className="grid h-[calc(100vh-15.5rem)] min-h-[540px] grid-cols-1 overflow-hidden rounded-xl border bg-card lg:grid-cols-12">
+      {/* Flush Full-Height 3-Pane IM Workspace (会话列表 | 聊天窗口 | 买家订单与快捷话术) */}
+      <div
+        className={cn(
+          'grid min-h-[500px] grid-cols-1 overflow-hidden rounded-lg border border-border bg-card md:grid-cols-12',
+          hasSyncBanner ? 'h-[calc(100vh-11rem)]' : 'h-[calc(100vh-8.5rem)]'
+        )}
+      >
         {/* LEFT PANE: Session List */}
-        <div className="flex flex-col border-b lg:col-span-3 lg:border-r lg:border-b-0 min-h-0 min-w-0 overflow-hidden">
-          <div className="space-y-2 border-b p-3">
+        <div
+          className={cn(
+            'flex min-h-0 min-w-0 flex-col overflow-hidden md:col-span-5 md:border-r md:border-border lg:col-span-3',
+            mobileShowThread ? 'hidden md:flex' : 'flex'
+          )}
+        >
+          <div className="space-y-2 border-b border-border p-2.5">
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
+                aria-label="搜索买家、商品或聊天内容"
+                autoComplete="off"
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
-                placeholder="搜索买家 / 商品 / 消息…"
+                placeholder="搜索买家、商品或内容…"
                 className="h-8 pl-8 text-xs"
               />
             </div>
+
             <div className="flex items-center justify-between gap-2">
               <Select
                 value={accountFilter}
@@ -952,7 +1168,10 @@ function ChatWorkspace(props: ChatPageProps) {
                   setConvLimit(200)
                 }}
               >
-                <SelectTrigger className="h-8 text-xs flex-1 min-w-0">
+                <SelectTrigger
+                  aria-label="按闲鱼账号筛选会话"
+                  className="h-8 min-w-0 flex-1 text-xs"
+                >
                   <SelectValue placeholder="全部账号" />
                 </SelectTrigger>
                 <SelectContent>
@@ -964,17 +1183,22 @@ function ChatWorkspace(props: ChatPageProps) {
                   ))}
                 </SelectContent>
               </Select>
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer shrink-0">
-                <Switch checked={unreadOnly} onCheckedChange={setUnreadOnly} />
-                未读
+              <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
+                <Switch
+                  checked={unreadOnly}
+                  onCheckedChange={setUnreadOnly}
+                  aria-label="仅看未读会话"
+                />
+                仅未读
               </label>
             </div>
-            <div className="grid grid-cols-3 gap-1 rounded-md bg-muted/60 p-0.5 text-[11px]">
+
+            <div className="grid grid-cols-3 gap-1 rounded-md bg-muted/55 p-0.5 text-[11px]">
               {(
                 [
                   { value: 'all', label: '全部' },
-                  { value: 'seller', label: '卖家客服' },
-                  { value: 'buyer', label: '我买到的' },
+                  { value: 'seller', label: '买家咨询' },
+                  { value: 'buyer', label: '我的买单' },
                 ] as const
               ).map((opt) => (
                 <button
@@ -982,9 +1206,9 @@ function ChatWorkspace(props: ChatPageProps) {
                   type="button"
                   onClick={() => setRoleFilter(opt.value)}
                   className={cn(
-                    'rounded px-1.5 py-1 text-center font-medium transition-colors cursor-pointer',
+                    'h-7 rounded-[5px] px-1.5 text-center font-medium transition-colors cursor-pointer',
                     roleFilter === opt.value
-                      ? 'bg-background text-foreground shadow-xs'
+                      ? 'bg-card font-semibold text-primary shadow-2xs dark:bg-primary/20 dark:text-blue-200'
                       : 'text-muted-foreground hover:text-foreground'
                   )}
                 >
@@ -994,19 +1218,19 @@ function ChatWorkspace(props: ChatPageProps) {
             </div>
           </div>
 
-          <ScrollArea className="flex-1 min-h-0 w-full">
+          <ScrollArea className="min-h-0 w-full flex-1">
             {conversationsQuery.isLoading ? (
-              <div className="space-y-2 p-3">
-                {Array.from({ length: 6 }).map((_, i) => (
-                  <Skeleton key={i} className="h-16 w-full rounded-lg" />
+              <div className="space-y-2 p-2.5">
+                {Array.from({ length: 7 }).map((_, i) => (
+                  <Skeleton key={i} className="h-14 w-full rounded-md" />
                 ))}
               </div>
             ) : filteredConversations.length === 0 ? (
               <div className="p-6 text-center text-xs text-muted-foreground">
-                暂无匹配的客服会话
+                暂无匹配的会话
               </div>
             ) : (
-              <div className="w-full min-w-0 divide-y">
+              <div className="w-full min-w-0 divide-y divide-border/70">
                 {filteredConversations.map((conv) => {
                   const isActive = activeConv?.key === conv.key
                   const convPause = getConvAiPauseInfo(conv)
@@ -1016,11 +1240,14 @@ function ChatWorkspace(props: ChatPageProps) {
                       type="button"
                       onClick={() => {
                         setSelectedKey(conv.key)
+                        setMobileShowThread(true)
                         void handleMarkRead(conv)
                       }}
                       className={cn(
-                        'flex w-full max-w-full min-w-0 overflow-hidden items-start gap-2.5 px-3 py-2.5 text-left transition-colors cursor-pointer',
-                        isActive ? 'bg-primary/10' : 'hover:bg-muted/60'
+                        'flex min-h-[60px] w-full max-w-full min-w-0 items-start gap-2.5 overflow-hidden border-l-2 px-3 py-2.5 text-left transition-colors cursor-pointer',
+                        isActive
+                          ? 'border-l-primary bg-primary/[0.07] dark:border-l-blue-400 dark:bg-primary/15'
+                          : 'border-l-transparent hover:bg-muted/45'
                       )}
                     >
                       {conv.buyerAvatar && !brokenAvatars[conv.key] ? (
@@ -1030,53 +1257,48 @@ function ChatWorkspace(props: ChatPageProps) {
                           onError={() =>
                             setBrokenAvatars((prev) => ({ ...prev, [conv.key]: true }))
                           }
-                          className="size-9 shrink-0 rounded-full object-cover bg-muted"
+                          className="size-8 shrink-0 rounded-full bg-muted object-cover"
                         />
                       ) : (
-                        <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                          <User className="size-4" />
+                        <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
+                          <User className="size-3.5" />
                         </div>
                       )}
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex min-w-0 items-center justify-between gap-1">
                           <div className="flex min-w-0 items-center gap-1">
-                            <span className="truncate text-xs font-semibold">
+                            <span className="truncate text-xs font-medium text-foreground">
                               {conv.buyerNick}
                             </span>
                             {conv.role === 'buyer' && (
-                              <Badge
-                                variant="secondary"
-                                className="h-4 shrink-0 px-1 text-[10px] font-normal"
-                              >
-                                我买到的
-                              </Badge>
+                              <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
+                                买单
+                              </span>
                             )}
-                            {conv.role !== 'buyer' && convPause.isPaused && (
-                              <Badge
-                                variant="warning"
-                                className="h-4 shrink-0 px-1 text-[10px] font-normal"
-                              >
-                                人工接管
-                              </Badge>
+                            {isConvAiActive(conv) && convPause.isPaused && (
+                              <span className="shrink-0 rounded bg-amber-500/14 px-1 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
+                                人工
+                              </span>
                             )}
                           </div>
-                          <span className="shrink-0 text-[10px] text-muted-foreground">
-                            {formatRelativeTime(conv.lastMessageAt)}
-                          </span>
+                          <RelativeTimeTicker
+                            value={conv.lastMessageAt}
+                            className="shrink-0 text-[10px] text-muted-foreground tabular-nums"
+                          />
                         </div>
                         {conv.itemTitle && (
-                          <div className="truncate text-[11px] text-primary/80">
+                          <div className="truncate text-[11px] text-muted-foreground">
                             {conv.itemTitle}
                           </div>
                         )}
                         <div className="flex min-w-0 items-center justify-between gap-2">
                           <span className="truncate text-xs text-muted-foreground">
-                            {conv.lastMessage || '（无文本消息）'}
+                            {conv.lastMessage || '（无文本内容）'}
                           </span>
                           {conv.unreadCount > 0 && (
                             <Badge
                               variant="destructive"
-                              className="h-4 min-w-4 shrink-0 px-1 text-[10px]"
+                              className="h-4 min-w-4 shrink-0 px-1 text-[10px] tabular-nums"
                             >
                               {conv.unreadCount}
                             </Badge>
@@ -1087,8 +1309,9 @@ function ChatWorkspace(props: ChatPageProps) {
                   )
                 })}
                 {conversationsTotal > conversations.length && convLimit < 500 && (
-                  <div className="p-2.5 text-center">
+                  <div className="p-2 text-center">
                     <Button
+                      type="button"
                       variant="outline"
                       size="sm"
                       className="h-7 w-full text-xs"
@@ -1100,7 +1323,7 @@ function ChatWorkspace(props: ChatPageProps) {
                       {conversationsQuery.isFetching && (
                         <Loader2 className="size-3 animate-spin" />
                       )}
-                      加载更多会话（已显示 {conversations.length} / {conversationsTotal}）
+                      加载更多（{conversations.length} / {conversationsTotal}）
                     </Button>
                   </div>
                 )}
@@ -1110,79 +1333,122 @@ function ChatWorkspace(props: ChatPageProps) {
         </div>
 
         {/* CENTER PANE: Message Thread & Composer */}
-        <div className="flex flex-col lg:col-span-6 lg:border-r min-h-0 min-w-0 overflow-hidden">
+        <div
+          className={cn(
+            'flex min-h-0 min-w-0 flex-col overflow-hidden md:col-span-7 lg:col-span-6 lg:border-r lg:border-border',
+            mobileShowThread ? 'flex' : 'hidden md:flex'
+          )}
+        >
+          {/* Mobile Back-to-List Bar (< md) */}
+          <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/25 px-3 py-2 md:hidden">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 text-xs font-medium"
+              onClick={() => setMobileShowThread(false)}
+            >
+              <ArrowLeft className="size-3.5" />
+              返回列表
+              {totalUnread > 0 && (
+                <Badge variant="destructive" className="h-4 px-1 text-[10px] tabular-nums">
+                  {totalUnread}
+                </Badge>
+              )}
+            </Button>
+            {relatedOrders.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => openOrderDetail(relatedOrders[0].order_no)}
+              >
+                <Package className="size-3.5" />
+                关联订单 ({relatedOrders.length})
+              </Button>
+            )}
+          </div>
+
           {!activeConv ? (
             isResolvingUrlTarget ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
-                <RefreshCw className="size-5 animate-spin text-muted-foreground" />
-                <div className="text-xs text-muted-foreground">
-                  正在定位买家会话…
-                </div>
+              <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-6">
+                <RefreshCw className="size-4 animate-spin text-muted-foreground" />
+                <div className="text-xs text-muted-foreground">正在定位会话…</div>
               </div>
             ) : (
               <div className="flex flex-1 items-center justify-center p-6">
                 <EmptyState
                   icon={MessageCircle}
-                  title="请选择一个买家会话"
-                  description="从左侧列表选择会话即可查看聊天记录并快捷回复。"
+                  title="选择会话查看消息"
+                  description="从左侧选择买家会话即可查看聊天记录并直接回复。"
                 />
               </div>
             )
           ) : (
             <>
               {/* Thread Header */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 min-w-0">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3.5 py-2">
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span className="truncate text-sm font-semibold">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <h2 className="truncate text-sm font-semibold text-foreground">
                       {activeConv.buyerNick}
-                    </span>
-                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
-                      {activeConv.buyerId}
-                    </span>
-                    {activeConv.role !== 'buyer' && (
-                      activeAiPause.isPaused ? (
-                        <Badge variant="warning" className="gap-1 text-[11px] shrink-0">
-                          <Pause className="size-3" />
-                          人工接管暂停中 · 剩余 {activeAiPause.remainingMinutes} 分钟
-                        </Badge>
-                      ) : (
-                        <Badge variant="success" className="gap-1 text-[11px] shrink-0">
-                          <Bot className="size-3" />
-                          AI 托管中
-                        </Badge>
-                      )
+                    </h2>
+                    {activeConv.buyerId && (
+                      <CopyableText
+                        value={activeConv.buyerId}
+                        label="买家 ID"
+                        size="xs"
+                        className="shrink-0 text-muted-foreground"
+                      />
                     )}
+                    {activeConvAiActive &&
+                      (activeAiPause.isPaused ? (
+                        <StatusBadge
+                          tone="warning"
+                          icon={<Pause className="size-3" />}
+                          label={`人工接管 · 剩 ${activeAiPause.remainingMinutes} 分钟`}
+                        />
+                      ) : (
+                        <StatusBadge
+                          tone="success"
+                          icon={<Bot className="size-3" />}
+                          label="AI 托管中"
+                        />
+                      ))}
                   </div>
                   {activeConv.itemTitle && (
                     <div className="truncate text-xs text-muted-foreground">
-                      咨询商品：{activeConv.itemTitle}
+                      {activeConv.itemTitle}
                     </div>
                   )}
                 </div>
-                <div className="flex flex-wrap items-center gap-1 shrink-0">
-                  {activeConv.role !== 'buyer' && activeConv.localId !== null && (
+
+                <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  {activeConvAiActive && activeConv.localId !== null && (
                     <Button
-                      variant={activeAiPause.isPaused ? 'default' : 'outline'}
+                      type="button"
+                      variant="outline"
                       size="sm"
-                      className="h-7 px-2.5 text-xs"
+                      className="h-7 px-2 text-xs"
                       disabled={togglingAiPause}
                       onClick={() => void handleToggleAiPause()}
                     >
                       {togglingAiPause ? (
-                        <Loader2 className="size-3.5 animate-spin" />
+                        <Loader2 className="size-3 animate-spin" />
                       ) : activeAiPause.isPaused ? (
-                        <Play className="size-3.5" />
+                        <Play className="size-3" />
                       ) : (
-                        <Pause className="size-3.5" />
+                        <Pause className="size-3" />
                       )}
-                      {activeAiPause.isPaused ? '恢复 AI 托管' : '暂停 AI'}
+                      {activeAiPause.isPaused ? '恢复 AI' : '暂停 AI'}
                     </Button>
                   )}
                   <Button
+                    type="button"
                     variant="ghost"
                     size="sm"
-                    className="h-7 px-2 text-xs"
+                    className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
                     disabled={manualSyncing || messagesQuery.isFetching}
                     onClick={() => void handleRefreshThread()}
                   >
@@ -1192,52 +1458,54 @@ function ChatWorkspace(props: ChatPageProps) {
                         (manualSyncing || messagesQuery.isFetching) && 'animate-spin'
                       )}
                     />
-                    刷新对话
+                    刷新
                   </Button>
                   {activeConv.unreadCount > 0 && (
                     <Button
+                      type="button"
                       variant="ghost"
                       size="sm"
-                      className="h-7 px-2 text-xs"
+                      className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                      disabled={isLocked(`chat:read:${activeConv.key}`)}
                       onClick={() => void handleMarkRead(activeConv)}
                     >
                       <CheckCheck className="size-3.5" />
-                      标为已读
+                      已读
                     </Button>
                   )}
                 </div>
               </div>
 
               {/* Scrollable Messages */}
-              <ScrollArea className="flex-1 min-h-0 w-full">
+              <ScrollArea className="min-h-0 w-full flex-1 bg-muted/25">
                 {messagesQuery.isLoading ? (
-                  <div className="w-full min-w-0 space-y-3 p-4">
+                  <div className="w-full min-w-0 space-y-2.5 p-4">
                     {Array.from({ length: 5 }).map((_, i) => (
-                      <Skeleton key={i} className="h-12 w-2/3 rounded-lg" />
+                      <Skeleton key={i} className="h-11 w-2/3 rounded-lg" />
                     ))}
                   </div>
                 ) : messages.length === 0 ? (
                   <div className="w-full min-w-0 p-4 py-12 text-center text-xs text-muted-foreground">
-                    暂无历史消息，可点击右上角「全量历史同步」拉取。
+                    暂无消息记录，可点击右上角更多菜单执行全量历史同步。
                   </div>
                 ) : (
-                  <div className="w-full min-w-0 space-y-3 p-4">
+                  <div className="w-full min-w-0 space-y-2.5 p-4">
                     {hasMore && nextBefore !== null && activeConv.localId !== null && (
                       <div className="flex justify-center pb-1">
                         <Button
+                          type="button"
                           variant="outline"
                           size="sm"
                           className="h-7 px-3 text-xs"
                           disabled={loadingOlder}
                           onClick={() => void handleLoadOlderMessages()}
                         >
-                          {loadingOlder && (
-                            <Loader2 className="size-3 animate-spin" />
-                          )}
-                          {loadingOlder ? '正在加载…' : '加载更早历史消息'}
+                          {loadingOlder && <Loader2 className="size-3 animate-spin" />}
+                          {loadingOlder ? '加载中…' : '加载更早消息'}
                         </Button>
                       </div>
                     )}
+
                     {messages.map((msg) => {
                       const explicitAudioUrl = msg.payload?.audio_url || ''
                       const firstPayloadUrl = msg.payload?.urls?.[0] || ''
@@ -1248,20 +1516,43 @@ function ChatWorkspace(props: ChatPageProps) {
                       const audioUrl = isAudioMsg
                         ? explicitAudioUrl || firstPayloadUrl || ''
                         : ''
-                      const isOut = msg.direction === 'out'
-                      const isSys = msg.direction === 'system' && !isAudioMsg
+                      const isRecalled =
+                        Boolean(msg.payload?.recalled) || msg.msgType === 'withdraw'
+                      const recalledOriginText = msg.payload?.origin_text?.trim() || ''
+                      const recalledDir = msg.payload?.recalled_direction
+                      const promotedRecalledBubble =
+                        msg.direction === 'system' &&
+                        msg.msgType === 'withdraw' &&
+                        Boolean(recalledOriginText) &&
+                        (recalledDir === 'out' || recalledDir === 'in')
+                      const effectiveDir = promotedRecalledBubble
+                        ? recalledDir
+                        : msg.direction
+                      const isOut = effectiveDir === 'out'
+                      const isSys = effectiveDir === 'system' && !isAudioMsg
                       if (isSys) {
                         return (
                           <div
                             key={msg.key}
                             className="text-center text-[11px] text-muted-foreground"
                           >
-                            <span className="rounded-full bg-muted px-2.5 py-0.5">
-                              {msg.content}
+                            <span
+                              className={cn(
+                                'inline-flex items-center gap-1 rounded-md px-2 py-0.5',
+                                isRecalled
+                                  ? 'border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                                  : 'bg-muted'
+                              )}
+                            >
+                              {isRecalled && <RotateCcw className="size-3 shrink-0" />}
+                              {msg.content || '[撤回了一条消息]'}
                             </span>
                           </div>
                         )
                       }
+                      const displayContent = promotedRecalledBubble
+                        ? recalledOriginText
+                        : msg.content
                       const isImageMsg =
                         !isAudioMsg &&
                         (msg.msgType === 'image' ||
@@ -1280,8 +1571,23 @@ function ChatWorkspace(props: ChatPageProps) {
                         msg.payload?.transcript ||
                         ''
                       const isTranscribing =
-                        msg.id !== null ? Boolean(transcribingIds[msg.id]) : false
+                        msg.id !== null ? isLocked(`chat:transcribe:${msg.id}`) : false
+                      const isRecalling =
+                        msg.id !== null ? isLocked(`chat:recall:${msg.id}`) : false
                       const hasCardTitle = Boolean(msg.payload?.title)
+                      const msgTs = parseTimestampMs(msg.createdAt)
+                      const currentMs = Date.now()
+                      const canRecall =
+                        isOut &&
+                        !isRecalled &&
+                        msg.id !== null &&
+                        !Number.isNaN(msgTs) &&
+                        currentMs - msgTs >= -5000 &&
+                        currentMs - msgTs <= 115_000
+                      const peerRead =
+                        typeof msg.payload?.peer_read === 'boolean'
+                          ? msg.payload.peer_read
+                          : null
 
                       return (
                         <div
@@ -1293,10 +1599,14 @@ function ChatWorkspace(props: ChatPageProps) {
                         >
                           <div
                             className={cn(
-                              'max-w-[82%] min-w-0 rounded-xl px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]',
+                              'max-w-[82%] min-w-0 rounded-lg px-3 py-2 text-sm leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]',
                               isOut
-                                ? 'bg-primary text-primary-foreground'
-                                : 'bg-muted text-foreground'
+                                ? 'chat-bubble-out bg-primary text-primary-foreground shadow-2xs'
+                                : 'chat-bubble-in border border-border/80 bg-card text-foreground shadow-2xs',
+                              isRecalled &&
+                                (isOut
+                                  ? 'border border-dashed border-primary-foreground/45 opacity-80 ring-1 ring-amber-400/50'
+                                  : 'border border-dashed border-amber-500/45 opacity-80')
                             )}
                           >
                             {isImageMsg && imageUrls.length > 0 ? (
@@ -1314,7 +1624,7 @@ function ChatWorkspace(props: ChatPageProps) {
                                           title: activeConv.buyerNick,
                                         })
                                       }
-                                      className="max-h-56 rounded-lg object-contain cursor-zoom-in bg-background/20"
+                                      className="max-h-56 rounded-md bg-background/20 object-contain cursor-zoom-in"
                                     />
                                   ))}
                                 </div>
@@ -1337,7 +1647,7 @@ function ChatWorkspace(props: ChatPageProps) {
                                     {audioDuration > 0 && (
                                       <span
                                         className={cn(
-                                          'rounded px-1.5 py-0.5 text-[11px] font-mono tabular-nums',
+                                          'rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums',
                                           isOut
                                             ? 'bg-primary-foreground/15 text-primary-foreground'
                                             : 'bg-background/70 text-muted-foreground'
@@ -1352,7 +1662,7 @@ function ChatWorkspace(props: ChatPageProps) {
                                         disabled={isTranscribing}
                                         onClick={() => void handleTranscribe(msg.id!)}
                                         className={cn(
-                                          'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60',
+                                          'inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60',
                                           isOut
                                             ? 'border-primary-foreground/30 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20'
                                             : 'border-border bg-background/80 text-foreground hover:bg-background'
@@ -1370,7 +1680,7 @@ function ChatWorkspace(props: ChatPageProps) {
                                   {transcriptText && (
                                     <div
                                       className={cn(
-                                        'rounded-md px-2.5 py-1.5 text-xs leading-relaxed',
+                                        'rounded px-2.5 py-1.5 text-xs leading-relaxed',
                                         isOut
                                           ? 'bg-primary-foreground/15 text-primary-foreground'
                                           : 'bg-background/70 text-foreground'
@@ -1403,7 +1713,7 @@ function ChatWorkspace(props: ChatPageProps) {
                                 controls
                                 preload="metadata"
                                 src={buildChatMediaUrl(videoUrl)}
-                                className="max-h-56 rounded-lg"
+                                className="max-h-56 rounded-md"
                               />
                             ) : hasCardTitle ? (
                               <div className="space-y-1">
@@ -1425,10 +1735,10 @@ function ChatWorkspace(props: ChatPageProps) {
                                     type="button"
                                     onClick={() => openOrderDetail(msg.orderNo!)}
                                     className={cn(
-                                      'mt-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium cursor-pointer',
+                                      'mt-1 inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer',
                                       isOut
                                         ? 'bg-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/30'
-                                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300 hover:bg-sky-500/25'
+                                        : 'bg-background text-foreground hover:bg-background/80'
                                     )}
                                   >
                                     <Package className="size-3" />
@@ -1437,10 +1747,48 @@ function ChatWorkspace(props: ChatPageProps) {
                                 )}
                               </div>
                             ) : (
-                              msg.content
+                              displayContent
                             )}
                           </div>
-                          <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+                            {isRecalled && (
+                              <Badge
+                                variant="warning"
+                                className="h-4 gap-0.5 px-1.5 text-[10px] font-medium"
+                              >
+                                <RotateCcw className="size-2.5" />
+                                已撤回
+                              </Badge>
+                            )}
+                            {!isRecalled && isOut && peerRead !== null && (
+                              <span
+                                className={cn(
+                                  'inline-flex items-center gap-0.5 font-medium',
+                                  peerRead
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-muted-foreground'
+                                )}
+                              >
+                                {peerRead && <CheckCheck className="size-3" />}
+                                {peerRead ? '已读' : '未读'}
+                              </span>
+                            )}
+                            {canRecall && (
+                              <button
+                                type="button"
+                                disabled={isRecalling}
+                                onClick={() => void handleRecallMessage(msg.id!)}
+                                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer disabled:opacity-50"
+                              >
+                                {isRecalling ? (
+                                  <Loader2 className="size-2.5 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="size-2.5" />
+                                )}
+                                {isRecalling ? '撤回中…' : '撤回'}
+                              </button>
+                            )}
                             {msg.auto && (
                               <Badge variant="outline" className="h-4 px-1 text-[10px]">
                                 自动回复
@@ -1450,13 +1798,13 @@ function ChatWorkspace(props: ChatPageProps) {
                               <button
                                 type="button"
                                 onClick={() => openOrderDetail(msg.orderNo!)}
-                                className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300 hover:underline cursor-pointer"
+                                className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground hover:underline cursor-pointer"
                               >
                                 <Package className="size-2.5" />
-                                订单 {msg.orderNo}
+                                #{msg.orderNo.slice(-6)}
                               </button>
                             )}
-                            <span>{formatDateTime(msg.createdAt)}</span>
+                            <span className="tabular-nums">{formatDateTime(msg.createdAt)}</span>
                           </div>
                         </div>
                       )
@@ -1466,33 +1814,111 @@ function ChatWorkspace(props: ChatPageProps) {
                 )}
               </ScrollArea>
 
-              {/* Composer */}
-              <div className="border-t bg-muted/20 p-3 space-y-2">
+              {/* Compact Composer */}
+              <div
+                className={cn(
+                  'space-y-2 border-t border-border p-2.5 transition-colors',
+                  dryRun ? 'bg-amber-500/[0.06]' : 'bg-muted/15'
+                )}
+              >
+                {dryRun && (
+                  <div
+                    role="status"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/45 bg-amber-500/12 px-2.5 py-1.5 text-xs text-amber-950 dark:text-amber-200"
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <AlertTriangle className="size-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                      试运行模式已开启：仅做链路校验，不会真实发送给买家
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setDryRun(false)}
+                      className="rounded border border-amber-600/35 bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-background/80 cursor-pointer"
+                    >
+                      切回真实发送
+                    </button>
+                  </div>
+                )}
+
+                {/* Quick Reply Chips on < lg (where right pane is hidden) */}
+                <div className="flex flex-wrap items-center gap-1.5 lg:hidden">
+                  {QUICK_REPLIES.slice(0, 4).map((qr) => (
+                    <button
+                      key={qr.label}
+                      type="button"
+                      onClick={() => handleApplyQuickReply(qr.text)}
+                      className="h-6 rounded border border-border bg-background px-2 text-[11px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+                    >
+                      {qr.label}
+                    </button>
+                  ))}
+                </div>
+
                 <Textarea
+                  ref={composerRef}
                   rows={2}
+                  aria-label="输入回复消息"
                   value={draftText}
                   onChange={(e) => setDraftText(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault()
                       void handleSendReply()
                     }
                   }}
-                  placeholder="输入回复内容…（Enter 发送，Shift+Enter 换行）"
-                  className="resize-none bg-background text-sm"
+                  placeholder={
+                    dryRun
+                      ? '输入试运行测试消息（不会真实发送）…'
+                      : '输入回复内容，按 Enter 发送，Shift + Enter 换行…'
+                  }
+                  className={cn(
+                    'resize-none bg-background text-sm',
+                    dryRun && 'border-amber-500/45'
+                  )}
                 />
-                <div className="flex items-center justify-between gap-2">
-                  <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
-                    <Switch checked={dryRun} onCheckedChange={setDryRun} />
-                    <span>试运行模式 (Dry-Run)</span>
-                  </label>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none">
+                      <Switch
+                        checked={dryRun}
+                        onCheckedChange={setDryRun}
+                        aria-label="试运行模式"
+                      />
+                      <span
+                        className={cn(
+                          dryRun && 'font-medium text-amber-800 dark:text-amber-300'
+                        )}
+                      >
+                        试运行
+                      </span>
+                    </label>
+                    {!dryRun && (
+                      <span className="hidden sm:inline text-[11px] text-muted-foreground">
+                        · 人工回复后自动回复将暂停避让
+                      </span>
+                    )}
+                  </div>
+
                   <Button
+                    type="button"
                     size="sm"
+                    variant={dryRun ? 'outline' : 'default'}
+                    className={cn(
+                      'h-8 px-3.5 text-xs font-medium',
+                      dryRun &&
+                        'border-amber-500/50 bg-amber-500/15 text-amber-950 hover:bg-amber-500/25 dark:text-amber-200'
+                    )}
                     disabled={sending || !draftText.trim()}
                     onClick={() => void handleSendReply()}
                   >
-                    <Send className="size-3.5" />
-                    {sending ? '发送中…' : dryRun ? '试运行校验' : '发送回复'}
+                    {sending ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Send className="size-3.5" />
+                    )}
+                    {sending ? '发送中…' : dryRun ? '试运行校验' : '发送'}
                   </Button>
                 </div>
               </div>
@@ -1500,23 +1926,23 @@ function ChatWorkspace(props: ChatPageProps) {
           )}
         </div>
 
-        {/* RIGHT PANE: Buyer & Order Context */}
-        <div className="hidden lg:flex lg:col-span-3 flex-col min-h-0 min-w-0 overflow-hidden">
-          <div className="border-b px-3.5 py-2.5 text-xs font-semibold text-muted-foreground">
-            买家与关联订单
+        {/* RIGHT PANE: Buyer Orders & Quick Replies */}
+        <div className="hidden min-h-0 min-w-0 flex-col overflow-hidden lg:col-span-3 lg:flex">
+          <div className="border-b border-border px-3.5 py-2.5 text-xs font-semibold text-foreground">
+            买家订单与快捷话术
           </div>
-          <ScrollArea className="flex-1 min-h-0 w-full">
+          <ScrollArea className="min-h-0 w-full flex-1">
             {!activeConv ? (
-              <div className="w-full min-w-0 p-3.5 py-8 text-center text-xs text-muted-foreground">
-                选择会话查看上下文
+              <div className="w-full min-w-0 p-4 py-8 text-center text-xs text-muted-foreground">
+                选择会话后查看关联订单与快捷话术
               </div>
             ) : (
               <div className="w-full min-w-0 space-y-4 p-3.5">
-                {/* Item Card */}
+                {/* Item Context */}
                 {activeConv.itemTitle && (
-                  <div className="rounded-lg border bg-muted/20 p-2.5 space-y-2">
-                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
-                      <ShoppingBag className="size-3.5" />
+                  <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-2.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                      <ShoppingBag className="size-3" />
                       咨询商品
                     </div>
                     <div className="flex gap-2.5">
@@ -1524,15 +1950,15 @@ function ChatWorkspace(props: ChatPageProps) {
                         <img
                           src={buildChatMediaUrl(activeConv.itemImage)}
                           alt={activeConv.itemTitle}
-                          className="size-12 shrink-0 rounded-md object-cover bg-muted"
+                          className="size-11 shrink-0 rounded bg-muted object-cover"
                         />
                       )}
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="line-clamp-2 text-xs font-medium">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="line-clamp-2 text-xs font-medium text-foreground">
                           {activeConv.itemTitle}
                         </div>
                         {activeConv.itemPrice !== null && (
-                          <div className="text-xs font-bold text-primary tabular-nums">
+                          <div className="text-xs font-semibold text-foreground tabular-nums">
                             {formatPrice(activeConv.itemPrice)}
                           </div>
                         )}
@@ -1541,74 +1967,112 @@ function ChatWorkspace(props: ChatPageProps) {
                   </div>
                 )}
 
-                <Separator />
-
-                {/* Related Orders */}
+                {/* Buyer Related Orders */}
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-muted-foreground">
+                  <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
                     <span>关联订单 ({relatedOrders.length})</span>
                   </div>
                   {relatedOrders.length === 0 ? (
-                    <div className="rounded-lg border border-dashed py-6 text-center text-xs text-muted-foreground">
-                      该买家暂无已同步订单
+                    <div className="rounded-md border border-dashed border-border py-4 text-center text-xs text-muted-foreground">
+                      该买家暂无订单
                     </div>
                   ) : (
-                    relatedOrders.map((order) => (
-                      <div
-                        key={order.id}
-                        className="rounded-lg border bg-card p-2.5 text-xs space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="font-mono text-[11px] text-muted-foreground truncate">
-                            {order.order_no}
-                          </span>
-                          <Badge
-                            variant={getOrderStatusBadgeVariant(order.status)}
-                            className="text-[10px]"
+                    <div className="space-y-2">
+                      {relatedOrders.map((order) => {
+                        const ordTone = getOrderStatusToneMeta(order)
+                        return (
+                          <div
+                            key={order.id}
+                            className="space-y-1.5 rounded-md border border-border bg-card p-2.5 text-xs"
                           >
-                            {formatOrderStatusLabel(order.status)}
-                          </Badge>
-                        </div>
-                        <div className="line-clamp-1 font-medium">
-                          {order.item_title}
-                        </div>
-                        {(order.sku_spec || order.quantity > 1) && (
-                          <div className="flex flex-wrap items-center gap-1">
-                            {order.sku_spec && (
-                              <Badge variant="outline" className="text-[10px]">
-                                {order.sku_spec}
-                              </Badge>
+                            <div className="flex items-center justify-between gap-1">
+                              <CopyableText
+                                value={order.order_no}
+                                label="订单号"
+                                truncateMaxWidth="max-w-[124px]"
+                                className="text-muted-foreground"
+                              />
+                              <StatusBadge
+                                tone={ordTone.tone}
+                                label={ordTone.shortLabel}
+                                dot={ordTone.dot}
+                                className="px-1.5 py-0 text-[10px]"
+                              />
+                            </div>
+                            <div className="line-clamp-1 font-medium text-foreground">
+                              {order.item_title}
+                            </div>
+                            {(order.sku_spec || order.quantity > 1) && (
+                              <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                                {order.sku_spec && (
+                                  <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                                    {order.sku_spec}
+                                  </span>
+                                )}
+                                {order.quantity > 1 && (
+                                  <span className="rounded bg-amber-500/14 px-1.5 py-0.5 font-mono font-medium text-amber-800 dark:text-amber-300 tabular-nums">
+                                    × {order.quantity}
+                                  </span>
+                                )}
+                              </div>
                             )}
-                            {order.quantity > 1 && (
-                              <Badge variant="warning" className="font-mono text-[10px]">
-                                × {order.quantity}
-                              </Badge>
-                            )}
+                            <div className="flex items-center justify-between pt-0.5">
+                              <span className="font-semibold text-foreground tabular-nums">
+                                {formatPrice(order.amount_cny ?? order.amount)}
+                              </span>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                                onClick={() => setDrawerOrderSnapshot(order)}
+                              >
+                                详情
+                                <Eye className="size-3" />
+                              </Button>
+                            </div>
                           </div>
-                        )}
-                        <div className="flex items-center justify-between pt-1">
-                          <span className="font-semibold text-primary tabular-nums">
-                            {formatPrice(order.amount_cny ?? order.amount)}
-                          </span>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-6 px-2 text-[11px]"
-                            onClick={() => openOrderDetail(order.order_no)}
-                          >
-                            查看订单
-                            <ExternalLink className="size-3" />
-                          </Button>
-                        </div>
-                      </div>
-                    ))
+                        )
+                      })}
+                    </div>
                   )}
+                </div>
+
+                {/* Quick Replies Panel */}
+                <div className="space-y-2 border-t border-border pt-3">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    快捷话术
+                  </div>
+                  <div className="space-y-1.5">
+                    {QUICK_REPLIES.map((qr) => (
+                      <button
+                        key={qr.label}
+                        type="button"
+                        onClick={() => handleApplyQuickReply(qr.text)}
+                        className="flex w-full flex-col gap-0.5 rounded-md border border-border bg-muted/20 px-2.5 py-2 text-left transition-colors hover:bg-accent/50 cursor-pointer"
+                      >
+                        <span className="text-xs font-medium text-foreground">
+                          {qr.label}
+                        </span>
+                        <span className="line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+                          {qr.text}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}
           </ScrollArea>
         </div>
       </div>
+
+      <OrderDrawer
+        order={drawerOrder}
+        open={Boolean(drawerOrder)}
+        onOpenChange={(open) => !open && setDrawerOrderSnapshot(null)}
+        onOpenChat={handleOpenChatFromDrawer}
+      />
 
       <ImageLightbox
         images={lightbox?.images ?? []}

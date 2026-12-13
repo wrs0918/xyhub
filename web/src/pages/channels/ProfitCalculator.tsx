@@ -1,12 +1,17 @@
 import * as React from 'react'
-import { Calculator, Crown, DollarSign, RotateCcw, ShieldAlert } from 'lucide-react'
-import { formatCurrency, formatPercent, formatPrice } from '@/lib/utils'
-import { Badge } from '@/components/ui/badge'
+import { RotateCcw } from 'lucide-react'
+import { StatusBadge } from '@/components/common/StatusBadge'
+import { cn, formatCurrency, formatPercent, formatPrice } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import {
   Table,
   TableBody,
@@ -28,56 +33,56 @@ interface ChannelCalcSpec {
 const CHANNELS: ChannelCalcSpec[] = [
   {
     id: 'xianyu',
-    name: '闲鱼 (Xianyu)',
-    subtitle: '0.6% 软件服务费，单笔 ¥60 封顶',
+    name: '闲鱼',
+    subtitle: '0.6% 平台技术服务费（单笔最高 ¥60 封顶）',
     feeRate: 0.006,
     feeCapCny: 60,
     defaultPriceMultiplier: 1.5,
   },
   {
-    id: 'ggsel',
-    name: 'GGSel / Digiseller',
-    subtitle: '12% 平台综合佣金（海外高溢价）',
-    feeRate: 0.12,
+    id: 'weidian',
+    name: '微信私域 / 微店',
+    subtitle: '约 0.6% 支付通道费，配合自助提卡码复购零佣金',
+    feeRate: 0.006,
     feeCapCny: null,
-    defaultPriceMultiplier: 2.1,
+    defaultPriceMultiplier: 1.6,
   },
   {
     id: 'sellauth',
-    name: 'SellAuth 独立站',
-    subtitle: '0% 平台抽成（仅支付通道费）',
+    name: 'SellAuth 海外独立站',
+    subtitle: '0% 平台抽成（仅支付网关费，适合外币收款）',
     feeRate: 0,
     feeCapCny: null,
     defaultPriceMultiplier: 1.9,
   },
   {
-    id: 'weidian',
-    name: '微店 / 微信私域',
-    subtitle: '0.6% 微信支付通道费 + 自助兑换码',
-    feeRate: 0.006,
+    id: 'ggsel',
+    name: 'GGSel / Digiseller',
+    subtitle: '约 12% 平台佣金（海外数字商品客单价溢价较高）',
+    feeRate: 0.12,
     feeCapCny: null,
-    defaultPriceMultiplier: 1.6,
+    defaultPriceMultiplier: 2.1,
   },
 ]
 
 export function ProfitCalculator() {
-  const [costCurrency, setCostCurrency] = React.useState<'USD' | 'CNY'>('USD')
-  const [costAmount, setCostAmount] = React.useState('4.5')
+  const [costCurrency, setCostCurrency] = React.useState<'CNY' | 'USD'>('CNY')
+  const [costAmount, setCostAmount] = React.useState('12')
   const [fxRate, setFxRate] = React.useState('7.25')
-  const [riskType, setRiskType] = React.useState<'account' | 'code'>('account')
+  const [riskType, setRiskType] = React.useState<'none' | 'code' | 'account'>('code')
   const [targetMarginPct, setTargetMarginPct] = React.useState('30')
 
   const [pricesCny, setPricesCny] = React.useState<Record<string, string>>({
-    xianyu: '59',
-    ggsel: '85',
-    sellauth: '79',
-    weidian: '65',
+    xianyu: '25',
+    weidian: '28',
+    sellauth: '35',
+    ggsel: '39',
   })
 
   const fx = Math.max(0.1, Number(fxRate) || 7.25)
   const rawCost = Math.max(0, Number(costAmount) || 0)
   const costCny = costCurrency === 'USD' ? rawCost * fx : rawCost
-  const riskRate = riskType === 'account' ? 0.15 : 0.05
+  const riskRate = riskType === 'account' ? 0.15 : riskType === 'code' ? 0.05 : 0
 
   const rows = React.useMemo(() => {
     return CHANNELS.map((ch) => {
@@ -88,7 +93,6 @@ export function ProfitCalculator() {
       const netProfitCny = priceCny - costCny - feeCny - riskReserveCny
       const marginPct = priceCny > 0 ? (netProfitCny / priceCny) * 100 : 0
 
-      // Reverse-calculate minimum price for target margin
       const targetM = Math.min(0.85, Math.max(0, (Number(targetMarginPct) || 0) / 100))
       const denom = 1 - ch.feeRate - riskRate - targetM
       const minSuggestedPrice = denom > 0.05 ? costCny / denom : null
@@ -121,256 +125,335 @@ export function ProfitCalculator() {
     const next: Record<string, string> = {}
     for (const r of rows) {
       const val = r.minSuggestedPrice ?? costCny * r.defaultPriceMultiplier
-      next[r.id] = String(Math.ceil(val))
+      next[r.id] = String(Math.max(1, Math.ceil(val)))
     }
     setPricesCny(next)
   }
 
   const resetDefaults = () => {
-    setCostCurrency('USD')
-    setCostAmount('4.5')
+    setCostCurrency('CNY')
+    setCostAmount('12')
     setFxRate('7.25')
-    setRiskType('account')
+    setRiskType('code')
     setTargetMarginPct('30')
-    setPricesCny({ xianyu: '59', ggsel: '85', sellauth: '79', weidian: '65' })
+    setPricesCny({ xianyu: '25', weidian: '28', sellauth: '35', ggsel: '39' })
   }
 
   return (
     <div className="space-y-4">
       <div className="grid gap-4 lg:grid-cols-3">
-        <Card className="lg:col-span-2">
-          <CardHeader className="pb-3">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <Calculator className="size-4 text-primary" />
-                  成本、汇率与风险准备金参数
-                </CardTitle>
-                <CardDescription>
-                  自动换算 USD/CNY 成本，并扣除各渠道佣金及售后风控准备金，实时对比净利。
-                </CardDescription>
-              </div>
-              <Button type="button" variant="ghost" size="sm" onClick={resetDefaults}>
-                <RotateCcw className="size-3.5" />
-                重置
-              </Button>
+        {/* Parameters Card */}
+        <section className="rounded-lg border border-border bg-card lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-5 py-3.5">
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">成本与定价参数</h2>
+              <p className="text-xs text-muted-foreground">
+                综合拿货成本、渠道佣金与售后损耗，测算各销售渠道单笔实际净利。
+              </p>
             </div>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid gap-4 sm:grid-cols-4">
-              <div className="space-y-1.5">
-                <Label htmlFor="calc-currency">上游计价币种</Label>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={resetDefaults}
+            >
+              <RotateCcw className="size-3.5" />
+              重置示例
+            </Button>
+          </div>
+
+          <div className="space-y-4 p-5">
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="calc-currency" className="text-xs">
+                  成本币种
+                </Label>
                 <Select
                   value={costCurrency}
-                  onValueChange={(v) => setCostCurrency(v as 'USD' | 'CNY')}
+                  onValueChange={(v) => setCostCurrency(v as 'CNY' | 'USD')}
                 >
-                  <SelectTrigger id="calc-currency">
+                  <SelectTrigger id="calc-currency" className="h-9">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="USD">美元 (USD)</SelectItem>
-                    <SelectItem value="CNY">人民币 (CNY)</SelectItem>
+                    <SelectItem value="CNY">人民币 (¥)</SelectItem>
+                    <SelectItem value="USD">美元 ($)</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="calc-cost">上游进价 ({costCurrency})</Label>
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="calc-cost" className="text-xs">
+                  单件拿货成本 ({costCurrency === 'CNY' ? '¥' : '$'})
+                </Label>
                 <Input
                   id="calc-cost"
                   type="number"
                   step="0.1"
                   min="0"
+                  className="h-9 tabular-nums"
                   value={costAmount}
                   onChange={(e) => setCostAmount(e.target.value)}
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="calc-fx">USD/CNY 汇率</Label>
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="calc-fx" className="text-xs">
+                  USD / CNY 汇率
+                </Label>
                 <Input
                   id="calc-fx"
                   type="number"
                   step="0.01"
                   min="1"
+                  className="h-9 tabular-nums"
                   value={fxRate}
                   onChange={(e) => setFxRate(e.target.value)}
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="calc-risk">商品风险类别</Label>
+              <div className="min-w-0 space-y-1.5">
+                <Label htmlFor="calc-risk" className="text-xs">
+                  商品类型与损耗预留
+                </Label>
                 <Select
                   value={riskType}
-                  onValueChange={(v) => setRiskType(v as 'account' | 'code')}
+                  onValueChange={(v) => setRiskType(v as 'none' | 'code' | 'account')}
                 >
-                  <SelectTrigger id="calc-risk">
+                  <SelectTrigger id="calc-risk" className="h-9">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="account">成品账号（15% 准备金）</SelectItem>
-                    <SelectItem value="code">兑换码/卡密（5% 准备金）</SelectItem>
+                    <SelectItem value="none">资料 / 网盘（0% 损耗）</SelectItem>
+                    <SelectItem value="code">激活码 / 卡密（5% 预留）</SelectItem>
+                    <SelectItem value="account">成品账号（15% 售后预留）</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3.5 py-2.5 text-xs">
-              <div className="flex flex-wrap items-center gap-4">
-                <span className="flex items-center gap-1 text-muted-foreground">
-                  <DollarSign className="size-3.5 text-primary" />
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/25 px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-4 text-muted-foreground">
+                <span>
                   折合人民币成本：
                   <strong className="text-foreground tabular-nums">{formatPrice(costCny)}</strong>
                 </span>
-                <span className="flex items-center gap-1 text-muted-foreground">
-                  <ShieldAlert className="size-3.5 text-amber-600" />
-                  风险准备金比例：
-                  <strong className="text-foreground tabular-nums">{Math.round(riskRate * 100)}%</strong>
+                <span>
+                  售后风险预留：
+                  <strong className="text-foreground tabular-nums">
+                    {Math.round(riskRate * 100)}%
+                  </strong>
                 </span>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="text-muted-foreground">目标净利率</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <Label htmlFor="calc-target-margin" className="text-xs text-muted-foreground">
+                  目标净利率
+                </Label>
                 <Input
+                  id="calc-target-margin"
                   type="number"
                   min="5"
                   max="80"
                   value={targetMarginPct}
                   onChange={(e) => setTargetMarginPct(e.target.value)}
-                  className="h-7 w-16 text-xs text-center"
+                  className="h-8 w-16 bg-background text-center text-xs tabular-nums"
                 />
                 <span className="text-muted-foreground">%</span>
-                <Button type="button" variant="secondary" size="sm" onClick={applySuggestedPrices}>
-                  一键套用建议价
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={applySuggestedPrices}
+                >
+                  按目标利润率推算售价
                 </Button>
               </div>
             </div>
-          </CardContent>
-        </Card>
+          </div>
+        </section>
 
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">最优套利渠道推荐</CardTitle>
-            <CardDescription>基于当前售价与风险准备金测算</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
+        {/* Highest Net Profit Summary Card */}
+        <section className="flex flex-col justify-between rounded-lg border border-border bg-card p-5">
+          <div className="space-y-1">
+            <div className="text-xs font-medium text-muted-foreground">单笔最高净利渠道</div>
             {bestChannelId ? (
               (() => {
                 const best = rows.find((r) => r.id === bestChannelId)!
                 return (
-                  <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
+                  <div className="space-y-3 pt-1">
                     <div className="flex items-center gap-2">
-                      <Crown className="size-4 text-emerald-600" />
-                      <span className="font-semibold text-emerald-800 dark:text-emerald-300">
-                        {best.name}
-                      </span>
+                      <span className="text-sm font-semibold text-foreground">{best.name}</span>
+                      <StatusBadge tone="success" label="最优净利" />
                     </div>
-                    <div className="text-2xl font-bold tracking-tight tabular-nums text-emerald-700 dark:text-emerald-400">
+                    <div className="text-2xl font-semibold tracking-tight tabular-nums text-emerald-700 dark:text-emerald-400">
                       +{formatPrice(best.netProfitCny)}
-                      <span className="ml-1.5 text-xs font-normal text-muted-foreground">
-                        ({formatCurrency(best.netProfitUsd, 'USD')})
-                      </span>
                     </div>
-                    <div className="text-xs text-muted-foreground">
-                      预估净利率 <strong>{formatPercent(best.marginPct)}</strong> · 扣佣金{' '}
-                      {formatPrice(best.feeCny)} · 扣风控准备金 {formatPrice(best.riskReserveCny)}
+                    <div className="space-y-1 border-t border-border/60 pt-2.5 text-xs text-muted-foreground tabular-nums">
+                      <div>净利率：{formatPercent(best.marginPct)}</div>
+                      <div>
+                        渠道手续费 {formatPrice(best.feeCny)} · 售后预留{' '}
+                        {formatPrice(best.riskReserveCny)}
+                      </div>
                     </div>
                   </div>
                 )
               })()
             ) : (
-              <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-xs text-destructive">
-                当前所有渠道测算均处于亏损状态，请提高售价或降低上游成本。
+              <div className="mt-2 rounded-md border border-destructive/30 bg-destructive/[0.06] p-3 text-xs text-destructive">
+                当前设定售价低于综合成本（处于亏损区间），请上调售价或点击左侧推算建议售价。
               </div>
             )}
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
-              注：成品账号类（ChatGPT/Claude/Gemini）建议预留 15% 售后换号准备金；官方兑换码/卡密类建议预留 5% 准备金。
-            </p>
-          </CardContent>
-        </Card>
+          </div>
+
+          <p className="mt-4 text-[11px] leading-relaxed text-muted-foreground">
+            注：闲鱼技术服务费率为 0.6%，成品账号类商品建议保留 15% 换号准备金以反映真实落袋净利。
+          </p>
+        </section>
       </div>
 
-      <Card>
-        <CardContent className="p-0">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>销售渠道</TableHead>
-                <TableHead className="w-40">售价 (CNY)</TableHead>
-                <TableHead className="text-right">折合美元</TableHead>
-                <TableHead className="text-right">平台佣金</TableHead>
-                <TableHead className="text-right">风控准备金</TableHead>
-                <TableHead className="text-right">建议最低价</TableHead>
-                <TableHead className="text-right">预估净利</TableHead>
-                <TableHead className="text-right">净利率</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((r) => {
-                const isBest = r.id === bestChannelId
-                const isLoss = r.netProfitCny < 0
-                return (
-                  <TableRow key={r.id} className={isBest ? 'bg-emerald-500/5' : undefined}>
-                    <TableCell>
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium">{r.name}</span>
-                        {isBest && (
-                          <Badge className="bg-emerald-600 text-white text-[10px]">最高净利</Badge>
-                        )}
-                      </div>
-                      <div className="text-xs text-muted-foreground">{r.subtitle}</div>
-                    </TableCell>
-                    <TableCell>
-                      <Input
-                        type="number"
-                        step="1"
-                        min="0"
-                        value={pricesCny[r.id] ?? ''}
-                        onChange={(e) =>
-                          setPricesCny((prev) => ({ ...prev, [r.id]: e.target.value }))
-                        }
-                        className="h-8 w-28 tabular-nums"
-                      />
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums text-xs text-muted-foreground">
-                      {formatCurrency(r.priceUsd, 'USD')}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums text-xs">
-                      {formatPrice(r.feeCny)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums text-xs">
-                      {formatPrice(r.riskReserveCny)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums text-xs text-muted-foreground">
-                      {r.minSuggestedPrice ? formatPrice(Math.ceil(r.minSuggestedPrice)) : '—'}
-                    </TableCell>
-                    <TableCell
-                      className={`text-right font-semibold tabular-nums ${
-                        isLoss
-                          ? 'text-destructive'
-                          : 'text-emerald-600 dark:text-emerald-400'
-                      }`}
-                    >
-                      {r.netProfitCny >= 0 ? `+${formatPrice(r.netProfitCny)}` : formatPrice(r.netProfitCny)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      <Badge
-                        variant={isLoss ? 'destructive' : r.marginPct >= 20 ? 'outline' : 'secondary'}
-                        className={
-                          !isLoss && r.marginPct >= 20
-                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                            : undefined
-                        }
-                      >
-                        {formatPercent(r.marginPct)}
-                      </Badge>
-                    </TableCell>
-                  </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
-        </CardContent>
-      </Card>
+      {/* Mobile Cards */}
+      <div className="space-y-3 md:hidden">
+        {rows.map((r) => {
+          const isBest = r.id === bestChannelId
+          const isLoss = r.netProfitCny < 0
+          return (
+            <div
+              key={r.id}
+              className="rounded-lg border border-border bg-card p-4 space-y-3"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-semibold">{r.name}</span>
+                    {isBest && <StatusBadge tone="success" label="最高净利" />}
+                  </div>
+                  <p className="text-xs text-muted-foreground">{r.subtitle}</p>
+                </div>
+                <div className="text-right">
+                  <div
+                    className={cn(
+                      'text-base font-semibold tabular-nums',
+                      isLoss ? 'text-destructive' : 'text-emerald-700 dark:text-emerald-400'
+                    )}
+                  >
+                    {r.netProfitCny >= 0
+                      ? `+${formatPrice(r.netProfitCny)}`
+                      : formatPrice(r.netProfitCny)}
+                  </div>
+                  <div className="text-[11px] text-muted-foreground tabular-nums">
+                    净利率 {formatPercent(r.marginPct)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-md border border-border bg-muted/25 p-2.5 text-xs">
+                <Label htmlFor={`mobile-price-${r.id}`} className="text-xs font-medium">
+                  设定售价 (¥)
+                </Label>
+                <Input
+                  id={`mobile-price-${r.id}`}
+                  type="number"
+                  step="1"
+                  min="0"
+                  value={pricesCny[r.id] ?? ''}
+                  onChange={(e) =>
+                    setPricesCny((prev) => ({ ...prev, [r.id]: e.target.value }))
+                  }
+                  className="h-8 w-28 bg-background tabular-nums text-right"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
+                <span>手续费：{formatPrice(r.feeCny)}</span>
+                <span>
+                  建议最低价：
+                  <strong className="text-foreground">
+                    {r.minSuggestedPrice ? formatPrice(Math.ceil(r.minSuggestedPrice)) : '—'}
+                  </strong>
+                </span>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+
+      {/* Desktop Comparison Table */}
+      <div className="hidden md:block overflow-hidden rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>销售渠道</TableHead>
+              <TableHead className="w-36">设定售价 (¥)</TableHead>
+              <TableHead className="text-right">折合美元</TableHead>
+              <TableHead className="text-right">平台手续费</TableHead>
+              <TableHead className="text-right">售后预留</TableHead>
+              <TableHead className="text-right">建议最低价</TableHead>
+              <TableHead className="text-right">单笔净利</TableHead>
+              <TableHead className="text-right">净利率</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((r) => {
+              const isBest = r.id === bestChannelId
+              const isLoss = r.netProfitCny < 0
+              return (
+                <TableRow key={r.id}>
+                  <TableCell>
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium text-foreground">{r.name}</span>
+                      {isBest && <StatusBadge tone="success" label="最高净利" />}
+                    </div>
+                    <div className="text-xs text-muted-foreground">{r.subtitle}</div>
+                  </TableCell>
+                  <TableCell>
+                    <Input
+                      type="number"
+                      step="1"
+                      min="0"
+                      aria-label={`${r.name} 设定售价`}
+                      value={pricesCny[r.id] ?? ''}
+                      onChange={(e) =>
+                        setPricesCny((prev) => ({ ...prev, [r.id]: e.target.value }))
+                      }
+                      className="h-8 w-28 tabular-nums"
+                    />
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums text-xs text-muted-foreground">
+                    {formatCurrency(r.priceUsd, 'USD')}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums text-xs">
+                    {formatPrice(r.feeCny)}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums text-xs">
+                    {formatPrice(r.riskReserveCny)}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums text-xs text-muted-foreground">
+                    {r.minSuggestedPrice ? formatPrice(Math.ceil(r.minSuggestedPrice)) : '—'}
+                  </TableCell>
+                  <TableCell
+                    className={cn(
+                      'text-right font-semibold tabular-nums',
+                      isLoss ? 'text-destructive' : 'text-emerald-700 dark:text-emerald-400'
+                    )}
+                  >
+                    {r.netProfitCny >= 0
+                      ? `+${formatPrice(r.netProfitCny)}`
+                      : formatPrice(r.netProfitCny)}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    <StatusBadge
+                      tone={isLoss ? 'danger' : r.marginPct >= 20 ? 'success' : 'neutral'}
+                      label={formatPercent(r.marginPct)}
+                    />
+                  </TableCell>
+                </TableRow>
+              )
+            })}
+          </TableBody>
+        </Table>
+      </div>
     </div>
   )
 }

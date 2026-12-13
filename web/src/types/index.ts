@@ -56,27 +56,49 @@ export interface DashboardData {
 
 export interface AppSettings {
   automation_enabled: boolean
+  message_jitter_enabled?: boolean
+  fx_rate_usd_cny?: number
+  watchdog_interval_sec?: number
   api_token: string
   mcp_endpoint: string
   ai_base_url: string
   ai_api_key_set: boolean
   ai_model: string
+  ai_proxy_url?: string
   amap_key_set: boolean
   notify_wecom_bot_id: string
   notify_wecom_secret_set: boolean
   notify_wecom_chat_ids: string[]
   notify_webhook_url: string
   notify_events: string[]
+  notify_active_count?: number
+  notify_active_channels?: string[]
   rate_default_text: string
   polish_hour: number
+  polish_hours?: string
+  public_base_url?: string
+  confirm_nudge_enabled?: boolean
+  confirm_nudge_hours?: number
+  confirm_nudge_text?: string
+  watchdog_oos_strategy?: string
+  watchdog_hike_price_cny?: number
+  cookiecloud_enabled?: boolean
+  cookiecloud_url?: string
+  cookiecloud_uuid?: string
+  cookiecloud_password_set?: boolean
 }
 
 export interface SettingsPatchPayload {
   automation_enabled?: boolean
+  message_jitter_enabled?: boolean
+  fx_rate_usd_cny?: number
+  watchdog_interval_sec?: number
   regenerate_api_token?: boolean
   ai_base_url?: string
   ai_api_key?: string
+  clear_ai_api_key?: boolean
   ai_model?: string
+  ai_proxy_url?: string
   amap_key?: string
   notify_wecom_bot_id?: string
   notify_wecom_secret?: string
@@ -85,6 +107,56 @@ export interface SettingsPatchPayload {
   notify_events?: string[]
   rate_default_text?: string
   polish_hour?: number
+  polish_hours?: string
+  public_base_url?: string
+  confirm_nudge_enabled?: boolean
+  confirm_nudge_hours?: number
+  confirm_nudge_text?: string
+  watchdog_oos_strategy?: string
+  watchdog_hike_price_cny?: number
+  cookiecloud_enabled?: boolean
+  cookiecloud_url?: string
+  cookiecloud_uuid?: string
+  cookiecloud_password?: string
+  clear_cookiecloud_password?: boolean
+}
+
+export interface AiTestRequest {
+  ai_base_url?: string
+  ai_api_key?: string
+  ai_model?: string
+  ai_proxy_url?: string
+}
+
+export interface AiTestResponse {
+  ok: boolean
+  model?: string
+  base_url?: string
+  reply?: string
+  latency_ms?: number
+  message?: string
+}
+
+export interface AiModelInfo {
+  id: string
+  display_name?: string
+  owned_by?: string
+  description?: string
+}
+
+export interface AiModelsRequest {
+  ai_base_url?: string
+  ai_api_key?: string
+  ai_proxy_url?: string
+}
+
+export interface AiModelsResponse {
+  ok: boolean
+  base_url?: string
+  models: AiModelInfo[]
+  count: number
+  latency_ms?: number
+  message?: string
 }
 
 export interface Account {
@@ -102,6 +174,9 @@ export interface Account {
   cookie_status: string
   last_seen_at: string | null
   last_error: string | null
+  last_keepalive_at?: string | null
+  keepalive_status?: string
+  keepalive_error?: string | null
 }
 
 export interface AccountPatchPayload {
@@ -125,7 +200,245 @@ export interface QrStartResponse {
   session_id: string
   qr_url: string
   qr_content: string
+  app_jump_url?: string
   expires_in: number
+}
+
+export interface AccountKeepaliveInfo {
+  account_id: number | string
+  success: boolean
+  cookie_rotated?: boolean
+  session_expired?: boolean
+  risk_blocked?: boolean
+  method?: string
+  message: string
+  checked_at?: string | null
+}
+
+export interface AccountKeepaliveResponse {
+  keepalive: AccountKeepaliveInfo
+  account: Account
+}
+
+export interface BrowserKeeperStatus {
+  available: boolean
+  browser_bin?: string
+  profile_root: string
+  active_sessions: number[]
+  profiled_accounts: Record<string, string>
+  error?: string
+}
+
+export interface BrowserRefreshResult {
+  success: boolean
+  account_id: number
+  cookie_rotated: boolean
+  cookies_count: number
+  logged_in: boolean
+  risk_blocked: boolean
+  current_url: string
+  message: string
+  duration_ms: number
+}
+
+export interface BrowserRefreshResponse {
+  refresh: BrowserRefreshResult
+  account: Account
+}
+
+export interface BrowserInteractiveState {
+  active: boolean
+  account_id: number
+  viewport_w: number
+  viewport_h: number
+  current_url: string
+  title: string
+  logged_in: boolean
+  synced: boolean
+  account_key?: string
+  nickname?: string
+  cookies_count: number
+  screenshot_b64?: string
+  message?: string
+  expires_in_sec: number
+}
+
+export interface BrowserSessionActionPayload {
+  type: 'click' | 'drag' | 'type' | 'key' | 'navigate' | 'reload' | 'sync'
+  x?: number
+  y?: number
+  to_x?: number
+  to_y?: number
+  text?: string
+  key?: string
+  url?: string
+}
+
+export interface ReloginLinkResponse {
+  token: string
+  path: string
+  url: string
+  expires_at: string
+}
+
+export interface PublicReloginInfo {
+  valid: boolean
+  account_db_id?: number
+  nickname?: string
+  cookie_status?: string
+  expires_at?: string
+  message?: string
+}
+
+export type ExposureDiagnosis = 'hot' | 'low_conversion' | 'zombie' | 'healthy' | string
+
+export interface ExposureSummary {
+  total_online: number
+  total_views: number
+  total_wants: number
+  avg_want_rate: number
+  polished_today: number
+  unpolished_online: number
+  zombie_count: number
+  hot_count: number
+  low_conv_count: number
+  polish_hours?: string
+}
+
+export interface ExposureItemInsight {
+  item_id: string
+  account_id: number
+  title: string
+  price_cny: number
+  view_count: number
+  want_count: number
+  want_rate: number
+  days_online: number
+  polished_at?: string | null
+  can_polish_now: boolean
+  diagnosis: ExposureDiagnosis
+  suggestion: string
+  oos_protected?: boolean
+  pre_oos_price_cny?: number | null
+}
+
+export interface RelistPreviewRequest {
+  item_id: string
+  custom_title?: string
+  custom_description?: string
+  new_price_cny?: number
+}
+
+export interface RelistPreviewResponse {
+  item_id: string
+  account_id: number
+  product_id?: number | null
+  old_title: string
+  new_title: string
+  old_description: string
+  new_description: string
+  old_price_cny: number
+  new_price_cny: number
+  image_count: number
+  image_urls: string[]
+  used_ai: boolean
+  rewrite_source: 'ai' | 'seo_template' | string
+  compliance_verdict: 'pass' | 'warn' | 'block' | string
+  compliance_warnings: string[]
+}
+
+export interface RelistExecuteRequest {
+  item_id: string
+  title: string
+  description: string
+  price_cny: number
+  refresh_image: boolean
+  mode: 'now' | 'schedule_peak'
+  peak_hour_cst?: number
+}
+
+export interface RelistExecuteResponse {
+  success: boolean
+  mode: 'now' | 'schedule_peak' | string
+  old_item_id: string
+  new_item_id?: string | null
+  new_item_url?: string | null
+  listing_id?: number | null
+  scheduled_at?: string | null
+  old_unshelved: boolean
+  images_refreshed: boolean
+  message: string
+}
+
+export interface ExposurePlaybook {
+  title: string
+  tip: string
+  impact: string
+}
+
+export interface ExposureInsightsResponse {
+  summary: ExposureSummary
+  items: ExposureItemInsight[]
+  playbooks: ExposurePlaybook[]
+}
+
+export interface PolishBatchResultItem {
+  item_id: string
+  success: boolean
+  message: string
+}
+
+export interface PolishBatchResponse {
+  polished: number
+  failed: number
+  results: PolishBatchResultItem[]
+}
+
+export interface NotificationLogEntry {
+  id: number
+  event: string
+  title: string
+  channel: string
+  success: boolean
+  detail: string
+  created_at: string
+}
+
+export interface NotificationChannelDTO {
+  id: string
+  label: string
+  category?: string
+  free_no_realname?: boolean
+  enabled: boolean
+  configured: boolean
+  config: Record<string, unknown>
+}
+
+export interface NotificationChannelsResponse {
+  active_count: number
+  active_channels: string[]
+  active_labels?: string[]
+  channels: NotificationChannelDTO[]
+}
+
+export interface NotificationChannelUpdatePayload {
+  enabled?: boolean
+  config?: Record<string, unknown>
+  clear_secret?: boolean
+}
+
+export interface NotificationChannelUpdateResponse {
+  channel: NotificationChannelDTO
+  active_count: number
+  active_channels: string[]
+  active_labels?: string[]
+}
+
+export interface TestSingleChannelResponse {
+  ok: boolean
+  channel: string
+  detail: string
+  latency_ms: number
 }
 
 export interface QrPollResponse {
@@ -289,6 +602,8 @@ export interface ListingPublishResponse {
   dry_run: boolean
   status: string
   platform_item_id?: string | null
+  effective_quantity?: number
+  quantity_adjusted?: boolean
   preview?: Record<string, unknown>
   message: string
 }
@@ -301,6 +616,8 @@ export interface PresetPublishResponse {
   listing_id?: number
   status?: string
   platform_item_id?: string | null
+  effective_quantity?: number
+  quantity_adjusted?: boolean
   preview?: Record<string, unknown>
   warnings?: string[]
   duplicate_online_item_ids?: string[]
@@ -330,6 +647,7 @@ export interface DeliveryProduct {
   auto_relist: boolean
   active: boolean
   stock_available: number
+  stock_locked?: number
   stock_used: number
   stock_expired?: number
   supplier_id?: number | null
@@ -342,6 +660,8 @@ export interface DeliveryProduct {
   supplier_adapter?: string | null
   warranty_type?: string
   auto_downshelf_on_oos?: boolean
+  oos_strategy?: string
+  oos_hike_price_cny?: number
   upstream_stock?: number | null
   upstream_cost_cny?: number | null
   upstream_checked_at?: string | null
@@ -373,6 +693,8 @@ export interface DeliveryProductInput {
   max_cost_cny?: number | null
   warranty_type?: string
   auto_downshelf_on_oos?: boolean
+  oos_strategy?: string
+  oos_hike_price_cny?: number
 }
 
 export interface InventoryItemRecord {
@@ -382,12 +704,17 @@ export interface InventoryItemRecord {
   content?: string
   consumed: boolean
   expired?: boolean
-  status?: 'available' | 'consumed' | 'expired' | string
+  status?: 'available' | 'locked' | 'consumed' | 'expired' | string
   batch_tag?: string
   expires_at?: string | null
   order_id?: number | null
   consumed_order_id?: number | null
   order_no?: string | null
+  locked_order_id?: number | null
+  locked_order_no?: string | null
+  locked_sku_key?: string | null
+  locked_at?: string | null
+  lock_expires_at?: string | null
   created_at?: string
   consumed_at?: string | null
 }
@@ -403,6 +730,26 @@ export interface InventoryImportResponse {
   skipped_duplicates: number
   available: number
   available_count?: number
+  dry_run?: boolean
+  total_lines?: number
+  intra_duplicates?: number
+  existing_available_conflicts?: number
+  existing_locked_conflicts?: number
+  existing_consumed_conflicts?: number
+  existing_conflicts?: number
+  net_importable?: number
+}
+
+export interface StockImportDryRunResponse {
+  dry_run: boolean
+  total_lines: number
+  intra_duplicates: number
+  existing_available_conflicts: number
+  existing_locked_conflicts: number
+  existing_consumed_conflicts: number
+  existing_conflicts: number
+  net_importable: number
+  available: number
 }
 
 export interface StockImportPayload {
@@ -410,6 +757,7 @@ export interface StockImportPayload {
   expires_at?: string | null
   batch_tag?: string
   skip_duplicates?: boolean
+  dry_run?: boolean
 }
 
 export interface StockDedupResponse {
@@ -429,6 +777,22 @@ export interface StockPurgeResponse {
   available_count?: number
 }
 
+export type OrderErrorCategory =
+  | 'AUTH_EXPIRED'
+  | 'RISK_RGV587'
+  | 'RULE_UNBOUND'
+  | 'STOCK_INSUFFICIENT'
+  | 'SUPPLIER_TIMEOUT'
+  | 'SUPPLIER_COST_INVERTED'
+  | 'IM_DISCONNECTED'
+  | 'IM_SEND_REJECTED'
+  | 'CONSIGN_STATUS_MISMATCH'
+  | 'DB_CONTENTION'
+  | 'INTERNAL_ERR'
+  | string
+
+export type OrderStockLockState = 'none' | 'locked' | 'consumed' | string
+
 export interface OrderRecord {
   id: number
   order_no: string
@@ -441,6 +805,7 @@ export interface OrderRecord {
   conversation_id: string
   item_title: string
   sku_spec?: string
+  sku_key?: string | null
   quantity: number
   amount_cny?: number
   amount?: number
@@ -449,6 +814,7 @@ export interface OrderRecord {
   paid_at?: string | null
   shipped_at?: string | null
   completed_at?: string | null
+  nudge_sent_at?: string | null
   rated_at?: string | null
   item_image?: string | null
   fulfillment_status: string
@@ -458,6 +824,57 @@ export interface OrderRecord {
   cost_cny?: number | null
   supplier_id?: number | null
   upstream_order_id?: string | null
+  msg_sent?: boolean | number | null
+  ship_confirmed?: boolean | number | null
+  stock_lock_state?: OrderStockLockState | null
+  error_category?: OrderErrorCategory | null
+  error_code?: string | null
+  retryable?: boolean | number | null
+  failed_stage?: string | null
+  retry_count?: number | null
+  last_error_at?: string | null
+  is_history?: boolean | number | null
+}
+
+export interface OrderOperationLogEntry {
+  id: number
+  order_id?: number | null
+  order_no: string
+  sku_key: string
+  event_type: string
+  stage: string
+  actor: string
+  status: 'ok' | 'warn' | 'error' | string
+  error_category?: string
+  error_code?: string
+  duration_ms: number
+  summary: string
+  metadata_json?: string
+  created_at: string
+}
+
+export interface OrderLogsResponse {
+  order_id: number
+  order_no: string
+  logs: OrderOperationLogEntry[]
+}
+
+export interface OrderReleaseStockResponse {
+  ok: boolean
+  released: number
+  message: string
+}
+
+export interface OrdersSummaryResponse {
+  total?: number
+  pending_ship?: number
+  shipped?: number
+  completed?: number
+  refund?: number
+  abnormal?: number
+  failed?: number
+  delivery_pending?: number
+  [key: string]: number | undefined
 }
 
 export interface OrderCostUpdatePayload {
@@ -501,6 +918,44 @@ export interface OrderActionResponse {
   message: string
 }
 
+export interface OrderNudgeRequest {
+  dry_run?: boolean
+  custom_text?: string
+}
+
+export interface OrderNudgeResponse {
+  order_id: number
+  order_no: string
+  dry_run: boolean
+  sent: boolean
+  message: string
+  nudge_text: string
+}
+
+export interface CookieCloudCredentialsResponse {
+  uuid: string
+  password: string
+  push_server_url: string
+}
+
+export interface CookieCloudPullRequest {
+  url?: string
+  uuid?: string
+  password?: string
+}
+
+export interface CookieCloudPullResponse {
+  success: boolean
+  account_db_id: number
+  account_id: string
+  nickname: string
+  cookies_merged: number
+  has_x5sec: boolean
+  domains_found: string[]
+  source: string
+  message: string
+}
+
 export interface ChatMessagePayload {
   urls?: string[]
   audio_url?: string
@@ -513,6 +968,14 @@ export interface ChatMessagePayload {
   snapshot?: string
   width?: number
   height?: number
+  recalled?: boolean
+  recalled_at?: string
+  recalled_by?: string
+  recalled_direction?: 'in' | 'out' | string
+  origin_text?: string
+  peer_read?: boolean
+  peer_read_at?: string
+  self_read?: boolean
 }
 
 export interface ChatMessageRecord {
@@ -572,7 +1035,9 @@ export interface AiCsConfig {
   ai_enabled?: boolean
   ai_api_key_set?: boolean
   ai_base_url?: string
+  ai_api_key?: string
   ai_model?: string
+  ai_proxy_url?: string
   ai_cs_enabled: boolean
   ai_cs_system_prompt: string
   default_system_prompt?: string
@@ -581,6 +1046,11 @@ export interface AiCsConfig {
 }
 
 export interface AiCsConfigPatch {
+  ai_base_url?: string
+  ai_api_key?: string
+  clear_ai_api_key?: boolean
+  ai_model?: string
+  ai_proxy_url?: string
   ai_cs_enabled?: boolean
   ai_cs_system_prompt?: string
   ai_cs_max_discount_pct?: number
@@ -850,6 +1320,7 @@ export interface ChannelProfitRow {
   gross_revenue_cny: number
   cost_cny: number
   fee_cny: number
+  risk_reserve_cny?: number
   refund_cny: number
   net_profit_cny: number
   margin_pct: number
@@ -906,7 +1377,12 @@ export interface WatchdogProductCheck {
   upstream_cost_cny?: number | null
   default_price_cny?: number
   margin_cny?: number | null
-  action_taken?: 'none' | 'downshelf' | 'reshelf' | 'alert' | string
+  alert_reason?: string
+  alert_message?: string
+  action_taken?: 'none' | 'downshelf' | 'reshelf' | 'alert' | 'price_hike' | 'price_restore' | string
+  oos_strategy?: string
+  price_protected?: boolean
+  price_restored?: boolean
   affected_items?: string[]
   error?: string | null
   checked_at?: string
@@ -922,14 +1398,44 @@ export interface WatchdogStatus {
   oos_count: number
   downshelf_count: number
   inversion_count: number
+  oos_strategy?: string
+  price_protected_count?: number
+  price_restored_count?: number
   last_error?: string | null
   results: WatchdogProductCheck[]
+}
+
+export interface WatchdogApplyStrategyRequest {
+  oos_strategy: 'price_hike' | 'downshelf' | 'alert_only'
+  oos_hike_price_cny?: number
+}
+
+export interface WatchdogApplyStrategyResponse {
+  updated_products: number
+  oos_strategy: string
+  oos_hike_price_cny: number
 }
 
 export interface SupplierBalance {
   amount: number
   currency: string
   checked_at?: string | null
+}
+
+export interface SupplierDeliveryProfile {
+  has_order_api?: boolean
+  order_method?: string
+  order_path?: string
+  content_path?: string
+  content_multi_path?: string
+  order_id_path?: string
+  idempotency_header?: string
+  supports_price_lookup?: boolean
+  supports_order_lookup?: boolean
+  supports_balance?: boolean
+  currency?: string
+  fx?: number
+  auth_type?: string
 }
 
 export interface SupplierRecord {
@@ -942,6 +1448,7 @@ export interface SupplierRecord {
   has_key: boolean
   config: Record<string, unknown>
   capabilities?: Partial<Record<'balance' | 'catalog' | 'price_lookup' | 'order_lookup', boolean>>
+  delivery_profile?: SupplierDeliveryProfile
   last_status: 'ok' | 'error' | 'unknown' | string
   last_error?: string | null
   balance: SupplierBalance | null

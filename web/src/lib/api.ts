@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountKeepaliveResponse,
   AccountPatchPayload,
   AccountVerifyResult,
   AiCopyResponse,
@@ -7,11 +8,19 @@ import type {
   AiCsConfigPatch,
   AiCsTestPayload,
   AiCsTestResponse,
+  AiModelsRequest,
+  AiModelsResponse,
+  AiTestRequest,
+  AiTestResponse,
   AppSettings,
   AuditInsightsResult,
   AuthMeResponse,
   AutoReplyRule,
   AutoReplyRuleInput,
+  BrowserInteractiveState,
+  BrowserKeeperStatus,
+  BrowserRefreshResponse,
+  BrowserSessionActionPayload,
   ChannelConfig,
   ChannelConfigInput,
   ChatMessageRecord,
@@ -19,10 +28,14 @@ import type {
   ComplianceRuleUpsertInput,
   ComplianceScanResult,
   ConversationAiPauseResponse,
+  CookieCloudCredentialsResponse,
+  CookieCloudPullRequest,
+  CookieCloudPullResponse,
   DashboardData,
   DeliveryProduct,
   DeliveryProductInput,
   EvidencePack,
+  ExposureInsightsResponse,
   InventoryImportResponse,
   InventoryListResponse,
   ItemEditPayload,
@@ -34,30 +47,51 @@ import type {
   ListingPublishResponse,
   MarketSearchResponse,
   MediaUploadResponse,
+  NotificationChannelUpdatePayload,
+  NotificationChannelUpdateResponse,
+  NotificationChannelsResponse,
+  NotificationLogEntry,
   OpenConversationPayload,
   OpenConversationResponse,
   OrderActionResponse,
   OrderCostUpdatePayload,
   OrderCostUpdateResponse,
+  OrderLogsResponse,
+  OrderNudgeRequest,
+  OrderNudgeResponse,
+  OrderOperationLogEntry,
   OrderRecord,
+  OrderReleaseStockResponse,
+  OrdersSummaryResponse,
   OrderSyncResponse,
+  PolishBatchResponse,
   PresetPublishResponse,
   ProfitAnalytics,
+  PublicReloginInfo,
   QrPollResponse,
   QrStartResponse,
   RedeemCode,
   RedeemCodeBatchInput,
   RedeemResult,
+  RelistExecuteRequest,
+  RelistExecuteResponse,
+  RelistPreviewRequest,
+  RelistPreviewResponse,
+  ReloginLinkResponse,
   SettingsPatchPayload,
   SpecMapping,
   SpecMappingInput,
   StockDedupResponse,
+  StockImportDryRunResponse,
   StockImportPayload,
   StockPurgePayload,
   StockPurgeResponse,
   SupplierInput,
   SupplierRecord,
   SyncOrdersCostResponse,
+  TestSingleChannelResponse,
+  WatchdogApplyStrategyRequest,
+  WatchdogApplyStrategyResponse,
   WatchdogStatus,
   XianyuAddress,
   XianyuCategory,
@@ -300,6 +334,7 @@ function normalizeAiCsConfig(raw: Record<string, unknown>): AiCsConfig {
       raw.ai_api_key_set !== undefined ? Boolean(raw.ai_api_key_set) : undefined,
     ai_base_url: typeof raw.ai_base_url === 'string' ? raw.ai_base_url : undefined,
     ai_model: typeof raw.ai_model === 'string' ? raw.ai_model : undefined,
+    ai_proxy_url: typeof raw.ai_proxy_url === 'string' ? raw.ai_proxy_url : undefined,
     ai_cs_enabled: Boolean(raw.ai_cs_enabled ?? raw.enabled ?? false),
     ai_cs_system_prompt: String(raw.ai_cs_system_prompt ?? raw.system_prompt ?? ''),
     default_system_prompt:
@@ -325,6 +360,45 @@ function normalizeInventoryImport(raw: Record<string, unknown>): InventoryImport
     skipped_duplicates: skipped,
     available,
     available_count: available,
+    ...(raw.dry_run !== undefined ? { dry_run: Boolean(raw.dry_run) } : {}),
+    ...(raw.total_lines !== undefined ? { total_lines: Number(raw.total_lines) } : {}),
+    ...(raw.intra_duplicates !== undefined
+      ? { intra_duplicates: Number(raw.intra_duplicates) }
+      : {}),
+    ...(raw.existing_available_conflicts !== undefined
+      ? { existing_available_conflicts: Number(raw.existing_available_conflicts) }
+      : {}),
+    ...(raw.existing_locked_conflicts !== undefined
+      ? { existing_locked_conflicts: Number(raw.existing_locked_conflicts) }
+      : {}),
+    ...(raw.existing_consumed_conflicts !== undefined
+      ? { existing_consumed_conflicts: Number(raw.existing_consumed_conflicts) }
+      : {}),
+    ...(raw.existing_conflicts !== undefined
+      ? { existing_conflicts: Number(raw.existing_conflicts) }
+      : {}),
+    ...(raw.net_importable !== undefined ? { net_importable: Number(raw.net_importable) } : {}),
+  }
+}
+
+function normalizeStockDryRun(raw: Record<string, unknown>): StockImportDryRunResponse {
+  const existingAvail = Number(raw.existing_available_conflicts ?? 0)
+  const existingLocked = Number(raw.existing_locked_conflicts ?? 0)
+  const existingConsumed = Number(raw.existing_consumed_conflicts ?? 0)
+  const existingTotal =
+    raw.existing_conflicts !== undefined
+      ? Number(raw.existing_conflicts)
+      : existingAvail + existingLocked + existingConsumed
+  return {
+    dry_run: Boolean(raw.dry_run ?? true),
+    total_lines: Number(raw.total_lines ?? 0),
+    intra_duplicates: Number(raw.intra_duplicates ?? 0),
+    existing_available_conflicts: existingAvail,
+    existing_locked_conflicts: existingLocked,
+    existing_consumed_conflicts: existingConsumed,
+    existing_conflicts: existingTotal,
+    net_importable: Number(raw.net_importable ?? 0),
+    available: Number(raw.available ?? raw.available_count ?? 0),
   }
 }
 
@@ -354,6 +428,16 @@ export const apiClient = {
       method: 'POST',
       body: message ? { message } : {},
     }),
+  testAiConnection: (body: AiTestRequest = {}) =>
+    api<AiTestResponse>('/ai/test', {
+      method: 'POST',
+      body,
+    }),
+  listAiModels: (body: AiModelsRequest = {}) =>
+    api<AiModelsResponse>('/ai/models', {
+      method: 'POST',
+      body,
+    }),
 
   // Accounts
   listAccounts: () => api<Account[]>('/accounts'),
@@ -370,9 +454,43 @@ export const apiClient = {
     api<{ ok: boolean }>(`/accounts/${id}`, { method: 'DELETE' }),
   verifyAccount: (id: number) =>
     api<AccountVerifyResult>(`/accounts/${id}/verify`, { method: 'POST' }),
+  keepaliveAccount: (id: number) =>
+    api<AccountKeepaliveResponse>(`/accounts/${id}/keepalive`, { method: 'POST' }),
+  createReloginLink: (id: number) =>
+    api<ReloginLinkResponse>(`/accounts/${id}/relogin-link`, { method: 'POST' }),
+  getPublicReloginInfo: (token: string) =>
+    api<PublicReloginInfo>(`/public/relogin/${encodeURIComponent(token)}`),
+  startPublicReloginQr: (token: string) =>
+    api<QrStartResponse>(`/public/relogin/${encodeURIComponent(token)}/qr/start`, {
+      method: 'POST',
+    }),
+  pollPublicReloginQr: (token: string, sessionId: string) =>
+    api<QrPollResponse>(`/public/relogin/${encodeURIComponent(token)}/qr/poll`, {
+      method: 'POST',
+      body: { session_id: sessionId },
+    }),
   startQrLogin: () => api<QrStartResponse>('/accounts/qr/start', { method: 'POST' }),
   pollQrLogin: (sessionId: string) =>
     api<QrPollResponse>(`/accounts/qr/${encodeURIComponent(sessionId)}/poll`),
+
+  // Persistent Chromium Session Keeper
+  getBrowserKeeperStatus: () => api<BrowserKeeperStatus>('/browser-keeper/status'),
+  refreshAccountBrowser: (id: number) =>
+    api<BrowserRefreshResponse>(`/accounts/${id}/browser/refresh`, { method: 'POST' }),
+  startBrowserSession: (id: number, body: { url?: string } = {}) =>
+    api<BrowserInteractiveState>(`/accounts/${id}/browser/session/start`, {
+      method: 'POST',
+      body,
+    }),
+  getBrowserSessionScreenshot: (id: number) =>
+    api<BrowserInteractiveState>(`/accounts/${id}/browser/session/screenshot`),
+  sendBrowserSessionAction: (id: number, body: BrowserSessionActionPayload) =>
+    api<BrowserInteractiveState>(`/accounts/${id}/browser/session/action`, {
+      method: 'POST',
+      body,
+    }),
+  stopBrowserSession: (id: number) =>
+    api<{ ok: boolean }>(`/accounts/${id}/browser/session/stop`, { method: 'POST' }),
 
   // Online/Offline Items
   listItems: (filters: { account_id?: number; status?: string; keyword?: string } = {}) =>
@@ -463,6 +581,10 @@ export const apiClient = {
     }),
   testSupplier: (id: number) =>
     api<Record<string, unknown>>(`/suppliers/${id}/test`, { method: 'POST' }),
+  getSupplierProduct: (supplierId: number, sku: string) =>
+    api<Record<string, unknown>>(
+      `/suppliers/${supplierId}/products/${encodeURIComponent(sku)}?sku=${encodeURIComponent(sku)}`
+    ),
   reconcileSupplierOrders: (id: number, body: { fx_rate?: number } = {}) =>
     api<Record<string, unknown>>(`/suppliers/${id}/reconcile`, {
       method: 'POST',
@@ -505,8 +627,18 @@ export const apiClient = {
         ...(payload.expires_at ? { expires_at: payload.expires_at } : {}),
         ...(payload.batch_tag ? { batch_tag: payload.batch_tag } : {}),
         skip_duplicates: payload.skip_duplicates ?? true,
+        ...(payload.dry_run ? { dry_run: true } : {}),
       },
     }).then(normalizeInventoryImport),
+  previewProductStockImport: (productId: number, lines: string[]) =>
+    api<Record<string, unknown>>(`/products/${productId}/stock`, {
+      method: 'POST',
+      body: {
+        lines,
+        skip_duplicates: true,
+        dry_run: true,
+      },
+    }).then(normalizeStockDryRun),
   dedupProductStock: (productId: number) =>
     api<Record<string, unknown>>(`/products/${productId}/stock/dedup`, {
       method: 'POST',
@@ -597,8 +729,27 @@ export const apiClient = {
     status?: string
     channel?: string
     q?: string
+    sort?: 'abnormal_first' | 'newest' | string
     limit?: number
   } = {}) => api<OrderRecord[]>(`/orders${buildQuery({ limit: 100, ...filters })}`),
+  getOrdersSummary: (filters: { account_id?: number; channel?: string } = {}) =>
+    api<OrdersSummaryResponse>(`/orders/summary${buildQuery(filters)}`),
+  getOrderLogs: (id: number) =>
+    api<OrderLogsResponse | OrderOperationLogEntry[]>(`/orders/${id}/logs`).then(
+      (res): OrderLogsResponse =>
+        Array.isArray(res)
+          ? { order_id: id, order_no: '', logs: res }
+          : {
+              order_id: Number(res.order_id ?? id),
+              order_no: String(res.order_no ?? ''),
+              logs: Array.isArray(res.logs) ? res.logs : [],
+            }
+    ),
+  releaseOrderStock: (id: number) =>
+    api<OrderReleaseStockResponse>(`/orders/${id}/release-stock`, {
+      method: 'POST',
+      body: {},
+    }),
   syncOrders: (account_id?: number) =>
     api<OrderSyncResponse>('/orders/sync', {
       method: 'POST',
@@ -628,6 +779,11 @@ export const apiClient = {
     api<{ ok: boolean; message: string }>(`/orders/${id}/rate`, {
       method: 'POST',
       body: content !== undefined ? { content } : {},
+    }),
+  nudgeOrder: (id: number, body: OrderNudgeRequest = {}) =>
+    api<OrderNudgeResponse>(`/orders/${id}/nudge`, {
+      method: 'POST',
+      body,
     }),
   getOrderEvidencePack: (id: number) =>
     api<EvidencePack>(`/orders/${id}/evidence-pack`),
@@ -716,6 +872,14 @@ export const apiClient = {
         body: { force },
       }
     ),
+  recallMessage: (messageId: number) =>
+    api<{ ok: boolean; recalled: boolean; message: string }>(
+      `/chat/messages/${messageId}/recall`,
+      {
+        method: 'POST',
+        body: {},
+      }
+    ),
   startChatSync: (account_id: number | null, mode: 'history' | 'incremental' = 'history') =>
     api<{ ok: boolean; started: number[]; already_running: number[]; states: ChatSyncState[] }>(
       '/chat/sync',
@@ -760,6 +924,8 @@ export const apiClient = {
   runWatchdog: (body: { dry_run?: boolean; product_id?: number } = {}) =>
     api<WatchdogStatus>('/watchdog/run', { method: 'POST', body }),
   getWatchdogStatus: () => api<WatchdogStatus>('/watchdog/status'),
+  applyWatchdogStrategy: (body: WatchdogApplyStrategyRequest) =>
+    api<WatchdogApplyStrategyResponse>('/watchdog/apply-strategy', { method: 'POST', body }),
 
   listChannels: () => api<ChannelConfig[]>('/channels'),
   createChannel: (body: ChannelConfigInput) =>
@@ -786,4 +952,39 @@ export const apiClient = {
 
   redeemPublicCode: (body: { code: string; contact?: string; email?: string }) =>
     api<RedeemResult>('/public/redeem', { method: 'POST', body }),
+
+  // Exposure Insights & Batch Polish
+  getExposureInsights: (account_id?: number) =>
+    api<ExposureInsightsResponse>(`/exposure/insights${buildQuery({ account_id })}`),
+  polishExposureBatch: (body: { item_ids?: string[]; limit?: number } = {}) =>
+    api<PolishBatchResponse>('/exposure/polish-batch', { method: 'POST', body }),
+  relistExposurePreview: (body: RelistPreviewRequest) =>
+    api<RelistPreviewResponse>('/exposure/relist-preview', { method: 'POST', body }),
+  relistExposureExecute: (body: RelistExecuteRequest) =>
+    api<RelistExecuteResponse>('/exposure/relist-execute', { method: 'POST', body }),
+
+  // CookieCloud Sync
+  generateCookieCloudCredentials: () =>
+    api<CookieCloudCredentialsResponse>('/cookiecloud/generate-credentials', { method: 'POST' }),
+  pullCookieCloud: (body: CookieCloudPullRequest = {}) =>
+    api<CookieCloudPullResponse>('/cookiecloud/pull', { method: 'POST', body }),
+
+  // Notification Channels & Logs
+  getNotificationChannels: () =>
+    api<NotificationChannelsResponse>('/notifications/channels'),
+  updateNotificationChannel: (id: string, body: NotificationChannelUpdatePayload) =>
+    api<NotificationChannelUpdateResponse>(
+      `/notifications/channels/${encodeURIComponent(id)}`,
+      { method: 'PUT', body }
+    ),
+  testNotificationChannel: (
+    id: string,
+    body: { config?: Record<string, unknown>; message?: string } = {}
+  ) =>
+    api<TestSingleChannelResponse>(
+      `/notifications/channels/${encodeURIComponent(id)}/test`,
+      { method: 'POST', body }
+    ),
+  listNotificationLogs: (limit = 50) =>
+    api<NotificationLogEntry[]>(`/notifications/logs${buildQuery({ limit })}`),
 }

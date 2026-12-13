@@ -3,6 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (function () {
+        try {
+          if (localStorage.getItem('xyhub_theme_daylight') === 'dark') {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+        } catch (_) {
+          document.documentElement.classList.remove('dark');
+        }
+      })();
+    </script>
     <title>xyhub · 多渠道数字商品履约中枢</title>
   </head>
   <body class="bg-background text-foreground antialiased selection:bg-primary/15 selection:text-primary">
