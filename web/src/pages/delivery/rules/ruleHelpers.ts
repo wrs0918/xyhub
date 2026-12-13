@@ -42,7 +42,6 @@ export interface DryRunResult {
 export interface RuleFormState {
   sku_code: string
   name: string
-  default_price_cny: string
   delivery_mode: DeliveryMode
   delivery_template: string
   title_keywords: string
@@ -157,7 +156,6 @@ export const BLOCKED_REASON_MAP: Record<string, string> = {
 export const EMPTY_FORM: RuleFormState = {
   sku_code: '',
   name: '',
-  default_price_cny: '19.9',
   delivery_mode: 'text',
   delivery_template: BEGINNER_TEMPLATES.text,
   title_keywords: '',
@@ -207,7 +205,6 @@ export function buildPrefillForm(prefill: RulePrefill): RuleFormState {
       : prefill.item.price !== null && prefill.item.price !== undefined
         ? Math.round(prefill.item.price * fx * 100) / 100
         : 10
-  const suggestedPrice = Math.max(9.9, Math.ceil((costCny * 1.45 + 5) * 10) / 10)
   const delLower = (prefill.item.delivery_type || '').toLowerCase()
   const detectedWarranty =
     delLower.includes('key') ||
@@ -226,7 +223,6 @@ export function buildPrefillForm(prefill: RulePrefill): RuleFormState {
     ...EMPTY_FORM,
     sku_code: `SUP-${prefill.item.sku.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`,
     name: prefill.item.name.slice(0, 60),
-    default_price_cny: String(suggestedPrice),
     delivery_mode: 'supplier',
     delivery_template: baseTemplate,
     supplier_id: String(prefill.supplier.id),
@@ -243,7 +239,6 @@ export function buildEditForm(p: DeliveryProduct): RuleFormState {
   return {
     sku_code: p.sku_code || '',
     name: p.name || '',
-    default_price_cny: String(p.default_price_cny ?? 0),
     delivery_mode: p.delivery_mode || 'stock',
     delivery_template: p.delivery_template || '',
     title_keywords: (p.title_keywords || []).join(', '),

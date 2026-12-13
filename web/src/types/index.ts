@@ -709,6 +709,7 @@ export interface DeliveryProduct {
   upstream_cost_cny?: number | null
   upstream_checked_at?: string | null
   listing_online_count?: number
+  listing_total_count?: number
   listing_min_price_cny?: number | null
   listing_max_price_cny?: number | null
 }
@@ -732,7 +733,7 @@ export interface ProductPriceSyncResponse {
 export interface DeliveryProductInput {
   sku_code: string
   name: string
-  default_price_cny: number
+  default_price_cny?: number
   delivery_mode: DeliveryMode
   delivery_template?: string
   title_keywords?: string[]

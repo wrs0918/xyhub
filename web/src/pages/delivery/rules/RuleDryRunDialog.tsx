@@ -2,6 +2,7 @@ import * as React from 'react'
 import { AlertTriangle, CheckCircle2, FlaskConical, Loader2, ShieldAlert } from 'lucide-react'
 import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
+import { computeProfitFloor, roundUpTo9 } from '@/lib/pricing'
 import { cn, errorMessage, formatCurrency, formatPrice } from '@/lib/utils'
 import type { DeliveryProduct } from '@/types/index'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -54,9 +55,20 @@ export function RuleDryRunDialog({ target, onClose }: RuleDryRunDialogProps) {
 
   React.useEffect(() => {
     if (!target) return
-    setDryRunAmount(String(target.default_price_cny || 0))
+    const initialAmount =
+      target.listing_min_price_cny && target.listing_min_price_cny > 0
+        ? target.listing_min_price_cny
+        : target.upstream_cost_cny && target.upstream_cost_cny > 0
+          ? roundUpTo9(
+              (computeProfitFloor(target.upstream_cost_cny, target.min_profit_cny) ??
+                target.upstream_cost_cny) + 2
+            )
+          : target.default_price_cny > 0
+            ? target.default_price_cny
+            : 19.9
+    setDryRunAmount(String(initialAmount))
     setDryRunResult(null)
-    void runDryRun(target, target.default_price_cny || undefined)
+    void runDryRun(target, initialAmount)
     // Only trigger when target product identity changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target])
