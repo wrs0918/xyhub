@@ -227,13 +227,19 @@ func TestEnsurePerfMigrations_CoveringIndexesAndQueryPlans(t *testing.T) {
 		"idx_orders_acct_status_hist_paid",
 		"idx_orders_status_created",
 		"idx_orders_lower_status_rated",
-		"idx_fulfillments_status_updated",
-		"idx_chat_conv_acct_order",
-		"idx_chat_conv_acct_buyer_last",
+		"ix_fulfillments_status_updated",
+		"ix_chat_conversations_order_no",
+		"ix_chat_conversations_buyer",
 		"idx_platform_items_acct_status_prod",
 		"idx_inventory_items_prod_consumed_id",
 		"idx_listings_acct_item_id",
 		"idx_reply_rules_enabled_acct_item",
+	}
+	droppedIndexes := []string{
+		"idx_fulfillments_status_updated",
+		"idx_chat_conv_acct_order",
+		"idx_chat_conv_acct_buyer_last",
+		"ix_inventory_items_product_id",
 	}
 	present := make(map[string]bool)
 	rows, err := store.Reader().QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'index'`)
@@ -251,6 +257,11 @@ func TestEnsurePerfMigrations_CoveringIndexesAndQueryPlans(t *testing.T) {
 	for _, idx := range expectedIndexes {
 		if !present[idx] {
 			t.Fatalf("expected covering index %q to exist in sqlite_master", idx)
+		}
+	}
+	for _, idx := range droppedIndexes {
+		if present[idx] {
+			t.Fatalf("expected redundant/duplicate index %q to be dropped", idx)
 		}
 	}
 }

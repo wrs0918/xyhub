@@ -7,7 +7,10 @@ import (
 	"sync"
 )
 
-var phase2MigratedDBs sync.Map // map[*sql.DB]struct{}
+var (
+	phase2MigratedDBs sync.Map // map[*sql.DB]struct{}
+	phase2MigrateMu   sync.Mutex
+)
 
 // EnsurePhase2Migrations idempotently applies the Phase 2 schema additions for
 // OOS price-hike protection, order confirmation nudging, and zombie-item relisting.
@@ -15,6 +18,11 @@ func EnsurePhase2Migrations(ctx context.Context, sqlDB *sql.DB) error {
 	if sqlDB == nil {
 		return fmt.Errorf("sqlDB is nil")
 	}
+	if _, ok := phase2MigratedDBs.Load(sqlDB); ok {
+		return nil
+	}
+	phase2MigrateMu.Lock()
+	defer phase2MigrateMu.Unlock()
 	if _, ok := phase2MigratedDBs.Load(sqlDB); ok {
 		return nil
 	}

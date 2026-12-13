@@ -7,7 +7,10 @@ import (
 	"sync"
 )
 
-var aicsMigratedDBs sync.Map // map[*sql.DB]struct{}
+var (
+	aicsMigratedDBs sync.Map // map[*sql.DB]struct{}
+	aicsMigrateMu   sync.Mutex
+)
 
 // DefaultAICSSystemPrompt is the built-in system prompt seeded for AI Smart Customer Service.
 const DefaultAICSSystemPrompt = "你是闲鱼数字商品店铺的智能客服助手。请用礼貌、自然、简洁的中文在闲鱼站内回复买家咨询（一般控制在 1~3 句话）。" +
@@ -37,6 +40,11 @@ func EnsureAICSMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if sqlDB == nil {
 		return fmt.Errorf("sqlDB is nil")
 	}
+	if _, ok := aicsMigratedDBs.Load(sqlDB); ok {
+		return nil
+	}
+	aicsMigrateMu.Lock()
+	defer aicsMigrateMu.Unlock()
 	if _, ok := aicsMigratedDBs.Load(sqlDB); ok {
 		return nil
 	}
