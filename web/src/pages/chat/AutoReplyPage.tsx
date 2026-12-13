@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { apiClient } from '@/lib/api'
+import { computeProfitFloor, roundUpTo9 } from '@/lib/pricing'
 import { lintTemplate } from '@/lib/template-vars'
 import { errorMessage, formatPrice } from '@/lib/utils'
 import { useActionLock } from '@/hooks/useActionLock'
@@ -450,7 +451,11 @@ export function AutoReplyPage() {
     const prod = products.find((p) => String(p.id) === val)
     if (!prod) return
     setSandboxTitle(prod.name)
-    setSandboxPrice(String(prod.default_price_cny ?? 0))
+    const livePrice =
+      prod.listing_min_price_cny != null && prod.listing_min_price_cny > 0
+        ? prod.listing_min_price_cny
+        : roundUpTo9((computeProfitFloor(prod.upstream_cost_cny, prod.min_profit_cny) ?? 15) + 3)
+    setSandboxPrice(String(livePrice))
     setSandboxCost(String(prod.upstream_cost_cny ?? 0))
     setSandboxMinProfit(String(prod.min_profit_cny ?? 0))
   }
@@ -917,7 +922,10 @@ export function AutoReplyPage() {
                           <SelectItem value="custom">自定义模拟商品与价格</SelectItem>
                           {products.map((p) => (
                             <SelectItem key={p.id} value={String(p.id)}>
-                              {p.name}（{formatPrice(p.default_price_cny)}
+                              {p.name}（
+                              {p.listing_min_price_cny
+                                ? `在售 ${formatPrice(p.listing_min_price_cny)}`
+                                : '未上架'}
                               {p.upstream_cost_cny
                                 ? ` / 进价 ${formatPrice(p.upstream_cost_cny)}`
                                 : ''}

@@ -5,7 +5,7 @@ import { ArrowLeft, Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
-import { errorMessage, formatPrice } from '@/lib/utils'
+import { errorMessage } from '@/lib/utils'
 import type {
   ComplianceHit,
   ComplianceScanResult,
@@ -16,7 +16,7 @@ import { ImageLightbox } from '@/components/common/ImageLightbox'
 import { Button } from '@/components/ui/button'
 import { PublishFormCard } from './PublishFormCard'
 import { ComplianceSidebarPanel } from './ComplianceSidebarPanel'
-import { MarketPricePanel } from './MarketPricePanel'
+import { PriceSuggestPanel } from '@/pages/delivery/rules/PriceSuggestPanel'
 import { ComplianceInsightsDialog } from './ComplianceInsightsDialog'
 
 export function PublishPage() {
@@ -80,6 +80,8 @@ export function PublishPage() {
   const products = productsQuery.data ?? []
   const categories = categoriesQuery.data ?? []
   const selectedAccount = accounts.find((a) => String(a.id) === accountId)
+  const selectedProduct =
+    productId !== 'none' ? products.find((p) => String(p.id) === productId) : undefined
   const isPersonalSeller = Boolean(selectedAccount && selectedAccount.seller_type !== 'fish_shop')
 
   // Default account selection
@@ -248,12 +250,6 @@ export function PublishPage() {
       }
     })
     return succeeded
-  }
-
-  const handleUseSuggestedPrice = (val: number | null | undefined) => {
-    if (val === null || val === undefined) return
-    setPriceCny(String(val))
-    toast.success(`已填入售价 ${formatPrice(val)}`)
   }
 
   const buildPayload = (isPreset: boolean): ListingInputPayload | null => {
@@ -458,11 +454,14 @@ export function PublishPage() {
             onOpenInsights={() => setInsightsOpen(true)}
           />
 
-          <MarketPricePanel
-            title={title}
-            accountId={accountId}
-            marketKeywordRef={marketKeywordRef}
-            onUseSuggestedPrice={handleUseSuggestedPrice}
+          <PriceSuggestPanel
+            defaultKeyword={title.trim()}
+            productName={selectedProduct?.name ?? title.trim()}
+            productId={selectedProduct?.id}
+            costCny={selectedProduct?.upstream_cost_cny ?? null}
+            minProfitCny={selectedProduct?.min_profit_cny ?? 0}
+            currentPrice={Number(priceCny) || 0}
+            onApply={(price) => setPriceCny(String(price))}
           />
         </aside>
       </div>

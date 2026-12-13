@@ -15,12 +15,14 @@ import {
   Link2,
   Loader2,
   MoreHorizontal,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Shield,
   ShoppingBag,
   Trash2,
+  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useActionLock } from '@/hooks/useActionLock'
@@ -33,7 +35,7 @@ import {
   formatPrice,
   resolveMediaUrl,
 } from '@/lib/utils'
-import type { DeliveryMode, ItemEditResponse, XianyuItem } from '@/types/index'
+import type { DeliveryMode, DeliveryProduct, ItemEditResponse, XianyuItem } from '@/types/index'
 import { SectionSubNav } from '@/components/common/SectionSubNav'
 import { EmptyState } from '@/components/common/EmptyState'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
@@ -86,6 +88,29 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ExposurePanel } from './ExposurePanel'
+import { PriceSuggestPanel } from '@/pages/delivery/rules/PriceSuggestPanel'
+
+function deriveDefaultPriceKeyword(item: XianyuItem, prod?: DeliveryProduct): string {
+  const firstKw = prod?.title_keywords?.find((k) => k.trim())?.trim()
+  if (firstKw) return firstKw
+  if (prod?.name?.trim()) return prod.name.trim()
+  const cleaned = (item.title || '')
+    .replace(/[【】[\]]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return Array.from(cleaned).slice(0, 24).join('')
+}
+
+function formatRuleStockSummary(prod?: DeliveryProduct): string | null {
+  if (!prod) return null
+  if (prod.delivery_mode === 'supplier') {
+    return `上游 ${prod.upstream_stock ?? '—'}`
+  }
+  if (prod.delivery_mode === 'stock') {
+    return `卡密余 ${prod.stock_available}`
+  }
+  return null
+}
 
 type StatusFilter = 'all' | 'online' | 'auditing' | 'offline' | 'sold'
 
@@ -103,6 +128,12 @@ export function ItemsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
 
   const isExposureView = searchParams.get('tab') === 'exposure'
+  const productIdParam = searchParams.get('productId')
+  const activeProductFilterId = useMemo(() => {
+    if (!productIdParam) return null
+    const n = Number(productIdParam)
+    return Number.isInteger(n) && n > 0 ? n : null
+  }, [productIdParam])
 
   const [accountFilter, setAccountFilter] = useState<string>(
     searchParams.get('accountId') || 'all'
@@ -124,6 +155,10 @@ export function ItemsPage() {
     images: string[]
     title: string
   }>({ open: false, images: [], title: '' })
+
+  // Quick Reprice Dialog state
+  const [quickPriceItem, setQuickPriceItem] = useState<XianyuItem | null>(null)
+  const [quickPrice, setQuickPrice] = useState('')
 
   // Edit Sheet state
   const [editingItem, setEditingItem] = useState<XianyuItem | null>(null)
@@ -227,6 +262,7 @@ export function ItemsPage() {
   const filteredItems = useMemo(() => {
     const kw = searchText.trim().toLowerCase()
     return allItems.filter((item) => {
+      if (activeProductFilterId !== null && item.product_id !== activeProductFilterId) return false
       if (statusFilter !== 'all' && item.status !== statusFilter) return false
       if (unboundOnly && item.product_id !== null) return false
       if (kw) {
@@ -235,7 +271,18 @@ export function ItemsPage() {
       }
       return true
     })
-  }, [allItems, statusFilter, unboundOnly, searchText])
+  }, [allItems, activeProductFilterId, statusFilter, unboundOnly, searchText])
+
+  const activeProductFilterName =
+    activeProductFilterId !== null
+      ? productNameMap.get(activeProductFilterId) || `规则 #${activeProductFilterId}`
+      : ''
+
+  const clearProductFilter = () => {
+    const nextParams = new URLSearchParams(searchParams)
+    nextParams.delete('productId')
+    setSearchParams(nextParams, { replace: true })
+  }
 
   const invalidateItems = () => {
     void queryClient.invalidateQueries({ queryKey: ['items'] })
@@ -395,6 +442,42 @@ export function ItemsPage() {
     )
   }
 
+  const quickPriceMutation = useMutation({
+    mutationFn: ({ item, priceCny }: { item: XianyuItem; priceCny: number }) =>
+      apiClient.editItem(item.item_id, {
+        account_id: item.account_id,
+        price_cny: priceCny,
+        dry_run: false,
+      }),
+    onSuccess: (res) => {
+      setQuickPriceItem(null)
+      invalidateItems()
+      void queryClient.invalidateQueries({ queryKey: ['products'] })
+      toast.success(res.message || '闲鱼售价已同步更新')
+    },
+    onError: (err) => toast.error(errorMessage(err, '快捷改价失败')),
+  })
+
+  const handleQuickReprice = (item: XianyuItem) => {
+    const nextPrice = Number(quickPrice)
+    if (!Number.isFinite(nextPrice) || nextPrice <= 0) {
+      toast.warning('请输入大于 0 的闲鱼售价')
+      return
+    }
+    void runLocked(`reprice:${item.item_id}`, async () => {
+      try {
+        await quickPriceMutation.mutateAsync({ item, priceCny: nextPrice })
+      } catch {
+        // handled by quickPriceMutation.onError
+      }
+    })
+  }
+
+  const openQuickPriceDialog = (item: XianyuItem) => {
+    setQuickPriceItem(item)
+    setQuickPrice(String(item.price_cny ?? ''))
+  }
+
   const handleEditItem = (item: XianyuItem, dryRun: boolean) => {
     void runLocked(`edit:${item.item_id}:${dryRun ? 'dry' : 'live'}`, () =>
       editMutation.mutateAsync({ item, dryRun })
@@ -425,7 +508,7 @@ export function ItemsPage() {
 
   useEffect(() => {
     setPageIndex(0)
-  }, [accountFilter, statusFilter, unboundOnly, searchText, priceSort])
+  }, [accountFilter, activeProductFilterId, statusFilter, unboundOnly, searchText, priceSort])
 
   const sortedItems = useMemo(() => {
     if (!priceSort) return filteredItems
@@ -518,6 +601,33 @@ export function ItemsPage() {
         />
       ) : (
         <>
+          {/* Active Rule Filter Banner (?productId=<id>) */}
+          {activeProductFilterId !== null && (
+            <div
+              role="region"
+              aria-label="发货规则联动筛选提示"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-primary/[0.06] px-3.5 py-2 text-xs text-foreground shadow-2xs dark:border-blue-400/30 dark:bg-primary/15"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Link2 className="size-3.5 shrink-0 text-primary dark:text-blue-300" />
+                <span className="truncate">
+                  正在查看关联发货规则「<strong className="font-semibold">{activeProductFilterName}</strong>」的商品（共{' '}
+                  <span className="font-mono tabular-nums">{filteredItems.length}</span> 件）
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0 bg-background px-2.5 text-xs font-medium"
+                onClick={clearProductFilter}
+              >
+                <X className="size-3.5" />
+                查看全部商品
+              </Button>
+            </div>
+          )}
+
           {/* Slim 1-Line Warning Bar ONLY when unboundOnlineCount > 0 */}
           {unboundOnlineCount > 0 && (
             <div
@@ -660,6 +770,16 @@ export function ItemsPage() {
               }
               action={
                 <div className="flex flex-wrap items-center justify-center gap-2">
+                  {activeProductFilterId !== null ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={clearProductFilter}
+                    >
+                      查看全部商品
+                    </Button>
+                  ) : null}
                   {unboundOnly ? (
                     <Button
                       type="button"
@@ -719,9 +839,11 @@ export function ItemsPage() {
                     pre_oos_price_cny: extraItem.pre_oos_price_cny,
                   }
                   const shelfMeta = getShelfStatusToneMeta(item.status, oosInfo)
+                  const boundProd = item.product_id ? productById.get(item.product_id) : undefined
                   const boundName =
                     item.product_name ||
                     (item.product_id ? productNameMap.get(item.product_id) : null)
+                  const boundStockSummary = formatRuleStockSummary(boundProd)
                   const isOnline = item.status === 'online'
                   const isAuditing = item.status === 'auditing'
 
@@ -844,9 +966,14 @@ export function ItemsPage() {
                                   : 'bg-muted-foreground/50'
                             )}
                           />
-                          <span className="truncate">
+                          <span className="min-w-0 truncate">
                             {boundName ? `已绑定：${boundName}` : '未绑发货规则 · 点击绑定'}
                           </span>
+                          {boundName && boundStockSummary && (
+                            <span className="shrink-0 rounded bg-background/80 px-1.5 py-0.5 text-[10px] text-muted-foreground tabular-nums">
+                              {boundStockSummary}
+                            </span>
+                          )}
                         </span>
                         <span className="shrink-0 text-[11px] text-muted-foreground">
                           {boundName ? '更换' : '绑定'}
@@ -861,11 +988,15 @@ export function ItemsPage() {
                           size="sm"
                           className="min-h-9 text-xs"
                           disabled={
+                            isLocked(`reprice:${item.item_id}`) ||
                             isLocked(`edit:${item.item_id}:live`) ||
                             isLocked(`delete:${item.item_id}`)
                           }
-                          onClick={() => openEditSheet(item)}
+                          onClick={() => openQuickPriceDialog(item)}
                         >
+                          {isLocked(`reprice:${item.item_id}`) && (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          )}
                           改价
                         </Button>
 
@@ -925,6 +1056,16 @@ export function ItemsPage() {
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
+                            <DropdownMenuItem
+                              disabled={
+                                isLocked(`edit:${item.item_id}:live`) ||
+                                isLocked(`delete:${item.item_id}`)
+                              }
+                              onClick={() => openEditSheet(item)}
+                            >
+                              <Pencil className="size-4" />
+                              编辑标题与详情
+                            </DropdownMenuItem>
                             <DropdownMenuItem
                               disabled={isLocked(`bind:${item.item_id}`)}
                               onClick={() => openBindDialog(item)}
@@ -1019,9 +1160,11 @@ export function ItemsPage() {
                         pre_oos_price_cny: extraItem.pre_oos_price_cny,
                       }
                       const shelfMeta = getShelfStatusToneMeta(item.status, oosInfo)
+                      const boundProd = item.product_id ? productById.get(item.product_id) : undefined
                       const boundName =
                         item.product_name ||
                         (item.product_id ? productNameMap.get(item.product_id) : null)
+                      const boundStockSummary = formatRuleStockSummary(boundProd)
                       const isOnline = item.status === 'online'
                       const isAuditing = item.status === 'auditing'
 
@@ -1139,16 +1282,23 @@ export function ItemsPage() {
                           </TableCell>
                           <TableCell>
                             {boundName ? (
-                              <button
-                                type="button"
-                                title={`已绑定：${boundName}（点击更换）`}
-                                disabled={isLocked(`bind:${item.item_id}`)}
-                                onClick={() => openBindDialog(item)}
-                                className="inline-flex max-w-[210px] items-center gap-1.5 rounded-md border border-border bg-muted/35 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent cursor-pointer disabled:opacity-60"
-                              >
-                                <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
-                                <span className="truncate">已绑定：{boundName}</span>
-                              </button>
+                              <div className="space-y-0.5">
+                                <button
+                                  type="button"
+                                  title={`已绑定：${boundName}（点击更换）`}
+                                  disabled={isLocked(`bind:${item.item_id}`)}
+                                  onClick={() => openBindDialog(item)}
+                                  className="inline-flex max-w-[210px] items-center gap-1.5 rounded-md border border-border bg-muted/35 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent cursor-pointer disabled:opacity-60"
+                                >
+                                  <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                                  <span className="truncate">已绑定：{boundName}</span>
+                                </button>
+                                {boundStockSummary && (
+                                  <div className="pl-1 text-[11px] text-muted-foreground tabular-nums">
+                                    {boundStockSummary}
+                                  </div>
+                                )}
+                              </div>
                             ) : isOnline ? (
                               <button
                                 type="button"
@@ -1193,13 +1343,17 @@ export function ItemsPage() {
                                 variant="outline"
                                 size="sm"
                                 className="h-8 px-2.5 text-xs"
-                                title="修改售价与描述"
+                                title="快捷改价与 AI 同行比价"
                                 disabled={
+                                  isLocked(`reprice:${item.item_id}`) ||
                                   isLocked(`edit:${item.item_id}:live`) ||
                                   isLocked(`delete:${item.item_id}`)
                                 }
-                                onClick={() => openEditSheet(item)}
+                                onClick={() => openQuickPriceDialog(item)}
                               >
+                                {isLocked(`reprice:${item.item_id}`) && (
+                                  <Loader2 className="size-3.5 animate-spin" />
+                                )}
                                 改价
                               </Button>
                               {isOnline ? (
@@ -1254,7 +1408,8 @@ export function ItemsPage() {
                                     }
                                     onClick={() => openEditSheet(item)}
                                   >
-                                    修改售价与商品描述
+                                    <Pencil className="size-4" />
+                                    编辑标题与详情
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
                                     disabled={isLocked(`bind:${item.item_id}`)}
@@ -1359,6 +1514,147 @@ export function ItemsPage() {
         title={lightbox.title}
         onClose={() => setLightbox((prev) => ({ ...prev, open: false }))}
       />
+
+      {/* Quick Reprice + AI Peer Pricing Dialog */}
+      <Dialog
+        open={Boolean(quickPriceItem)}
+        onOpenChange={(open) => !open && setQuickPriceItem(null)}
+      >
+        <DialogContent className="sm:max-w-lg max-h-[90vh] overflow-y-auto overscroll-contain">
+          <DialogHeader>
+            <DialogTitle className="text-base font-semibold">快捷改价</DialogTitle>
+            <DialogDescription className="text-xs leading-relaxed">
+              实时调整闲鱼线上售价，可直接查询同行价并一键填入。
+            </DialogDescription>
+          </DialogHeader>
+
+          {quickPriceItem && (() => {
+            const prod = quickPriceItem.product_id
+              ? productById.get(quickPriceItem.product_id)
+              : undefined
+            const cost = prod?.upstream_cost_cny ?? null
+            const minProf = prod?.min_profit_cny ?? 0
+            const hasCost = cost !== null && cost > 0
+            const floor = hasCost ? computeProfitFloor(cost, minProf) : null
+            const parsedPrice = Number(quickPrice)
+            const validPrice = quickPrice.trim() !== '' && Number.isFinite(parsedPrice) && parsedPrice > 0
+            const profit =
+              hasCost && validPrice ? Math.round((parsedPrice - cost) * 100) / 100 : null
+            const belowFloor =
+              floor !== null && validPrice && parsedPrice < floor - 1e-6
+            const defaultKw = deriveDefaultPriceKeyword(quickPriceItem, prod)
+
+            return (
+              <div className="space-y-4 py-1 min-w-0">
+                <div className="rounded-lg border bg-muted/25 px-3 py-2.5 space-y-1">
+                  <div className="line-clamp-2 text-sm font-medium leading-snug text-foreground">
+                    {quickPriceItem.title}
+                  </div>
+                  <div className="text-xs text-muted-foreground tabular-nums">
+                    当前闲鱼标价：
+                    <span className="font-semibold text-foreground">
+                      {formatPrice(quickPriceItem.price_cny)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-item-price" className="text-xs font-medium">
+                    闲鱼售价 (¥)
+                  </Label>
+                  <Input
+                    id="quick-item-price"
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={quickPrice}
+                    onChange={(e) => setQuickPrice(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        handleQuickReprice(quickPriceItem)
+                      }
+                    }}
+                    placeholder="输入新售价，如 19.9"
+                    className="h-10 text-base font-semibold tabular-nums"
+                  />
+
+                  {hasCost && prod && (
+                    <div className="space-y-1 pt-0.5 text-xs tabular-nums">
+                      <p className="text-muted-foreground leading-relaxed">
+                        关联规则：{prod.name} · 进价 {formatPrice(cost)} · 保底净利 ¥{minProf}
+                        {floor !== null ? ` · 防亏保底价 ${formatPrice(floor)}` : ''}
+                      </p>
+                      {profit !== null && (
+                        <p
+                          className={cn(
+                            'leading-relaxed',
+                            belowFloor
+                              ? 'font-medium text-amber-700 dark:text-amber-300'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          )}
+                        >
+                          改价后每单净赚 {formatPrice(profit)}
+                        </p>
+                      )}
+                      {belowFloor && (
+                        <div className="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/12 px-2.5 py-2 text-xs font-medium text-amber-800 dark:text-amber-200">
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span>低于防亏保底价，买家拍下会被防亏本拦截</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <PriceSuggestPanel
+                  key={quickPriceItem.item_id}
+                  defaultKeyword={defaultKw}
+                  productName={prod?.name || quickPriceItem.title || ''}
+                  productId={prod?.id}
+                  costCny={cost}
+                  minProfitCny={minProf}
+                  currentPrice={validPrice ? parsedPrice : quickPriceItem.price_cny || 0}
+                  onApply={(price) => setQuickPrice(String(price))}
+                />
+              </div>
+            )
+          })()}
+
+          <DialogFooter className="gap-2 sm:flex-row">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-9"
+              onClick={() => setQuickPriceItem(null)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              className="min-h-9"
+              disabled={
+                !quickPriceItem ||
+                quickPriceMutation.isPending ||
+                isLocked(`reprice:${quickPriceItem.item_id}`)
+              }
+              onClick={() => quickPriceItem && handleQuickReprice(quickPriceItem)}
+            >
+              {quickPriceItem &&
+                (quickPriceMutation.isPending ||
+                  isLocked(`reprice:${quickPriceItem.item_id}`)) && (
+                  <Loader2 className="size-3.5 animate-spin" />
+                )}
+              {quickPriceItem &&
+              (quickPriceMutation.isPending || isLocked(`reprice:${quickPriceItem.item_id}`))
+                ? '正在同步…'
+                : '立即同步闲鱼改价'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Inline Edit Sheet */}
       <Sheet
@@ -1572,9 +1868,12 @@ export function ItemsPage() {
                           <span className="text-sm font-medium text-foreground">
                             {p.name}
                           </span>
-                          <span className="text-xs text-muted-foreground tabular-nums">
-                            默认 {formatPrice(p.default_price_cny)}
-                          </span>
+                          {p.upstream_cost_cny != null && p.upstream_cost_cny > 0 && (
+                            <span className="text-xs text-muted-foreground tabular-nums">
+                              进价 {formatPrice(p.upstream_cost_cny)} · 保底净利 ¥
+                              {p.min_profit_cny ?? 0}
+                            </span>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                           <span>{modeLabel}</span>
