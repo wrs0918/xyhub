@@ -5,6 +5,8 @@ services:
     # build: .
     container_name: xyhub
     restart: unless-stopped
+    init: true
+    shm_size: "512mb"
     ports:
       - "${PORT:-8080}:8080"
     env_file:

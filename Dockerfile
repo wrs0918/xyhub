@@ -19,11 +19,13 @@ COPY embed.go ./
 COPY --from=web-builder /build/dist ./web/dist
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/xyhub ./cmd/xyhub
 
-# Stage 3: Minimal Alpine runtime (~25MB total)
+# Stage 3: Single-container Alpine runtime with headless Chromium for persistent session keeping
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata ffmpeg \
+        chromium nss freetype harfbuzz fontconfig font-wqy-zenhei \
+    && fc-cache -f \
     && adduser -D -u 1000 appuser \
-    && mkdir -p /data/uploads \
+    && mkdir -p /data/uploads /data/browser_profile \
     && chown -R appuser:appuser /data
 
 COPY --from=go-builder /out/xyhub /usr/local/bin/xyhub
@@ -35,7 +37,8 @@ LABEL org.opencontainers.image.source="https://github.com/wrs0918/xyhub" \
 ENV DATA_DIR=/data \
     HOST=0.0.0.0 \
     PORT=8080 \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    BROWSER_BIN=/usr/bin/chromium-browser
 
 USER appuser
 WORKDIR /data
