@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/suppliers"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
@@ -21,7 +22,7 @@ type replyRuleDTO struct {
 }
 
 func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.Store.DB.QueryContext(r.Context(), `
+	rows, err := s.Store.Reader().QueryContext(r.Context(), `
 		SELECT id, name, keyword, match_type, reply_text, account_id, enabled
 		FROM reply_rules
 		ORDER BY id DESC
@@ -87,6 +88,7 @@ func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	s.invalidateReadCache()
 	writeJSON(w, http.StatusOK, replyRuleDTO{
 		ID:        id,
 		Name:      strings.TrimSpace(body.Name),
@@ -104,43 +106,44 @@ func (s *Server) handlePatchRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无效的规则 ID")
 		return
 	}
-	var body struct {
-		Name      *string `json:"name"`
-		Keyword   *string `json:"keyword"`
-		MatchType *string `json:"match_type"`
-		ReplyText *string `json:"reply_text"`
-		AccountID *int64  `json:"account_id"`
-		Enabled   *bool   `json:"enabled"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
+	var raw map[string]any
+	if err := decodeJSON(r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
 	sets := []string{"updated_at = ?"}
 	args := []any{db.FormatUTCTime(db.NowUTC())}
-	if body.Name != nil {
+	if v, ok := raw["name"]; ok && v != nil {
 		sets = append(sets, "name = ?")
-		args = append(args, strings.TrimSpace(*body.Name))
+		args = append(args, strings.TrimSpace(fmt.Sprint(v)))
 	}
-	if body.Keyword != nil {
+	if v, ok := raw["keyword"]; ok && v != nil {
 		sets = append(sets, "keyword = ?")
-		args = append(args, strings.TrimSpace(*body.Keyword))
+		args = append(args, strings.TrimSpace(fmt.Sprint(v)))
 	}
-	if body.MatchType != nil {
+	if v, ok := raw["match_type"]; ok && v != nil {
 		sets = append(sets, "match_type = ?")
-		args = append(args, *body.MatchType)
+		args = append(args, fmt.Sprint(v))
 	}
-	if body.ReplyText != nil {
+	if v, ok := raw["reply_text"]; ok && v != nil {
 		sets = append(sets, "reply_text = ?")
-		args = append(args, *body.ReplyText)
+		args = append(args, fmt.Sprint(v))
 	}
-	if body.AccountID != nil {
-		sets = append(sets, "account_id = ?")
-		args = append(args, *body.AccountID)
+	if v, ok := raw["account_id"]; ok {
+		if v == nil {
+			sets = append(sets, "account_id = NULL")
+		} else if f, ok := suppliers.ToFloat(v); ok && int64(f) > 0 {
+			sets = append(sets, "account_id = ?")
+			args = append(args, int64(f))
+		} else {
+			sets = append(sets, "account_id = NULL")
+		}
 	}
-	if body.Enabled != nil {
-		sets = append(sets, "enabled = ?")
-		args = append(args, boolToInt(*body.Enabled))
+	if v, ok := raw["enabled"]; ok {
+		if b, ok := v.(bool); ok {
+			sets = append(sets, "enabled = ?")
+			args = append(args, boolToInt(b))
+		}
 	}
 	args = append(args, id)
 
@@ -156,13 +159,14 @@ func (s *Server) handlePatchRule(w http.ResponseWriter, r *http.Request) {
 
 	var d replyRuleDTO
 	var accID sql.NullInt64
-	_ = s.Store.DB.QueryRowContext(r.Context(), `
+	_ = s.Store.Reader().QueryRowContext(r.Context(), `
 		SELECT id, name, keyword, match_type, reply_text, account_id, enabled FROM reply_rules WHERE id = ?
 	`, id).Scan(&d.ID, &d.Name, &d.Keyword, &d.MatchType, &d.ReplyText, &accID, &d.Enabled)
 	if accID.Valid {
 		v := accID.Int64
 		d.AccountID = &v
 	}
+	s.invalidateReadCache()
 	writeJSON(w, http.StatusOK, d)
 }
 
@@ -182,6 +186,7 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "rule.delete", fmt.Sprintf("删除自动回复规则 #%d", id))
+	s.invalidateReadCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -190,9 +195,10 @@ func (s *Server) fallbackAIConfig() xianyu.AIConfig {
 		return xianyu.AIConfig{}
 	}
 	return xianyu.AIConfig{
-		BaseURL: s.Cfg.AIBaseURL,
-		APIKey:  s.Cfg.AIAPIKey,
-		Model:   s.Cfg.AIModel,
+		BaseURL:  s.Cfg.AIBaseURL,
+		APIKey:   s.Cfg.AIAPIKey,
+		Model:    s.Cfg.AIModel,
+		ProxyURL: s.Cfg.AIProxyURL,
 	}
 }
 
@@ -217,6 +223,8 @@ func (s *Server) handlePutAICSConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.Store.InvalidateSettingsCache()
+	s.invalidateReadCache()
 	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "ai_cs.config.update", "更新 AI 智能客服与议价防线设置")
 	cfg := xianyu.LoadAICSConfig(r.Context(), s.Store, s.fallbackAIConfig())
 	writeJSON(w, http.StatusOK, cfg)

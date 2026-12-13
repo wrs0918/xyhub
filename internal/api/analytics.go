@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/wrs0918/xyhub/internal/analytics"
+	"github.com/wrs0918/xyhub/internal/suppliers"
 )
 
 func (s *Server) configuredFXRate(ctx context.Context) float64 {
@@ -54,11 +55,16 @@ func (s *Server) handleProfitAnalytics(w http.ResponseWriter, r *http.Request) {
 
 	bySKU := make([]map[string]any, 0, len(report.BySKU))
 	for _, sku := range report.BySKU {
+		avgPrice := 0.0
+		if sku.OrderCount > 0 {
+			avgPrice = suppliers.Round2(sku.GrossRevenueCNY / float64(sku.OrderCount))
+		}
 		bySKU = append(bySKU, map[string]any{
 			"sku_code":          sku.SKUCode,
 			"product_name":      sku.ProductName,
 			"orders_count":      sku.OrderCount,
 			"refund_count":      sku.RefundCount,
+			"avg_price_cny":     avgPrice,
 			"gross_revenue_cny": sku.GrossRevenueCNY,
 			"cost_cny":          sku.UpstreamCostCNY,
 			"fee_cny":           sku.ChannelFeeCNY,

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -39,6 +41,7 @@ type Server struct {
 	NotifySvc     *notify.Service
 	RiskGuard     *xianyu.RiskGuard
 	ConnMgr       *xianyu.ConnectionManager
+	BrowserKeeper *xianyu.BrowserKeeper
 	Watchdog      *watchdog.Watchdog
 	DigisellerCli *channels.DigisellerClient
 	WebFS         fs.FS
@@ -55,8 +58,12 @@ type Server struct {
 	watchdogState  WatchdogStatusResp
 	watchdogActive bool
 
-	chatSyncMu     sync.Mutex
-	chatSyncCancel map[int64]context.CancelFunc
+	chatSyncMu       sync.Mutex
+	chatSyncCancel   map[int64]context.CancelFunc
+	lazyChatMu       sync.Mutex
+	lastLazyChatSync map[string]time.Time
+
+	sseHub *SSEHub
 }
 
 // Options configures optional dependencies when constructing a Server.
@@ -64,6 +71,7 @@ type Options struct {
 	WebFS         fs.FS
 	MCPHandler    http.Handler
 	ConnMgr       *xianyu.ConnectionManager
+	BrowserKeeper *xianyu.BrowserKeeper
 	RiskGuard     *xianyu.RiskGuard
 	NotifySvc     *notify.Service
 	FulfillSvc    *fulfillment.Service
@@ -112,6 +120,7 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 		NotifySvc:      notifySvc,
 		RiskGuard:      riskGuard,
 		ConnMgr:        opts.ConnMgr,
+		BrowserKeeper:  opts.BrowserKeeper,
 		DigisellerCli:  opts.DigisellerCli,
 		WebFS:          opts.WebFS,
 		MCPHandler:     opts.MCPHandler,
@@ -119,7 +128,9 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 		lastTouchAt:    make(map[int64]time.Time),
 		touchSem:       make(chan struct{}, 8),
 		readCache:      newJSONTTLCache(),
-		chatSyncCancel: make(map[int64]context.CancelFunc),
+		chatSyncCancel:   make(map[int64]context.CancelFunc),
+		lastLazyChatSync: make(map[string]time.Time),
+		sseHub:           NewSSEHub(),
 		watchdogState: WatchdogStatusResp{
 			Enabled:     true,
 			Running:     false,
@@ -204,15 +215,36 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 			}
 			return nil
 		},
+		RepriceFn: func(ctx context.Context, item *db.PlatformItem, newPriceCNY float64) error {
+			cookie, err := s.getAccountCookie(ctx, item.AccountID)
+			if err != nil {
+				return err
+			}
+			price := newPriceCNY
+			res := xianyu.EditOnlineItem(ctx, cookie, item.ItemID, &xianyu.ItemEditParams{
+				PriceCNY: &price,
+			}, &xianyu.MTOPOptions{
+				OnCookieUpdate: xianyu.MakeCookieUpdater(store, item.AccountID),
+			})
+			if !res.Success {
+				return fmt.Errorf("%s", res.Message)
+			}
+			return nil
+		},
 		NotifyFn: func(ctx context.Context, event, title, markdown string) error {
 			notifySvc.Send(ctx, event, title, markdown, false)
 			return nil
+		},
+		OnReport: func(report *watchdog.RunReport, duration time.Duration, err error) {
+			s.recordWatchdogReport(report, duration, err)
 		},
 	}
 
 	// Seed default compliance rules, repair rounded 19-digit order numbers, and deduplicate chat messages at server startup.
 	if store != nil {
-		_ = compliance.EnsureDefaultRules(context.Background(), store)
+		if err := compliance.EnsureDefaultRules(context.Background(), store); err != nil {
+			slog.Warn("ensure default compliance rules failed", "err", err)
+		}
 		xianyu.RepairRoundedOrderNumbers(context.Background(), store)
 		xianyu.DeduplicateAllChatMessages(context.Background(), store)
 
@@ -225,28 +257,38 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 			}
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
-			rows, err := srv.Store.DB.QueryContext(bgCtx, `
-				SELECT a.id
-				FROM accounts a
-				WHERE a.enabled = 1
-				  AND a.seller_type != 'channel'
-				  AND TRIM(a.cookie) != ''
-				  AND (SELECT COUNT(*) FROM orders o WHERE o.account_id = a.id) <
-				      (SELECT COUNT(*) FROM platform_items pi WHERE pi.account_id = a.id AND LOWER(pi.status) = 'sold')
-			`)
-			if err != nil {
-				return
-			}
 			var accIDs []int64
-			for rows.Next() {
-				var id int64
-				if rows.Scan(&id) == nil {
-					accIDs = append(accIDs, id)
+			func() {
+				rows, err := srv.Store.Reader().QueryContext(bgCtx, `
+					SELECT a.id
+					FROM accounts a
+					WHERE a.enabled = 1
+					  AND a.seller_type != 'channel'
+					  AND TRIM(a.cookie) != ''
+					  AND (SELECT COUNT(*) FROM orders o WHERE o.account_id = a.id) <
+					      (SELECT COUNT(*) FROM platform_items pi WHERE pi.account_id = a.id AND LOWER(pi.status) = 'sold')
+				`)
+				if err != nil {
+					if !strings.Contains(strings.ToLower(err.Error()), "database is closed") {
+						slog.Warn("query accounts for startup history backfill failed", "err", err)
+					}
+					return
 				}
-			}
-			_ = rows.Close()
+				defer rows.Close()
+				for rows.Next() {
+					var id int64
+					if rows.Scan(&id) == nil {
+						accIDs = append(accIDs, id)
+					}
+				}
+				if rErr := rows.Err(); rErr != nil && !strings.Contains(strings.ToLower(rErr.Error()), "database is closed") {
+					slog.Warn("iterate accounts for startup history backfill failed", "err", rErr)
+				}
+			}()
 			for _, accID := range accIDs {
-				_, _, _, _ = xianyu.SyncAccountSellerOrders(bgCtx, srv.Store, srv.ConnMgr, srv.RiskGuard, accID, true, nil)
+				if _, _, _, syncErr := xianyu.SyncAccountSellerOrders(bgCtx, srv.Store, srv.ConnMgr, srv.RiskGuard, accID, true, nil); syncErr != nil {
+					slog.Warn("startup backfill seller orders failed", "account_id", accID, "err", syncErr)
+				}
 			}
 		}(s)
 	}
@@ -259,7 +301,6 @@ func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RealIP)
-	r.Use(middleware.Compress(5))
 
 	// Static uploads & listing images
 	uploadsDir := s.Cfg.UploadsDir
@@ -280,26 +321,38 @@ func (s *Server) Router() http.Handler {
 
 	// API routes
 	r.Route("/api", func(api chi.Router) {
-		api.Use(func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				next.ServeHTTP(w, req)
-				switch req.Method {
-				case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-					s.invalidateReadCache()
-				}
-			})
-		})
-		// Public endpoints
-		api.Get("/health", s.handleHealth)
-		api.Post("/auth/login", s.handleLogin)
-		api.Post("/public/redeem", s.handlePublicRedeem)
-		api.Post("/webhooks/sellauth", s.handleSellAuthWebhook)
-		api.Get("/webhooks/digiseller", s.handleDigisellerWebhook)
-		api.Post("/webhooks/digiseller", s.handleDigisellerWebhook)
-		api.Post("/webhooks/inbound/{code}", s.handleInboundWebhook)
+		// Zero-buffering SSE endpoint MUST stay outside middleware.Compress(5)
+		api.With(security.RequireAdmin(s.Store, s.Cfg)).Get("/events", s.handleEventsSSE)
 
-		// Admin-protected endpoints
-		api.Group(func(priv chi.Router) {
+		// Compressed REST endpoints
+		api.Group(func(c chi.Router) {
+			c.Use(s.structuredAPILogMiddleware)
+			c.Use(middleware.Compress(5))
+			c.Use(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					next.ServeHTTP(w, req)
+					switch req.Method {
+					case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+						s.invalidateReadCache()
+					}
+				})
+			})
+			// Public endpoints
+			c.Get("/health", s.handleHealthStatus)
+			c.Post("/auth/login", s.handleLogin)
+			c.Post("/public/redeem", s.handlePublicRedeem)
+			c.Get("/public/relogin/{token}", s.handlePublicReloginStatus)
+			c.Post("/public/relogin/{token}/qr/start", s.handlePublicReloginQRStart)
+			c.Post("/public/relogin/{token}/qr/poll", s.handlePublicReloginQRPoll)
+			c.Post("/public/cookiecloud/update", s.handlePublicCookieCloudUpdate)
+			c.Get("/public/cookiecloud/get/{uuid}", s.handlePublicCookieCloudGet)
+			c.Post("/webhooks/sellauth", s.handleSellAuthWebhook)
+			c.Get("/webhooks/digiseller", s.handleDigisellerWebhook)
+			c.Post("/webhooks/digiseller", s.handleDigisellerWebhook)
+			c.Post("/webhooks/inbound/{code}", s.handleInboundWebhook)
+
+			// Admin-protected endpoints
+			c.Group(func(priv chi.Router) {
 			priv.Use(security.RequireAdmin(s.Store, s.Cfg))
 
 			// Auth
@@ -321,11 +374,21 @@ func (s *Server) Router() http.Handler {
 			priv.Delete("/accounts/{id}", s.handleDeleteAccount)
 			priv.Put("/accounts/{id}/cookie", s.handleReplaceCookie)
 			priv.Post("/accounts/{id}/verify", s.handleVerifyAccount)
+			priv.Post("/accounts/{id}/keepalive", s.handleKeepAliveAccount)
+			priv.Post("/accounts/{id}/relogin-link", s.handleCreateReloginLink)
 			priv.Post("/accounts/{id}/items/sync", s.handleSyncAccountItems)
 			priv.Post("/accounts/{id}/sync", s.handleStartAccountHistorySync)
 			priv.Get("/accounts/{id}/sync/status", s.handleAccountHistorySyncStatus)
 
-			// Items
+			// Persistent Chromium Browser Keeper
+			priv.Get("/browser-keeper/status", s.handleBrowserKeeperStatus)
+			priv.Post("/accounts/{id}/browser/refresh", s.handleBrowserRefresh)
+			priv.Post("/accounts/{id}/browser/session/start", s.handleBrowserSessionStart)
+			priv.Get("/accounts/{id}/browser/session/screenshot", s.handleBrowserSessionScreenshot)
+			priv.Post("/accounts/{id}/browser/session/action", s.handleBrowserSessionAction)
+			priv.Post("/accounts/{id}/browser/session/stop", s.handleBrowserSessionStop)
+
+			// Items & Exposure Growth Engine
 			priv.Get("/items/summary", s.handleItemsSummary)
 			priv.Get("/items", s.handleListItems)
 			priv.Patch("/items/{item_id}", s.handleEditItem)
@@ -334,6 +397,10 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/items/{item_id}/unshelve", s.handleUnshelveItem)
 			priv.Post("/items/{item_id}/polish", s.handlePolishItem)
 			priv.Post("/items/{item_id}/bind", s.handleBindItem)
+			priv.Get("/exposure/insights", s.handleExposureInsights)
+			priv.Post("/exposure/polish-batch", s.handleExposurePolishBatch)
+			priv.Post("/exposure/relist-preview", s.handleExposureRelistPreview)
+			priv.Post("/exposure/relist-execute", s.handleExposureRelistExecute)
 
 			// Products & Multi-Spec Mappings
 			priv.Get("/products", s.handleListProducts)
@@ -369,6 +436,7 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/supplier-adapters", s.handleListSupplierAdapters)
 			priv.Get("/suppliers", s.handleListSuppliers)
 			priv.Post("/suppliers", s.handleCreateSupplier)
+			priv.Get("/suppliers/catalog", s.handleAllSuppliersCatalog)
 			priv.Get("/suppliers/{id}", s.handleGetSupplier)
 			priv.Patch("/suppliers/{id}", s.handlePatchSupplier)
 			priv.Delete("/suppliers/{id}", s.handleDeleteSupplier)
@@ -394,10 +462,13 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/orders/history-sync", s.handleOrdersHistorySync)
 			priv.Get("/orders/history-sync/status", s.handleOrdersHistorySyncStatus)
 			priv.Get("/orders/{id}", s.handleGetOrder)
+			priv.Get("/orders/{id}/logs", s.handleGetOrderLogs)
+			priv.Post("/orders/{id}/release-stock", s.handleReleaseOrderStock)
 			priv.Patch("/orders/{id}/cost", s.handleUpdateOrderCost)
 			priv.Post("/orders/{id}/fulfill", s.handleFulfillOrder)
 			priv.Post("/orders/{id}/ship", s.handleShipOrder)
 			priv.Post("/orders/{id}/rate", s.handleRateOrder)
+			priv.Post("/orders/{id}/nudge", s.handleNudgeOrder)
 			priv.Get("/orders/{id}/evidence-pack", s.handleOrderEvidencePack)
 
 			// Messages, Auto-reply Rules & AI Smart CS
@@ -427,6 +498,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/chat/sync/cancel", s.handleCancelChatSync)
 			priv.Get("/chat/media", s.handleChatMediaProxy)
 			priv.Post("/chat/messages/{id}/transcribe", s.handleTranscribeChatMessage)
+			priv.Post("/chat/messages/{id}/recall", s.handleRecallChatMessage)
 
 			priv.Get("/conversations", s.handleListConversations)
 			priv.Post("/conversations/open", s.handleOpenConversation)
@@ -441,12 +513,18 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/xianyu/categories", s.handleXianyuCategories)
 			priv.Get("/xianyu/addresses", s.handleXianyuAddresses)
 			priv.Post("/ai/generate", s.handleAIGenerate)
+			priv.Post("/ai/test", s.handleTestAIConnection)
+			priv.Post("/ai/models", s.handleListAIModels)
 			priv.Post("/market/search", s.handleMarketSearch)
 
-			// Settings & Audit Logs
+			// Settings, Notifications & Audit Logs
 			priv.Get("/settings", s.handleGetSettings)
 			priv.Patch("/settings", s.handlePatchSettings)
 			priv.Post("/settings/test-notify", s.handleTestNotify)
+			priv.Get("/notifications/channels", s.handleListNotificationChannels)
+			priv.Put("/notifications/channels/{id}", s.handleUpdateNotificationChannel)
+			priv.Post("/notifications/channels/{id}/test", s.handleTestNotificationChannel)
+			priv.Get("/notifications/logs", s.handleNotificationLogs)
 			priv.Get("/audit-logs", s.handleAuditLogs)
 
 			// v2 Multi-Channel Hub, Analytics, Compliance & Watchdog
@@ -460,6 +538,9 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/compliance/audit-insights", s.handleComplianceAuditInsights)
 			priv.Post("/watchdog/run", s.handleWatchdogRun)
 			priv.Get("/watchdog/status", s.handleWatchdogStatus)
+			priv.Post("/watchdog/apply-strategy", s.handleWatchdogApplyStrategy)
+			priv.Post("/cookiecloud/generate-credentials", s.handleCookieCloudGenerateCredentials)
+			priv.Post("/cookiecloud/pull", s.handleCookieCloudPull)
 			priv.Get("/channels", s.handleListChannels)
 			priv.Post("/channels", s.handleCreateChannel)
 			priv.Patch("/channels/{id}", s.handlePatchChannel)
@@ -467,6 +548,7 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/redeem-codes", s.handleListRedeemCodes)
 			priv.Post("/redeem-codes", s.handleCreateRedeemCodes)
 			priv.Delete("/redeem-codes/{id}", s.handleDeleteRedeemCode)
+			})
 		})
 	})
 
@@ -476,6 +558,59 @@ func (s *Server) Router() http.Handler {
 	}
 
 	return r
+}
+
+func (s *Server) handleHealthStatus(w http.ResponseWriter, r *http.Request) {
+	raw, err := s.readCache.GetOrCompute("health", 1*time.Second, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
+
+		var totalAccounts, onlineAccounts, expiredAccounts int
+		rows, qErr := s.Store.Reader().QueryContext(ctx, `
+			SELECT id, ws_connected, COALESCE(cookie_status, 'unknown')
+			FROM accounts
+			WHERE seller_type != 'channel'
+		`)
+		if qErr == nil {
+			for rows.Next() {
+				var (
+					id           int64
+					wsConn       bool
+					cookieStatus string
+				)
+				if rows.Scan(&id, &wsConn, &cookieStatus) != nil {
+					continue
+				}
+				totalAccounts++
+				if cookieStatus != "valid" {
+					expiredAccounts++
+					continue
+				}
+				connected := wsConn
+				if s.ConnMgr != nil {
+					connected = s.ConnMgr.IsConnected(id)
+				}
+				if connected {
+					onlineAccounts++
+				}
+			}
+			_ = rows.Close()
+		}
+
+		return map[string]any{
+			"status":           "ok",
+			"automation":       autoEnabled,
+			"online_accounts":  onlineAccounts,
+			"expired_accounts": expiredAccounts,
+			"total_accounts":   totalAccounts,
+		}, nil
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeRawJSON(w, http.StatusOK, raw)
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
@@ -625,4 +760,129 @@ func nullStrPtr(raw string) *string {
 	}
 	v := raw
 	return &v
+}
+
+func isSensitiveQueryKey(rawKey string) bool {
+	k := strings.ToLower(strings.TrimSpace(rawKey))
+	if unescaped, err := url.QueryUnescape(k); err == nil {
+		k = strings.ToLower(strings.TrimSpace(unescaped))
+	}
+	switch k {
+	case "token", "access_token", "auth_token", "api_key", "apikey", "secret",
+		"client_secret", "webhook_secret", "cookie", "cookies", "password",
+		"passwd", "pwd", "uniquecode", "unique_code", "sign", "signature", "code":
+		return true
+	}
+	return strings.Contains(k, "token") ||
+		strings.Contains(k, "secret") ||
+		strings.Contains(k, "password") ||
+		strings.Contains(k, "passwd") ||
+		strings.Contains(k, "apikey") ||
+		strings.Contains(k, "api_key") ||
+		strings.Contains(k, "cookie") ||
+		strings.Contains(k, "uniquecode") ||
+		strings.Contains(k, "unique_code") ||
+		strings.Contains(k, "signature")
+}
+
+func redactQueryForLog(rawQuery string) string {
+	trimmed := strings.TrimSpace(rawQuery)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "&")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		k, _, hasEq := strings.Cut(part, "=")
+		if isSensitiveQueryKey(k) {
+			if hasEq {
+				out = append(out, k+"=***")
+			} else {
+				out = append(out, "***")
+			}
+			continue
+		}
+		out = append(out, part)
+	}
+	return strings.Join(out, "&")
+}
+
+func redactPathForLog(rawPath string) string {
+	if rawPath == "" {
+		return "/"
+	}
+	switch {
+	case strings.HasPrefix(rawPath, "/api/public/relogin/"):
+		segs := strings.Split(rawPath, "/")
+		if len(segs) > 4 && segs[4] != "" {
+			segs[4] = "***"
+		}
+		return strings.Join(segs, "/")
+	case strings.HasPrefix(rawPath, "/api/public/cookiecloud/get/"):
+		segs := strings.Split(rawPath, "/")
+		if len(segs) > 5 && segs[5] != "" {
+			segs[5] = "***"
+		}
+		return strings.Join(segs, "/")
+	case strings.HasPrefix(rawPath, "/api/webhooks/inbound/"):
+		segs := strings.Split(rawPath, "/")
+		if len(segs) > 4 && segs[4] != "" {
+			segs[4] = "***"
+		}
+		return strings.Join(segs, "/")
+	default:
+		return rawPath
+	}
+}
+
+func (s *Server) structuredAPILogMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		start := time.Now()
+		ww := middleware.NewWrapResponseWriter(w, req.ProtoMajor)
+		next.ServeHTTP(ww, req)
+
+		status := ww.Status()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		isMutating := req.Method == http.MethodPost ||
+			req.Method == http.MethodPut ||
+			req.Method == http.MethodPatch ||
+			req.Method == http.MethodDelete
+
+		if status < 400 && !isMutating {
+			return
+		}
+
+		routePattern := ""
+		if rctx := chi.RouteContext(req.Context()); rctx != nil {
+			routePattern = rctx.RoutePattern()
+		}
+		safePath := redactPathForLog(req.URL.Path)
+		if routePattern == "" {
+			routePattern = safePath
+		}
+		attrs := []any{
+			"method", req.Method,
+			"route", routePattern,
+			"path", safePath,
+			"status", status,
+			"duration_ms", time.Since(start).Milliseconds(),
+		}
+		if safeQuery := redactQueryForLog(req.URL.RawQuery); safeQuery != "" {
+			attrs = append(attrs, "query", safeQuery)
+		}
+
+		switch {
+		case status >= 500:
+			slog.ErrorContext(req.Context(), "http api request failed", attrs...)
+		case status >= 400:
+			slog.WarnContext(req.Context(), "http api client error", attrs...)
+		default:
+			slog.InfoContext(req.Context(), "http api mutation", attrs...)
+		}
+	})
 }

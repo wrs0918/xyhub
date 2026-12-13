@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -357,13 +356,20 @@ func argBool(args map[string]any, key string, fallback bool) bool {
 }
 
 func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string]any) (any, error) {
+	rdb := h.Store.Reader()
 	switch name {
 	case "system_status":
 		autoEnabled, _ := h.Store.IsAutomationEnabled(ctx, h.Cfg.AutomationEnabled)
 		var accTotal, accOnline, itemsOn, itemsAudit, itemsOff, ordersTotal int
-		_ = h.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN ws_connected = 1 THEN 1 ELSE 0 END), 0) FROM accounts WHERE seller_type != 'channel'`).Scan(&accTotal, &accOnline)
-		_ = h.Store.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status='online' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='auditing' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='offline' THEN 1 ELSE 0 END),0) FROM platform_items WHERE status != 'deleted'`).Scan(&itemsOn, &itemsAudit, &itemsOff)
-		_ = h.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders`).Scan(&ordersTotal)
+		if err := rdb.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN ws_connected = 1 THEN 1 ELSE 0 END), 0) FROM accounts WHERE seller_type != 'channel'`).Scan(&accTotal, &accOnline); err != nil {
+			return nil, fmt.Errorf("count accounts: %w", err)
+		}
+		if err := rdb.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status='online' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='auditing' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='offline' THEN 1 ELSE 0 END),0) FROM platform_items WHERE status != 'deleted'`).Scan(&itemsOn, &itemsAudit, &itemsOff); err != nil {
+			return nil, fmt.Errorf("count platform_items: %w", err)
+		}
+		if err := rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders`).Scan(&ordersTotal); err != nil {
+			return nil, fmt.Errorf("count orders: %w", err)
+		}
 		return map[string]any{
 			"automation_enabled": autoEnabled,
 			"accounts":           accTotal,
@@ -375,7 +381,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 		}, nil
 
 	case "list_accounts":
-		rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, account_id, nickname, enabled, ws_connected, cookie_status FROM accounts WHERE seller_type != 'channel' ORDER BY id ASC`)
+		rows, err := rdb.QueryContext(ctx, `SELECT id, account_id, nickname, enabled, ws_connected, cookie_status FROM accounts WHERE seller_type != 'channel' ORDER BY id ASC`)
 		if err != nil {
 			return nil, err
 		}
@@ -388,6 +394,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			if rows.Scan(&id, &accKey, &nick, &enabled, &ws, &cStatus) == nil {
 				out = append(out, map[string]any{"id": id, "account_id": accKey, "nickname": nick, "enabled": enabled, "ws_connected": ws, "cookie_status": cStatus})
 			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 		return map[string]any{"accounts": out}, nil
 
@@ -438,7 +447,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			conds = append(conds, "(title LIKE ? OR item_id LIKE ?)")
 			qArgs = append(qArgs, like, like)
 		}
-		rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, item_id, account_id, title, price_cny, status FROM platform_items WHERE `+strings.Join(conds, " AND ")+` ORDER BY id DESC LIMIT 100`, qArgs...)
+		rows, err := rdb.QueryContext(ctx, `SELECT id, item_id, account_id, title, price_cny, status FROM platform_items WHERE `+strings.Join(conds, " AND ")+` ORDER BY id DESC LIMIT 100`, qArgs...)
 		if err != nil {
 			return nil, err
 		}
@@ -451,6 +460,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			if rows.Scan(&id, &itemID, &accID, &title, &price, &status) == nil {
 				out = append(out, map[string]any{"id": id, "item_id": itemID, "account_id": accID, "title": title, "price_cny": price, "status": status})
 			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 		return map[string]any{"items": out}, nil
 
@@ -469,7 +481,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 		return map[string]any{"ok": true, "action": act, "item_id": itemID}, nil
 
 	case "list_products":
-		rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, sku_code, name, default_price_cny, delivery_mode, active FROM products ORDER BY id DESC`)
+		rows, err := rdb.QueryContext(ctx, `SELECT id, sku_code, name, default_price_cny, delivery_mode, active FROM products ORDER BY id DESC`)
 		if err != nil {
 			return nil, err
 		}
@@ -483,6 +495,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			if rows.Scan(&id, &sku, &pname, &price, &mode, &active) == nil {
 				out = append(out, map[string]any{"id": id, "sku_code": sku, "name": pname, "default_price_cny": price, "delivery_mode": mode, "active": active})
 			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 		return map[string]any{"products": out}, nil
 
@@ -531,7 +546,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			_, err := h.Store.DB.ExecContext(ctx, `DELETE FROM suppliers WHERE id = ?`, id)
 			return map[string]any{"ok": err == nil}, err
 		default:
-			rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, name, adapter, base_url, enabled, last_status FROM suppliers ORDER BY id ASC`)
+			rows, err := rdb.QueryContext(ctx, `SELECT id, name, adapter, base_url, enabled, last_status FROM suppliers ORDER BY id ASC`)
 			if err != nil {
 				return nil, err
 			}
@@ -545,6 +560,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 					out = append(out, map[string]any{"id": id, "name": sname, "adapter": adp, "base_url": burl, "enabled": en, "last_status": st})
 				}
 			}
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
 			return map[string]any{"suppliers": out}, nil
 		}
 
@@ -553,7 +571,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 		if limit < 1 || limit > 200 {
 			limit = 50
 		}
-		rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, order_no, COALESCE(NULLIF(channel,''),'xianyu'), item_title, amount, status FROM orders ORDER BY id DESC LIMIT ?`, limit)
+		rows, err := rdb.QueryContext(ctx, `SELECT id, order_no, COALESCE(NULLIF(channel,''),'xianyu'), item_title, amount, status FROM orders ORDER BY id DESC LIMIT ?`, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -567,6 +585,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 				out = append(out, map[string]any{"id": id, "order_no": ono, "channel": ch, "item_title": title, "amount_cny": amt, "status": st})
 			}
 		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 		return map[string]any{"orders": out}, nil
 
 	case "fulfill_order":
@@ -578,6 +599,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 		rec, err := h.FulfillSvc.Fulfill(ctx, oid, fulfillment.FulfillOptions{
 			ForceRetry:     argBool(args, "force_retry", false),
 			BypassSwitches: true,
+			Actor:          "admin",
 		})
 		if err != nil {
 			return nil, err
@@ -585,7 +607,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 		return map[string]any{"ok": true, "order_id": oid, "status": rec.Status}, nil
 
 	case "list_listings":
-		rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, account_id, title, price, status, is_preset FROM listings ORDER BY id DESC LIMIT 100`)
+		rows, err := rdb.QueryContext(ctx, `SELECT id, account_id, title, price, status, is_preset FROM listings ORDER BY id DESC LIMIT 100`)
 		if err != nil {
 			return nil, err
 		}
@@ -599,6 +621,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			if rows.Scan(&id, &accID, &title, &price, &st, &preset) == nil {
 				out = append(out, map[string]any{"id": id, "account_id": accID, "title": title, "price_cny": price, "status": st, "is_preset": preset})
 			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 		return map[string]any{"listings": out}, nil
 
@@ -629,10 +654,31 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 	case "manage_inventory":
 		act := argStr(args, "action")
 		pid := argInt64(args, "product_id", 0)
+		nowStr := db.FormatUTCTime(db.NowUTC())
 		if act == "import" {
+			if pid <= 0 {
+				return nil, fmt.Errorf("product_id is required for import")
+			}
 			rawLines, _ := args["lines"].([]any)
-			nowStr := db.FormatUTCTime(db.NowUTC())
+			existingHashes := make(map[string]struct{})
+			if eRows, eErr := h.Store.DB.QueryContext(ctx, `SELECT content, COALESCE(content_hash, '') FROM inventory_items WHERE product_id = ?`, pid); eErr == nil {
+				for eRows.Next() {
+					var c, ch string
+					if eRows.Scan(&c, &ch) == nil {
+						ch = strings.TrimSpace(ch)
+						if ch == "" && strings.TrimSpace(c) != "" {
+							sum := sha256.Sum256([]byte(strings.TrimSpace(c)))
+							ch = hex.EncodeToString(sum[:])
+						}
+						if ch != "" {
+							existingHashes[ch] = struct{}{}
+						}
+					}
+				}
+				_ = eRows.Close()
+			}
 			added := 0
+			skipped := 0
 			for _, l := range rawLines {
 				line := strings.TrimSpace(fmt.Sprint(l))
 				if line == "" {
@@ -640,14 +686,32 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 				}
 				sum := sha256.Sum256([]byte(line))
 				hash := hex.EncodeToString(sum[:])
-				if _, err := h.Store.DB.ExecContext(ctx, `INSERT INTO inventory_items (product_id, content, content_hash, order_no, created_at) VALUES (?, ?, ?, '', ?)`, pid, line, hash, nowStr); err == nil {
-					added++
+				if _, dup := existingHashes[hash]; dup {
+					skipped++
+					continue
 				}
+				existingHashes[hash] = struct{}{}
+				if _, err := h.Store.DB.ExecContext(ctx, `
+					INSERT INTO inventory_items (product_id, content, content_hash, status, order_no, created_at)
+					VALUES (?, ?, ?, 'available', '', ?)
+				`, pid, line, hash, nowStr); err != nil {
+					return nil, err
+				}
+				added++
 			}
-			return map[string]any{"ok": true, "added": added}, nil
+			return map[string]any{"ok": true, "added": added, "skipped_duplicates": skipped}, nil
 		}
 		var avail int
-		_ = h.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_items WHERE (? = 0 OR product_id = ?) AND consumed_at IS NULL`, pid, pid).Scan(&avail)
+		if err := rdb.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM inventory_items
+			WHERE (? = 0 OR product_id = ?)
+			  AND COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available'
+			  AND consumed_at IS NULL
+			  AND `+db.StockUnexpiredCond,
+			pid, pid, nowStr,
+		).Scan(&avail); err != nil {
+			return nil, err
+		}
 		return map[string]any{"available": avail}, nil
 
 	case "manage_rules":
@@ -667,7 +731,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			_, err := h.Store.DB.ExecContext(ctx, `DELETE FROM reply_rules WHERE id = ?`, id)
 			return map[string]any{"ok": err == nil}, err
 		default:
-			rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, keyword, reply_text, enabled FROM reply_rules ORDER BY id DESC`)
+			rows, err := rdb.QueryContext(ctx, `SELECT id, keyword, reply_text, enabled FROM reply_rules ORDER BY id DESC`)
 			if err != nil {
 				return nil, err
 			}
@@ -680,6 +744,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 				if rows.Scan(&id, &kw, &rt, &en) == nil {
 					out = append(out, map[string]any{"id": id, "keyword": kw, "reply_text": rt, "enabled": en})
 				}
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
 			}
 			return map[string]any{"rules": out}, nil
 		}
@@ -697,8 +764,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 	case "market_search":
 		kw := argStr(args, "keyword")
 		var cookie string
-		_ = h.Store.DB.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != '' LIMIT 1`).Scan(&cookie)
-		if cookie == "" {
+		if err := rdb.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != '' LIMIT 1`).Scan(&cookie); err != nil || strings.TrimSpace(cookie) == "" {
 			return nil, fmt.Errorf("未配置可用闲鱼账号 Cookie")
 		}
 		items, ref, err := xianyu.SearchMarketItems(ctx, cookie, kw, 1, 20, nil)
@@ -743,7 +809,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			_, err := h.Store.DB.ExecContext(ctx, `DELETE FROM channel_configs WHERE id = ?`, id)
 			return map[string]any{"ok": err == nil}, err
 		default:
-			rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, code, name, kind, enabled FROM channel_configs ORDER BY id ASC`)
+			rows, err := rdb.QueryContext(ctx, `SELECT id, code, name, kind, enabled FROM channel_configs ORDER BY id ASC`)
 			if err != nil {
 				return nil, err
 			}
@@ -756,6 +822,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 				if rows.Scan(&id, &code, &cname, &kind, &en) == nil {
 					out = append(out, map[string]any{"id": id, "code": code, "name": cname, "kind": kind, "enabled": en})
 				}
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
 			}
 			return map[string]any{"channels": out}, nil
 		}
@@ -783,7 +852,7 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			_, err := h.Store.DB.ExecContext(ctx, `UPDATE redeem_codes SET status = 'revoked' WHERE id = ?`, id)
 			return map[string]any{"ok": err == nil}, err
 		default:
-			rows, err := h.Store.DB.QueryContext(ctx, `SELECT id, code, product_id, batch_id, channel, status FROM redeem_codes ORDER BY id DESC LIMIT 100`)
+			rows, err := rdb.QueryContext(ctx, `SELECT id, code, product_id, batch_id, channel, status FROM redeem_codes ORDER BY id DESC LIMIT 100`)
 			if err != nil {
 				return nil, err
 			}
@@ -796,10 +865,10 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 					out = append(out, map[string]any{"id": id, "code": code, "product_id": pid, "batch_id": batch, "channel": ch, "status": st})
 				}
 			}
-			raw, _ := json.Marshal(out)
-			var parsed []any
-			_ = json.Unmarshal(raw, &parsed)
-			return map[string]any{"codes": parsed}, nil
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			return map[string]any{"codes": out}, nil
 		}
 
 	default:

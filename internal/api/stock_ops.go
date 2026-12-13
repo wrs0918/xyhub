@@ -7,6 +7,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -19,17 +20,27 @@ import (
 
 var safeFilenameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
+const (
+	// stockUnlockedAvailSQL matches ONLY unlocked, unconsumed rows (excluding 'locked', 'consumed', 'expired').
+	stockUnlockedAvailSQL = `COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available' AND consumed_at IS NULL`
+	stockLockedSQL        = `status = 'locked' AND consumed_at IS NULL`
+	stockConsumedSQL      = `(consumed_at IS NOT NULL OR status = 'consumed')`
+)
+
 type stockItemDTO struct {
 	ID            int64   `json:"id"`
 	ProductID     int64   `json:"product_id"`
 	ContentMasked string  `json:"content_masked"`
-	Status        string  `json:"status"` // available | consumed | expired
+	Status        string  `json:"status"` // available | locked | consumed | expired
+	Locked        bool    `json:"locked"`
 	Consumed      bool    `json:"consumed"`
 	Expired       bool    `json:"expired"`
 	BatchTag      string  `json:"batch_tag"`
 	ExpiresAt     *string `json:"expires_at"`
 	OrderID       *int64  `json:"order_id,omitempty"`
 	OrderNo       *string `json:"order_no"`
+	LockedAt      *string `json:"locked_at,omitempty"`
+	LockExpiresAt *string `json:"lock_expires_at,omitempty"`
 	CreatedAt     string  `json:"created_at"`
 	ConsumedAt    *string `json:"consumed_at"`
 }
@@ -72,11 +83,13 @@ func ExtractStockLines(items, lines []string, content string) []string {
 func (s *Server) countAvailableStock(ctx context.Context, productID int64) int {
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	var avail int
-	_ = s.Store.DB.QueryRowContext(ctx, `
+	if err := s.Store.DB.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM inventory_items
-		WHERE product_id = ? AND consumed_at IS NULL AND `+db.StockUnexpiredCond,
+		WHERE product_id = ? AND `+stockUnlockedAvailSQL+` AND `+db.StockUnexpiredCond,
 		productID, nowStr,
-	).Scan(&avail)
+	).Scan(&avail); err != nil {
+		slog.Warn("countAvailableStock failed", "product_id", productID, "err", err)
+	}
 	return avail
 }
 
@@ -110,11 +123,15 @@ func resolveStockRouteProductID(r *http.Request, bodyProductID int64) (int64, bo
 }
 
 // handleListStock serves both `GET /api/inventory` and `GET /api/products/{id}/stock`,
-// supporting `status=all|available|consumed|expired` (plus legacy `consumed=true|false`)
-// and returning status breakdown counts alongside masked item records.
+// supporting `status=all|available|locked|consumed|expired` (plus legacy `consumed=true|false`)
+// and returning status breakdown counts (including `locked`) alongside masked item records.
 func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -138,9 +155,9 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch status {
-	case "all", "available", "consumed", "expired":
+	case "all", "available", "locked", "consumed", "expired":
 	default:
-		writeError(w, http.StatusBadRequest, "无效的 status 筛选参数（支持 all/available/consumed/expired）")
+		writeError(w, http.StatusBadRequest, "无效的 status 筛选参数（支持 all/available/locked/consumed/expired）")
 		return
 	}
 
@@ -159,18 +176,24 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 	counts := map[string]int{
 		"all":       0,
 		"available": 0,
+		"locked":    0,
 		"consumed":  0,
 		"expired":   0,
 	}
 
-	// Per-product available counts (preserves backwards compatibility with counts[productId]).
-	cRows, err := s.Store.Reader().QueryContext(ctx, `
-		SELECT product_id, COUNT(*)
-		FROM inventory_items
-		WHERE consumed_at IS NULL AND `+db.StockUnexpiredCond+`
-		GROUP BY product_id
-	`, nowStr)
-	if err == nil {
+	// Per-product unlocked available counts (excludes 'locked', 'consumed', 'expired').
+	func() {
+		cRows, qErr := s.Store.Reader().QueryContext(ctx, `
+			SELECT product_id, COUNT(*)
+			FROM inventory_items
+			WHERE `+stockUnlockedAvailSQL+` AND `+db.StockUnexpiredCond+`
+			GROUP BY product_id
+		`, nowStr)
+		if qErr != nil {
+			slog.Warn("query per-product stock counts failed", "err", qErr)
+			return
+		}
+		defer cRows.Close()
 		for cRows.Next() {
 			var pid int64
 			var cnt int
@@ -178,8 +201,10 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 				counts[strconv.FormatInt(pid, 10)] = cnt
 			}
 		}
-		_ = cRows.Close()
-	}
+		if rErr := cRows.Err(); rErr != nil {
+			slog.Warn("iterate per-product stock count rows failed", "err", rErr)
+		}
+	}()
 
 	// Status breakdown counts scoped to selected product_id (or global when all products).
 	countWhere := ""
@@ -188,19 +213,23 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 		countWhere = "WHERE product_id = ?"
 		countArgs = append(countArgs, prodID)
 	}
-	var totalCnt, availCnt, consumedCnt, expiredCnt int
-	_ = s.Store.Reader().QueryRowContext(ctx, `
+	var totalCnt, availCnt, lockedCnt, consumedCnt, expiredCnt int
+	if qErr := s.Store.Reader().QueryRowContext(ctx, `
 		SELECT
 			COUNT(*),
-			COALESCE(SUM(CASE WHEN consumed_at IS NULL AND `+db.StockUnexpiredCond+` THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN consumed_at IS NOT NULL THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN consumed_at IS NULL AND `+db.StockExpiredCond+` THEN 1 ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN `+stockUnlockedAvailSQL+` AND `+db.StockUnexpiredCond+` THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN `+stockLockedSQL+` THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN `+stockConsumedSQL+` THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN consumed_at IS NULL AND COALESCE(status, 'available') NOT IN ('locked', 'consumed') AND (status = 'expired' OR (`+db.StockExpiredCond+`)) THEN 1 ELSE 0 END), 0)
 		FROM inventory_items
 		`+countWhere,
 		countArgs...,
-	).Scan(&totalCnt, &availCnt, &consumedCnt, &expiredCnt)
+	).Scan(&totalCnt, &availCnt, &lockedCnt, &consumedCnt, &expiredCnt); qErr != nil {
+		slog.Warn("query stock status breakdown counts failed", "err", qErr)
+	}
 	counts["all"] = totalCnt
 	counts["available"] = availCnt
+	counts["locked"] = lockedCnt
 	counts["consumed"] = consumedCnt
 	counts["expired"] = expiredCnt
 
@@ -216,18 +245,23 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 	}
 	switch status {
 	case "available":
-		conds = append(conds, "consumed_at IS NULL", db.StockUnexpiredCond)
+		conds = append(conds, stockUnlockedAvailSQL, db.StockUnexpiredCond)
 		args = append(args, nowStr)
+	case "locked":
+		conds = append(conds, stockLockedSQL)
 	case "consumed":
-		conds = append(conds, "consumed_at IS NOT NULL")
+		conds = append(conds, stockConsumedSQL)
 	case "expired":
-		conds = append(conds, "consumed_at IS NULL", db.StockExpiredCond)
+		conds = append(conds, "consumed_at IS NULL", "COALESCE(status, 'available') NOT IN ('locked', 'consumed')", "(status = 'expired' OR ("+db.StockExpiredCond+"))")
 		args = append(args, nowStr)
 	}
 	args = append(args, limit)
 
 	rows, err := s.Store.Reader().QueryContext(ctx, `
-		SELECT id, product_id, content, COALESCE(batch_tag, ''), expires_at, order_id, order_no, created_at, consumed_at
+		SELECT id, product_id, content, LOWER(TRIM(COALESCE(status, 'available'))),
+		       COALESCE(batch_tag, ''), expires_at, order_id, order_no,
+		       locked_order_id, COALESCE(locked_order_no, ''), locked_at, lock_expires_at,
+		       created_at, consumed_at
 		FROM inventory_items
 		WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY id DESC
@@ -242,24 +276,35 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 	items := []stockItemDTO{}
 	for rows.Next() {
 		var (
-			it         stockItemDTO
-			content    string
-			expiresAt  sql.NullString
-			orderID    sql.NullInt64
-			orderNo    sql.NullString
-			consumedAt sql.NullString
+			it            stockItemDTO
+			content       string
+			rawStatus     string
+			expiresAt     sql.NullString
+			orderID       sql.NullInt64
+			orderNo       sql.NullString
+			lockedOrderID sql.NullInt64
+			lockedOrderNo string
+			lockedAt      sql.NullString
+			lockExpiresAt sql.NullString
+			consumedAt    sql.NullString
 		)
 		if err := rows.Scan(
-			&it.ID, &it.ProductID, &content, &it.BatchTag, &expiresAt, &orderID, &orderNo, &it.CreatedAt, &consumedAt,
+			&it.ID, &it.ProductID, &content, &rawStatus,
+			&it.BatchTag, &expiresAt, &orderID, &orderNo,
+			&lockedOrderID, &lockedOrderNo, &lockedAt, &lockExpiresAt,
+			&it.CreatedAt, &consumedAt,
 		); err != nil {
 			continue
 		}
 		it.ContentMasked = maskCardContent(content)
-		it.Consumed = consumedAt.Valid && strings.TrimSpace(consumedAt.String) != ""
-		it.Expired = !it.Consumed && db.IsInventoryExpiredAt(expiresAt, nowUTC)
+		it.Consumed = (consumedAt.Valid && strings.TrimSpace(consumedAt.String) != "") || rawStatus == "consumed"
+		it.Locked = !it.Consumed && rawStatus == "locked"
+		it.Expired = !it.Consumed && !it.Locked && (rawStatus == "expired" || db.IsInventoryExpiredAt(expiresAt, nowUTC))
 		switch {
 		case it.Consumed:
 			it.Status = "consumed"
+		case it.Locked:
+			it.Status = "locked"
 		case it.Expired:
 			it.Status = "expired"
 		default:
@@ -268,11 +313,24 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 		if orderID.Valid {
 			v := orderID.Int64
 			it.OrderID = &v
+		} else if it.Locked && lockedOrderID.Valid {
+			v := lockedOrderID.Int64
+			it.OrderID = &v
+		}
+		if strings.TrimSpace(orderNo.String) != "" {
+			it.OrderNo = nullStrPtr(orderNo.String)
+		} else if it.Locked && strings.TrimSpace(lockedOrderNo) != "" {
+			it.OrderNo = nullStrPtr(lockedOrderNo)
 		}
 		it.ExpiresAt = nullStrPtr(expiresAt.String)
-		it.OrderNo = nullStrPtr(orderNo.String)
+		it.LockedAt = nullStrPtr(lockedAt.String)
+		it.LockExpiresAt = nullStrPtr(lockExpiresAt.String)
 		it.ConsumedAt = nullStrPtr(consumedAt.String)
 		items = append(items, it)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		writeError(w, http.StatusInternalServerError, rErr.Error())
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -282,12 +340,17 @@ func (s *Server) handleListStock(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleBatchImportStock serves both `POST /api/products/{id}/stock` and `POST /api/inventory`.
-// It deduplicates both within the uploaded batch and against existing unconsumed items of the
-// same product_id by SHA-256 content_hash (when skip_duplicates defaults to true), supports
-// optional `expires_at` and `batch_tag`, and triggers NotifyStockChange to re-arm alerts.
+// It deduplicates both within the uploaded batch and against ALL existing rows of the same
+// product_id (available, locked, expired, AND historical consumed rows) by SHA-256 content_hash
+// (when skip_duplicates defaults to true), supports optional `expires_at` and `batch_tag`,
+// and triggers NotifyStockChange to re-arm alerts.
 func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -300,10 +363,14 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 		ExpiresAt      *string  `json:"expires_at"`
 		BatchTag       string   `json:"batch_tag"`
 		SkipDuplicates *bool    `json:"skip_duplicates"`
+		DryRun         bool     `json:"dry_run"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
+	}
+	if qDry := parseQueryBoolPtr(r, "dry_run"); qDry != nil && *qDry {
+		body.DryRun = true
 	}
 
 	productID, hasProd, err := resolveStockRouteProductID(r, body.ProductID)
@@ -340,7 +407,141 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 	}
 
 	rawLines := ExtractStockLines(body.Items, body.Lines, body.Content)
-	nowStr := db.FormatUTCTime(db.NowUTC())
+	nowUTC := db.NowUTC()
+	nowStr := db.FormatUTCTime(nowUTC)
+
+	// Zero-write dry_run conflict check against intra-batch duplicates and ALL existing rows
+	// (available, locked, expired, and historical consumed rows).
+	if body.DryRun {
+		existingBucketByHash := make(map[string]string)
+		bucketRank := func(b string) int {
+			switch b {
+			case "consumed":
+				return 4
+			case "locked":
+				return 3
+			case "available":
+				return 2
+			case "expired":
+				return 1
+			default:
+				return 0
+			}
+		}
+
+		avail := 0
+		eRows, qErr := s.Store.Reader().QueryContext(ctx, `
+			SELECT content, COALESCE(content_hash, ''), LOWER(TRIM(COALESCE(status, 'available'))), expires_at, consumed_at
+			FROM inventory_items
+			WHERE product_id = ?
+		`, productID)
+		if qErr != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("预检既有库存失败: %v", qErr))
+			return
+		}
+		defer eRows.Close()
+		for eRows.Next() {
+			var (
+				econt      string
+				ehash      string
+				rawStatus  string
+				expiresAt  sql.NullString
+				consumedAt sql.NullString
+			)
+			if eRows.Scan(&econt, &ehash, &rawStatus, &expiresAt, &consumedAt) != nil {
+				continue
+			}
+			isConsumed := (consumedAt.Valid && strings.TrimSpace(consumedAt.String) != "") || rawStatus == "consumed"
+			isLocked := !isConsumed && rawStatus == "locked"
+			isExpired := !isConsumed && !isLocked && (rawStatus == "expired" || db.IsInventoryExpiredAt(expiresAt, nowUTC))
+
+			bucket := "available"
+			switch {
+			case isConsumed:
+				bucket = "consumed"
+			case isLocked:
+				bucket = "locked"
+			case isExpired:
+				bucket = "expired"
+			default:
+				avail++
+			}
+
+			h := strings.TrimSpace(ehash)
+			if h == "" {
+				_, h, _ = NormalizeStockLine(econt)
+			}
+			if h != "" && bucketRank(bucket) > bucketRank(existingBucketByHash[h]) {
+				existingBucketByHash[h] = bucket
+			}
+		}
+		if rErr := eRows.Err(); rErr != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("预检既有库存读取失败: %v", rErr))
+			return
+		}
+
+		totalLines := 0
+		intraDuplicates := 0
+		existingAvailConflicts := 0
+		existingLockedConflicts := 0
+		existingConsumedConflicts := 0
+		existingExpiredConflicts := 0
+		existingConflicts := 0
+		netImportable := 0
+
+		seenInBatch := make(map[string]struct{}, len(rawLines))
+		for _, raw := range rawLines {
+			_, hash, ok := NormalizeStockLine(raw)
+			if !ok {
+				continue
+			}
+			totalLines++
+			if skipDuplicates {
+				if _, seen := seenInBatch[hash]; seen {
+					intraDuplicates++
+					continue
+				}
+				seenInBatch[hash] = struct{}{}
+				if bucket, exists := existingBucketByHash[hash]; exists {
+					existingConflicts++
+					switch bucket {
+					case "consumed":
+						existingConsumedConflicts++
+					case "locked":
+						existingLockedConflicts++
+					case "expired":
+						existingExpiredConflicts++
+					default:
+						existingAvailConflicts++
+					}
+					continue
+				}
+			}
+			netImportable++
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                           true,
+			"dry_run":                      true,
+			"product_id":                   productID,
+			"total_lines":                  totalLines,
+			"intra_duplicates":             intraDuplicates,
+			"existing_available_conflicts": existingAvailConflicts,
+			"existing_locked_conflicts":    existingLockedConflicts,
+			"existing_consumed_conflicts":  existingConsumedConflicts,
+			"existing_expired_conflicts":   existingExpiredConflicts,
+			"existing_conflicts":           existingConflicts,
+			"net_importable":               netImportable,
+			"available":                    avail,
+			"available_count":              avail,
+		})
+		return
+	}
+
+	initialStatus := "available"
+	if expiresAtStr != nil && db.IsInventoryExpiredAt(sql.NullString{String: *expiresAtStr, Valid: true}, nowUTC) {
+		initialStatus = "expired"
+	}
 
 	imported := 0
 	skippedDuplicates := 0
@@ -355,15 +556,17 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 
 		existingHashes := make(map[string]struct{})
 		if skipDuplicates {
+			// Check content_hash across ALL existing rows for product_id (available, locked, expired, AND historical consumed!).
 			eRows, err := tx.QueryContext(ctx, `
-				SELECT id, content, content_hash
+				SELECT id, content, COALESCE(content_hash, '')
 				FROM inventory_items
-				WHERE product_id = ? AND consumed_at IS NULL
+				WHERE product_id = ?
 			`, productID)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("查询既有库存失败: %v", err))
 				return
 			}
+			defer eRows.Close()
 			type backfillPair struct {
 				id   int64
 				hash string
@@ -388,15 +591,32 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 					}
 				}
 			}
-			_ = eRows.Close()
-			for _, bf := range backfills {
-				_, _ = tx.ExecContext(ctx, `UPDATE inventory_items SET content_hash = ? WHERE id = ?`, bf.hash, bf.id)
+			if rErr := eRows.Err(); rErr != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("遍历既有库存失败: %v", rErr))
+				return
+			}
+			if closeErr := eRows.Close(); closeErr != nil {
+				slog.Warn("close existing stock hash rows failed", "err", closeErr)
+			}
+			if len(backfills) > 0 {
+				bfStmt, pErr := tx.PrepareContext(ctx, `UPDATE inventory_items SET content_hash = ? WHERE id = ?`)
+				if pErr != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("准备回填卡密哈希语句失败: %v", pErr))
+					return
+				}
+				defer bfStmt.Close()
+				for _, bf := range backfills {
+					if _, uErr := bfStmt.ExecContext(ctx, bf.hash, bf.id); uErr != nil {
+						writeError(w, http.StatusInternalServerError, fmt.Sprintf("回填既有卡密哈希失败: %v", uErr))
+						return
+					}
+				}
 			}
 		}
 
 		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO inventory_items (product_id, content, content_hash, batch_tag, expires_at, order_no, created_at)
-			VALUES (?, ?, ?, ?, ?, '', ?)
+			INSERT INTO inventory_items (product_id, content, content_hash, status, batch_tag, expires_at, order_no, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, '', ?)
 		`)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("准备入库语句失败: %v", err))
@@ -421,7 +641,7 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 				}
 				seenInBatch[hash] = struct{}{}
 			}
-			if _, err := stmt.ExecContext(ctx, productID, line, hash, batchTag, expiresAtStr, nowStr); err != nil {
+			if _, err := stmt.ExecContext(ctx, productID, line, hash, initialStatus, batchTag, expiresAtStr, nowStr); err != nil {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("写入卡密失败: %v", err))
 				return
 			}
@@ -454,11 +674,16 @@ func (s *Server) handleBatchImportStock(w http.ResponseWriter, r *http.Request) 
 }
 
 // handleDedupStock serves `POST /api/products/{id}/stock/dedup` (and `/api/inventory/dedup`).
-// It scans unconsumed items for product_id in ascending ID order, deletes duplicate content_hash
-// rows while keeping the earliest ID, and never touches consumed audit records.
+// It scans unlocked unconsumed items for product_id in ascending ID order (after seeding already
+// consumed/locked hashes so duplicates of sold/locked cards are also removed), deletes duplicate
+// content_hash rows while keeping the earliest ID, and never touches locked or consumed records.
 func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -486,15 +711,17 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, content, content_hash
+		SELECT id, content, COALESCE(content_hash, ''),
+		       CASE WHEN consumed_at IS NOT NULL OR LOWER(TRIM(COALESCE(status, ''))) IN ('locked', 'consumed') THEN 1 ELSE 0 END AS is_protected
 		FROM inventory_items
-		WHERE product_id = ? AND consumed_at IS NULL
-		ORDER BY id ASC
+		WHERE product_id = ?
+		ORDER BY is_protected DESC, id ASC
 	`, productID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	defer rows.Close()
 
 	seen := make(map[string]int64)
 	var dupIDs []int64
@@ -506,11 +733,12 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 
 	for rows.Next() {
 		var (
-			id      int64
-			content string
-			hash    string
+			id          int64
+			content     string
+			hash        string
+			isProtected int
 		)
-		if err := rows.Scan(&id, &content, &hash); err != nil {
+		if err := rows.Scan(&id, &content, &hash, &isProtected); err != nil {
 			continue
 		}
 		h := strings.TrimSpace(hash)
@@ -524,15 +752,34 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if _, exists := seen[h]; exists {
-			dupIDs = append(dupIDs, id)
+			if isProtected == 0 {
+				dupIDs = append(dupIDs, id)
+			}
 		} else {
 			seen[h] = id
 		}
 	}
-	_ = rows.Close()
+	if rErr := rows.Err(); rErr != nil {
+		writeError(w, http.StatusInternalServerError, rErr.Error())
+		return
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		slog.Warn("close dedup stock rows failed", "err", closeErr)
+	}
 
-	for _, f := range fixes {
-		_, _ = tx.ExecContext(ctx, `UPDATE inventory_items SET content_hash = ? WHERE id = ?`, f.hash, f.id)
+	if len(fixes) > 0 {
+		fixStmt, pErr := tx.PrepareContext(ctx, `UPDATE inventory_items SET content_hash = ? WHERE id = ?`)
+		if pErr != nil {
+			writeError(w, http.StatusInternalServerError, pErr.Error())
+			return
+		}
+		defer fixStmt.Close()
+		for _, f := range fixes {
+			if _, uErr := fixStmt.ExecContext(ctx, f.hash, f.id); uErr != nil {
+				writeError(w, http.StatusInternalServerError, uErr.Error())
+				return
+			}
+		}
 	}
 
 	removed := 0
@@ -552,7 +799,10 @@ func (s *Server) handleDedupStock(w http.ResponseWriter, r *http.Request) {
 		}
 		res, err := tx.ExecContext(ctx, `
 			DELETE FROM inventory_items
-			WHERE product_id = ? AND consumed_at IS NULL AND id IN (`+strings.Join(placeholders, ",")+`)
+			WHERE product_id = ?
+			  AND consumed_at IS NULL
+			  AND LOWER(TRIM(COALESCE(status, 'available'))) NOT IN ('locked', 'consumed')
+			  AND id IN (`+strings.Join(placeholders, ",")+`)
 		`, delArgs...)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -586,6 +836,11 @@ func (s *Server) handleExportStock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
 	productID, hasProd, err := resolveStockRouteProductID(r, 0)
 	if err != nil || !hasProd || productID <= 0 {
 		writeError(w, http.StatusBadRequest, "有效的商品 ID 必填")
@@ -602,9 +857,9 @@ func (s *Server) handleExportStock(w http.ResponseWriter, r *http.Request) {
 		status = "available"
 	}
 	switch status {
-	case "available", "consumed", "expired", "all":
+	case "available", "locked", "consumed", "expired", "all":
 	default:
-		writeError(w, http.StatusBadRequest, "无效的 status 参数（支持 available/consumed/expired/all）")
+		writeError(w, http.StatusBadRequest, "无效的 status 参数（支持 available/locked/consumed/expired/all）")
 		return
 	}
 
@@ -624,17 +879,20 @@ func (s *Server) handleExportStock(w http.ResponseWriter, r *http.Request) {
 	args := []any{productID}
 	switch status {
 	case "available":
-		conds = append(conds, "consumed_at IS NULL", db.StockUnexpiredCond)
+		conds = append(conds, stockUnlockedAvailSQL, db.StockUnexpiredCond)
 		args = append(args, nowStr)
+	case "locked":
+		conds = append(conds, stockLockedSQL)
 	case "consumed":
-		conds = append(conds, "consumed_at IS NOT NULL")
+		conds = append(conds, stockConsumedSQL)
 	case "expired":
-		conds = append(conds, "consumed_at IS NULL", db.StockExpiredCond)
+		conds = append(conds, "consumed_at IS NULL", "COALESCE(status, 'available') NOT IN ('locked', 'consumed')", "(status = 'expired' OR ("+db.StockExpiredCond+"))")
 		args = append(args, nowStr)
 	}
 
 	rows, err := s.Store.Reader().QueryContext(ctx, `
-		SELECT id, content, COALESCE(batch_tag, ''), COALESCE(expires_at, ''), order_id, COALESCE(order_no, ''), created_at, consumed_at
+		SELECT id, content, LOWER(TRIM(COALESCE(status, 'available'))), COALESCE(batch_tag, ''), COALESCE(expires_at, ''),
+		       order_id, COALESCE(order_no, ''), locked_order_id, COALESCE(locked_order_no, ''), created_at, consumed_at
 		FROM inventory_items
 		WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY id ASC
@@ -657,21 +915,27 @@ func (s *Server) handleExportStock(w http.ResponseWriter, r *http.Request) {
 	var exported []exportRow
 	for rows.Next() {
 		var (
-			er         exportRow
-			expRaw     string
-			orderID    sql.NullInt64
-			orderNo    string
-			consumedAt sql.NullString
+			er            exportRow
+			rawStatus     string
+			expRaw        string
+			orderID       sql.NullInt64
+			orderNo       string
+			lockedOrderID sql.NullInt64
+			lockedOrderNo string
+			consumedAt    sql.NullString
 		)
-		if err := rows.Scan(&er.id, &er.content, &er.batchTag, &expRaw, &orderID, &orderNo, &er.createdAt, &consumedAt); err != nil {
+		if err := rows.Scan(&er.id, &er.content, &rawStatus, &er.batchTag, &expRaw, &orderID, &orderNo, &lockedOrderID, &lockedOrderNo, &er.createdAt, &consumedAt); err != nil {
 			continue
 		}
 		er.expiresAt = strings.TrimSpace(expRaw)
-		isConsumed := consumedAt.Valid && strings.TrimSpace(consumedAt.String) != ""
-		isExpired := !isConsumed && db.IsInventoryExpiredAt(sql.NullString{String: er.expiresAt, Valid: er.expiresAt != ""}, nowUTC)
+		isConsumed := (consumedAt.Valid && strings.TrimSpace(consumedAt.String) != "") || rawStatus == "consumed"
+		isLocked := !isConsumed && rawStatus == "locked"
+		isExpired := !isConsumed && !isLocked && (rawStatus == "expired" || db.IsInventoryExpiredAt(sql.NullString{String: er.expiresAt, Valid: er.expiresAt != ""}, nowUTC))
 		switch {
 		case isConsumed:
 			er.rowStatus = "consumed"
+		case isLocked:
+			er.rowStatus = "locked"
 		case isExpired:
 			er.rowStatus = "expired"
 		default:
@@ -681,8 +945,16 @@ func (s *Server) handleExportStock(w http.ResponseWriter, r *http.Request) {
 			er.consumedOrderID = strconv.FormatInt(orderID.Int64, 10)
 		} else if strings.TrimSpace(orderNo) != "" {
 			er.consumedOrderID = strings.TrimSpace(orderNo)
+		} else if isLocked && lockedOrderID.Valid && lockedOrderID.Int64 > 0 {
+			er.consumedOrderID = strconv.FormatInt(lockedOrderID.Int64, 10)
+		} else if isLocked && strings.TrimSpace(lockedOrderNo) != "" {
+			er.consumedOrderID = strings.TrimSpace(lockedOrderNo)
 		}
 		exported = append(exported, er)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		writeError(w, http.StatusInternalServerError, rErr.Error())
+		return
 	}
 
 	_ = s.Store.LogAudit(
@@ -738,6 +1010,11 @@ func (s *Server) handlePurgeStock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
 	var body struct {
 		ProductID     int64   `json:"product_id"`
 		IDs           []int64 `json:"ids"`
@@ -783,9 +1060,10 @@ func (s *Server) handlePurgeStock(w http.ResponseWriter, r *http.Request) {
 				placeholders[i] = "?"
 				delArgs = append(delArgs, id)
 			}
-			consumedGuard := " AND consumed_at IS NULL"
+			// NEVER allow purging locked in-flight items; also preserve consumed evidence unless explicitly forced.
+			consumedGuard := " AND consumed_at IS NULL AND LOWER(TRIM(COALESCE(status, 'available'))) NOT IN ('locked', 'consumed')"
 			if body.ForceConsumed {
-				consumedGuard = ""
+				consumedGuard = " AND LOWER(TRIM(COALESCE(status, 'available'))) != 'locked'"
 			}
 			res, err := s.Store.DB.ExecContext(ctx, `
 				DELETE FROM inventory_items
@@ -802,7 +1080,10 @@ func (s *Server) handlePurgeStock(w http.ResponseWriter, r *http.Request) {
 	case scope == "expired":
 		res, err := s.Store.DB.ExecContext(ctx, `
 			DELETE FROM inventory_items
-			WHERE product_id = ? AND consumed_at IS NULL AND `+db.StockExpiredCond,
+			WHERE product_id = ?
+			  AND consumed_at IS NULL
+			  AND LOWER(TRIM(COALESCE(status, 'available'))) NOT IN ('locked', 'consumed')
+			  AND (status = 'expired' OR (`+db.StockExpiredCond+`))`,
 			productID, nowStr,
 		)
 		if err != nil {
@@ -815,7 +1096,7 @@ func (s *Server) handlePurgeStock(w http.ResponseWriter, r *http.Request) {
 	case scope == "available":
 		res, err := s.Store.DB.ExecContext(ctx, `
 			DELETE FROM inventory_items
-			WHERE product_id = ? AND consumed_at IS NULL AND `+db.StockUnexpiredCond,
+			WHERE product_id = ? AND `+stockUnlockedAvailSQL+` AND `+db.StockUnexpiredCond,
 			productID, nowStr,
 		)
 		if err != nil {

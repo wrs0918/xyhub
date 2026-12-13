@@ -4,54 +4,67 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/jobs"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
 type accountDTO struct {
-	ID           int64   `json:"id"`
-	AccountID    string  `json:"account_id"`
-	Nickname     string  `json:"nickname"`
-	SellerType   string  `json:"seller_type"`
-	Enabled      bool    `json:"enabled"`
-	WSConnected  bool    `json:"ws_connected"`
-	AutoReply    bool    `json:"auto_reply"`
-	AutoDelivery bool    `json:"auto_delivery"`
-	AutoPolish   bool    `json:"auto_polish"`
-	AutoRate     bool    `json:"auto_rate"`
-	AutoRelist   bool    `json:"auto_relist"`
-	CookieStatus string  `json:"cookie_status"`
-	LastSeenAt   *string `json:"last_seen_at"`
-	LastError    *string `json:"last_error"`
+	ID              int64   `json:"id"`
+	AccountID       string  `json:"account_id"`
+	Nickname        string  `json:"nickname"`
+	SellerType      string  `json:"seller_type"`
+	Enabled         bool    `json:"enabled"`
+	WSConnected     bool    `json:"ws_connected"`
+	AutoReply       bool    `json:"auto_reply"`
+	AutoDelivery    bool    `json:"auto_delivery"`
+	AutoPolish      bool    `json:"auto_polish"`
+	AutoRate        bool    `json:"auto_rate"`
+	AutoRelist      bool    `json:"auto_relist"`
+	CookieStatus    string  `json:"cookie_status"`
+	LastSeenAt      *string `json:"last_seen_at"`
+	LastError       *string `json:"last_error"`
+	LastKeepaliveAt *string `json:"last_keepalive_at"`
+	KeepaliveStatus string  `json:"keepalive_status"`
+	KeepaliveError  *string `json:"keepalive_error"`
 }
 
 func (s *Server) queryAccountDTO(ctx context.Context, id int64) (*accountDTO, error) {
 	var (
-		a        accountDTO
-		lastSeen sql.NullString
-		lastErr  sql.NullString
+		a             accountDTO
+		lastSeen      sql.NullString
+		lastErr       sql.NullString
+		lastKeepalive sql.NullString
+		keepaliveErr  sql.NullString
 	)
-	err := s.Store.DB.QueryRowContext(ctx, `
+	err := s.Store.Reader().QueryRowContext(ctx, `
 		SELECT id, account_id, nickname, seller_type, enabled, ws_connected,
 		       auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
-		       cookie_status, last_seen_at, last_error
+		       cookie_status, last_seen_at, last_error,
+		       last_keepalive_at, COALESCE(keepalive_status, 'unknown'), COALESCE(keepalive_error, '')
 		FROM accounts WHERE id = ?
 	`, id).Scan(
 		&a.ID, &a.AccountID, &a.Nickname, &a.SellerType, &a.Enabled, &a.WSConnected,
 		&a.AutoReply, &a.AutoDelivery, &a.AutoPolish, &a.AutoRate, &a.AutoRelist,
 		&a.CookieStatus, &lastSeen, &lastErr,
+		&lastKeepalive, &a.KeepaliveStatus, &keepaliveErr,
 	)
 	if err != nil {
 		return nil, err
 	}
-	if s.ConnMgr != nil && s.ConnMgr.IsConnected(a.ID) {
-		a.WSConnected = true
+	if a.CookieStatus == "expired" {
+		a.WSConnected = false
+	} else if s.ConnMgr != nil {
+		a.WSConnected = s.ConnMgr.IsConnected(a.ID)
 	}
 	if lastSeen.Valid && lastSeen.String != "" {
 		v := lastSeen.String
@@ -61,14 +74,23 @@ func (s *Server) queryAccountDTO(ctx context.Context, id int64) (*accountDTO, er
 		v := lastErr.String
 		a.LastError = &v
 	}
+	if lastKeepalive.Valid && lastKeepalive.String != "" {
+		v := lastKeepalive.String
+		a.LastKeepaliveAt = &v
+	}
+	if keepaliveErr.Valid && keepaliveErr.String != "" {
+		v := keepaliveErr.String
+		a.KeepaliveError = &v
+	}
 	return &a, nil
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.Store.DB.QueryContext(r.Context(), `
+	rows, err := s.Store.Reader().QueryContext(r.Context(), `
 		SELECT id, account_id, nickname, seller_type, enabled, ws_connected,
 		       auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
-		       cookie_status, last_seen_at, last_error
+		       cookie_status, last_seen_at, last_error,
+		       last_keepalive_at, COALESCE(keepalive_status, 'unknown'), COALESCE(keepalive_error, '')
 		FROM accounts
 		WHERE seller_type != 'channel'
 		ORDER BY id ASC
@@ -82,19 +104,24 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	out := []accountDTO{}
 	for rows.Next() {
 		var (
-			a        accountDTO
-			lastSeen sql.NullString
-			lastErr  sql.NullString
+			a             accountDTO
+			lastSeen      sql.NullString
+			lastErr       sql.NullString
+			lastKeepalive sql.NullString
+			keepaliveErr  sql.NullString
 		)
 		if err := rows.Scan(
 			&a.ID, &a.AccountID, &a.Nickname, &a.SellerType, &a.Enabled, &a.WSConnected,
 			&a.AutoReply, &a.AutoDelivery, &a.AutoPolish, &a.AutoRate, &a.AutoRelist,
 			&a.CookieStatus, &lastSeen, &lastErr,
+			&lastKeepalive, &a.KeepaliveStatus, &keepaliveErr,
 		); err != nil {
 			continue
 		}
-		if s.ConnMgr != nil && s.ConnMgr.IsConnected(a.ID) {
-			a.WSConnected = true
+		if a.CookieStatus == "expired" {
+			a.WSConnected = false
+		} else if s.ConnMgr != nil {
+			a.WSConnected = s.ConnMgr.IsConnected(a.ID)
 		}
 		if lastSeen.Valid && lastSeen.String != "" {
 			v := lastSeen.String
@@ -103,6 +130,14 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		if lastErr.Valid && lastErr.String != "" {
 			v := lastErr.String
 			a.LastError = &v
+		}
+		if lastKeepalive.Valid && lastKeepalive.String != "" {
+			v := lastKeepalive.String
+			a.LastKeepaliveAt = &v
+		}
+		if keepaliveErr.Valid && keepaliveErr.String != "" {
+			v := keepaliveErr.String
+			a.KeepaliveError = &v
 		}
 		out = append(out, a)
 	}
@@ -147,6 +182,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		dto, _ := s.queryAccountDTO(ctx, existingID)
 		_ = s.Store.LogAudit(ctx, actorFromRequest(r), "account.update", fmt.Sprintf("更新账号 %s", nick))
+		s.invalidateReadCache()
 		writeJSON(w, http.StatusOK, dto)
 		return
 	}
@@ -167,6 +203,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		_ = s.ConnMgr.StartAccount(context.Background(), id)
 	}
 	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "account.create", fmt.Sprintf("添加账号 %s (%s)", nick, accKey))
+	s.invalidateReadCache()
 	dto, _ := s.queryAccountDTO(ctx, id)
 	writeJSON(w, http.StatusOK, dto)
 }
@@ -244,6 +281,7 @@ func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "account.patch", fmt.Sprintf("更新账号 #%d", id))
+	s.invalidateReadCache()
 	dto, _ := s.queryAccountDTO(ctx, id)
 	writeJSON(w, http.StatusOK, dto)
 }
@@ -289,11 +327,18 @@ func (s *Server) handleReplaceCookie(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.ConnMgr != nil {
-		s.ConnMgr.StopAccount(context.Background(), id)
-		_ = s.ConnMgr.StartAccount(context.Background(), id)
+		s.ConnMgr.ForceReconnect(context.Background(), id)
 	}
+	go func(accDBID int64) {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if _, _, rErr := jobs.RecoverAndFulfillMissedOrders(bgCtx, s.Store, s.ConnMgr, s.RiskGuard, s.FulfillSvc, s.NotifySvc, accDBID); rErr != nil {
+			log.Printf("[accounts] replace cookie recover account=%d error: %v", accDBID, rErr)
+		}
+	}(id)
 	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "account.cookie", fmt.Sprintf("替换账号 #%d Cookie", id))
 	dto, _ := s.queryAccountDTO(ctx, id)
+	s.EmitEvent("account.status", dto)
 	writeJSON(w, http.StatusOK, dto)
 }
 
@@ -317,6 +362,7 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "account.delete", fmt.Sprintf("删除账号 #%d", id))
+	s.invalidateReadCache()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -349,9 +395,13 @@ func (s *Server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
 	if !capRes.Success {
 		errText = capRes.Message
 	}
-	_, _ = s.Store.DB.ExecContext(ctx, `
+	if _, uErr := s.Store.DB.ExecContext(ctx, `
 		UPDATE accounts SET seller_type = ?, cookie_status = ?, last_seen_at = ?, last_error = ?, updated_at = ? WHERE id = ?
-	`, sellerType, cookieStatus, nowStr, errText, nowStr, id)
+	`, sellerType, cookieStatus, nowStr, errText, nowStr, id); uErr != nil {
+		slog.Error("update account capability verify result failed", "account_id", id, "err", uErr)
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存验证状态失败: %v", uErr))
+		return
+	}
 
 	msg := "账号验证通过"
 	if !capRes.Success {
@@ -360,11 +410,43 @@ func (s *Server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
 			msg = "Cookie 已失效，请重新登录"
 		}
 	}
+	dto, _ := s.queryAccountDTO(ctx, id)
+	s.EmitEvent("account.status", dto)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            capRes.Success,
 		"seller_type":   sellerType,
 		"cookie_status": cookieStatus,
 		"message":       msg,
+	})
+}
+
+func (s *Server) handleKeepAliveAccount(w http.ResponseWriter, r *http.Request) {
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的账号 ID")
+		return
+	}
+	ctx := r.Context()
+	if _, err := s.queryAccountDTO(ctx, id); err != nil {
+		writeError(w, http.StatusNotFound, "账号不存在")
+		return
+	}
+
+	res := xianyu.RenewAccountSession(ctx, s.Store, s.RiskGuard, id, nil)
+	dto, _ := s.queryAccountDTO(ctx, id)
+
+	s.EmitEvent("keepalive.done", map[string]any{
+		"account_id": id,
+		"keepalive":  res,
+		"account":    dto,
+	})
+	if dto != nil {
+		s.EmitEvent("account.status", dto)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"keepalive": res,
+		"account":   dto,
 	})
 }
 
@@ -388,10 +470,11 @@ func (s *Server) handleQRStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session_id": res.SessionID,
-		"qr_url":     res.QRURL,
-		"qr_content": res.QRContent,
-		"expires_in": res.ExpiresIn,
+		"session_id":   res.SessionID,
+		"qr_url":       res.QRURL,
+		"qr_content":   res.QRContent,
+		"app_jump_url": xianyu.BuildXianyuAppJumpURL(res.QRContent),
+		"expires_in":   res.ExpiresIn,
 	})
 }
 
@@ -406,7 +489,7 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 	err := s.Store.DB.QueryRowContext(ctx, `
 		SELECT state_json, expires_at FROM qr_login_sessions WHERE session_id = ?
 	`, sessionID).Scan(&stateJSON, &expiresRaw)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "扫码会话不存在")
 		return
 	}
@@ -432,35 +515,77 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if poll.Status == "confirmed" && strings.TrimSpace(poll.Cookie) != "" {
-		accKey := poll.AccountID
+		accKey := strings.TrimSpace(poll.AccountID)
 		if accKey == "" {
 			accKey = xianyu.ExtractAccountID(poll.Cookie)
 		}
-		nick := poll.Nickname
+		if accKey == "" {
+			writeError(w, http.StatusInternalServerError, "无法从扫码结果中解析有效的闲鱼账号标识")
+			return
+		}
+		nick := strings.TrimSpace(poll.Nickname)
 		if nick == "" {
 			nick = "闲鱼账号_" + accKey
 		}
 		nowStr := db.FormatUTCTime(db.NowUTC())
 		var dbID int64
-		if qErr := s.Store.DB.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&dbID); qErr == nil {
-			_, _ = s.Store.DB.ExecContext(ctx, `
-				UPDATE accounts SET cookie = ?, nickname = ?, cookie_status = 'valid', last_error = '', updated_at = ? WHERE id = ?
-			`, poll.Cookie, nick, nowStr, dbID)
+		qErr := s.Store.DB.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&dbID)
+		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			slog.Error("query account during qr poll failed", "account_key", accKey, "err", qErr)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("查询账号失败: %v", qErr))
+			return
+		}
+		if qErr == nil {
+			if _, updErr := s.Store.DB.ExecContext(ctx, `
+				UPDATE accounts
+				SET cookie = ?, nickname = ?, cookie_status = 'valid', last_error = '',
+				    keepalive_status = 'ok', keepalive_error = '', last_keepalive_at = ?, updated_at = ?
+				WHERE id = ?
+			`, poll.Cookie, nick, nowStr, nowStr, dbID); updErr != nil {
+				slog.Error("persist refreshed cookie in qr poll failed", "account_id", dbID, "err", updErr)
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存登录凭证失败: %v", updErr))
+				return
+			}
 		} else {
 			res, insErr := s.Store.DB.ExecContext(ctx, `
 				INSERT INTO accounts (
 					account_id, nickname, cookie, seller_type, enabled, ws_connected, status,
-					cookie_status, last_error, auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
+					cookie_status, last_error, keepalive_status, keepalive_error, last_keepalive_at,
+					auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
 					created_at, updated_at
-				) VALUES (?, ?, ?, 'personal', 1, 0, 'offline', 'valid', '', 0, 0, 0, 0, 0, ?, ?)
-			`, accKey, nick, poll.Cookie, nowStr, nowStr)
-			if insErr == nil {
-				dbID, _ = res.LastInsertId()
+				) VALUES (?, ?, ?, 'personal', 1, 0, 'offline', 'valid', '', 'ok', '', ?, 0, 0, 0, 0, 0, ?, ?)
+			`, accKey, nick, poll.Cookie, nowStr, nowStr, nowStr)
+			if insErr != nil {
+				slog.Error("insert new account in qr poll failed", "account_key", accKey, "err", insErr)
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("创建账号保存凭证失败: %v", insErr))
+				return
+			}
+			var idErr error
+			dbID, idErr = res.LastInsertId()
+			if idErr != nil || dbID <= 0 {
+				slog.Error("read inserted account id in qr poll failed", "account_key", accKey, "err", idErr)
+				writeError(w, http.StatusInternalServerError, "读取新账号 ID 失败")
+				return
 			}
 		}
-		_, _ = s.Store.DB.ExecContext(ctx, `UPDATE qr_login_sessions SET status = 'confirmed' WHERE session_id = ?`, sessionID)
-		if s.ConnMgr != nil && dbID > 0 {
-			_ = s.ConnMgr.StartAccount(context.Background(), dbID)
+		if _, sessErr := s.Store.DB.ExecContext(ctx, `UPDATE qr_login_sessions SET status = 'confirmed' WHERE session_id = ?`, sessionID); sessErr != nil {
+			slog.Warn("mark qr_login_sessions confirmed failed", "session_id", sessionID, "err", sessErr)
+		}
+		if dbID > 0 {
+			_ = s.Store.LogAudit(ctx, actorFromRequest(r), "account.qr_confirmed", fmt.Sprintf("account_id=%s db_id=%d", accKey, dbID))
+			if s.ConnMgr != nil {
+				s.ConnMgr.ForceReconnect(context.Background(), dbID)
+			}
+			go func(accDBID int64) {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				if _, _, rErr := jobs.RecoverAndFulfillMissedOrders(bgCtx, s.Store, s.ConnMgr, s.RiskGuard, s.FulfillSvc, s.NotifySvc, accDBID); rErr != nil {
+					log.Printf("[accounts] qr poll recover account=%d error: %v", accDBID, rErr)
+				}
+			}(dbID)
+			if dto, dErr := s.queryAccountDTO(ctx, dbID); dErr == nil {
+				s.EmitEvent("account.status", dto)
+			}
 		}
 		resp["account_id"] = accKey
 		resp["nickname"] = nick
@@ -491,41 +616,83 @@ func (s *Server) handleStartAccountHistorySync(w http.ResponseWriter, r *http.Re
 
 	ctx := r.Context()
 	nowStr := db.FormatUTCTime(db.NowUTC())
-	_, _ = s.Store.DB.ExecContext(ctx, `
+	if _, initErr := s.Store.DB.ExecContext(ctx, `
 		INSERT INTO sync_states (account_id, running, status, scope, mode, phase, percent, cursor_json, counts_json, error, message, started_at, updated_at, created_at)
 		VALUES (?, 1, 'running', ?, ?, 'items', 5, '{}', '{}', '', '', ?, ?, ?)
 		ON CONFLICT(account_id) DO UPDATE SET
 			running = 1, status = 'running', scope = excluded.scope, mode = excluded.mode,
 			phase = 'items', percent = 5, error = '', message = '同步中...', started_at = excluded.started_at, updated_at = excluded.updated_at
-	`, id, body.Scope, body.Mode, nowStr, nowStr, nowStr)
+	`, id, body.Scope, body.Mode, nowStr, nowStr, nowStr); initErr != nil {
+		slog.Error("init sync_states running failed", "account_id", id, "err", initErr)
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("初始化同步状态失败: %v", initErr))
+		return
+	}
 
 	go func(accID int64, scope, mode string) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		counts := map[string]any{}
+		var syncErrs []string
+
 		if scope == "all" || scope == "items" {
-			if res, err := xianyu.SyncAccountItems(bgCtx, s.Store, s.RiskGuard, accID, "all", 20, nil); err == nil && res != nil {
+			res, iErr := xianyu.SyncAccountItems(bgCtx, s.Store, s.RiskGuard, accID, "all", 20, nil)
+			if iErr != nil {
+				slog.Error("history sync items failed", "account_id", accID, "err", iErr)
+				syncErrs = append(syncErrs, "宝贝同步失败: "+iErr.Error())
+			} else if res != nil {
 				counts["items_synced"] = res.Synced
 				counts["items_online"] = res.Online
 				counts["items_offline"] = res.Offline
 			}
 		}
 		if scope == "all" || scope == "orders" {
-			_, _ = s.Store.DB.ExecContext(bgCtx, `UPDATE sync_states SET phase = 'orders_discover', percent = 55, updated_at = ? WHERE account_id = ?`, db.FormatUTCTime(db.NowUTC()), accID)
-			if fetched, inserted, _, sErr := xianyu.SyncAccountSellerOrders(bgCtx, s.Store, s.ConnMgr, s.RiskGuard, accID, true, nil); sErr == nil {
+			if _, pErr := s.Store.DB.ExecContext(bgCtx, `UPDATE sync_states SET phase = 'orders_discover', percent = 55, updated_at = ? WHERE account_id = ?`, db.FormatUTCTime(db.NowUTC()), accID); pErr != nil {
+				slog.Warn("update sync_states orders_discover phase failed", "account_id", accID, "err", pErr)
+			}
+			fetched, inserted, _, sErr := xianyu.SyncAccountSellerOrders(bgCtx, s.Store, s.ConnMgr, s.RiskGuard, accID, true, nil)
+			if sErr != nil {
+				slog.Error("history sync seller orders failed", "account_id", accID, "err", sErr)
+				syncErrs = append(syncErrs, "订单同步失败: "+sErr.Error())
+			} else {
 				counts["fetched"] = fetched
 				counts["inserted"] = inserted
 			}
 		}
-		countsJSON, _ := json.Marshal(counts)
+
+		countsJSON, mErr := json.Marshal(counts)
+		if mErr != nil {
+			countsJSON = []byte("{}")
+		}
 		finStr := db.FormatUTCTime(db.NowUTC())
-		_, _ = s.Store.DB.ExecContext(bgCtx, `
+		writeCtx := bgCtx
+		if writeCtx.Err() != nil {
+			var wCancel context.CancelFunc
+			writeCtx, wCancel = context.WithTimeout(context.Background(), 10*time.Second)
+			defer wCancel()
+		}
+
+		if len(syncErrs) > 0 {
+			errMsg := strings.Join(syncErrs, "；")
+			if _, fErr := s.Store.DB.ExecContext(writeCtx, `
+				UPDATE sync_states
+				SET running = 0, status = 'failed', phase = 'failed', counts_json = ?,
+				    finished_at = ?, error = ?, message = ?, updated_at = ?
+				WHERE account_id = ?
+			`, string(countsJSON), finStr, errMsg, errMsg, finStr, accID); fErr != nil {
+				slog.Error("persist failed sync_states failed", "account_id", accID, "err", fErr)
+			}
+			return
+		}
+
+		if _, fErr := s.Store.DB.ExecContext(writeCtx, `
 			UPDATE sync_states
 			SET running = 0, status = 'success', phase = 'done', percent = 100, counts_json = ?,
 			    finished_at = ?, last_sync_at = ?, last_full_sync_at = CASE WHEN ? = 'full' THEN ? ELSE last_full_sync_at END,
-			    message = '同步完成', updated_at = ?
+			    error = '', message = '同步完成', updated_at = ?
 			WHERE account_id = ?
-		`, string(countsJSON), finStr, finStr, mode, finStr, finStr, accID)
+		`, string(countsJSON), finStr, finStr, mode, finStr, finStr, accID); fErr != nil {
+			slog.Error("persist success sync_states failed", "account_id", accID, "err", fErr)
+		}
 	}(id, body.Scope, body.Mode)
 
 	state := s.loadSyncState(ctx, id)
@@ -553,28 +720,63 @@ func (s *Server) handleSyncStatusAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rows, err := s.Store.Reader().QueryContext(ctx, `SELECT account_id FROM sync_states ORDER BY account_id ASC`)
+	rows, err := s.Store.Reader().QueryContext(ctx, `
+		SELECT account_id, running, status, scope, mode, phase, percent, counts_json,
+		       started_at, finished_at, last_sync_at, last_full_sync_at, risk_paused_until, error, message
+		FROM sync_states
+		ORDER BY account_id ASC
+	`)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []map[string]any{}, "running": false})
 		return
 	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	_ = rows.Close()
+	defer rows.Close()
 
 	items := []map[string]any{}
 	anyRunning := false
-	for _, id := range ids {
-		st := s.loadSyncState(ctx, id)
-		if rFlag, _ := st["running"].(bool); rFlag {
+	for rows.Next() {
+		var (
+			accountID       int64
+			running         bool
+			status, scope   string
+			mode, phase     string
+			percent         int
+			countsRaw       string
+			startedAt       sql.NullString
+			finishedAt      sql.NullString
+			lastSyncAt      sql.NullString
+			lastFullSyncAt  sql.NullString
+			riskPausedUntil sql.NullString
+			errMsg, msg     string
+		)
+		if rows.Scan(
+			&accountID, &running, &status, &scope, &mode, &phase, &percent, &countsRaw,
+			&startedAt, &finishedAt, &lastSyncAt, &lastFullSyncAt, &riskPausedUntil, &errMsg, &msg,
+		) != nil {
+			continue
+		}
+		if running {
 			anyRunning = true
 		}
-		items = append(items, st)
+		counts := map[string]any{}
+		_ = json.Unmarshal([]byte(countsRaw), &counts)
+		items = append(items, map[string]any{
+			"account_id":        accountID,
+			"running":           running,
+			"status":            status,
+			"scope":             scope,
+			"mode":              mode,
+			"phase":             phase,
+			"percent":           percent,
+			"counts":            counts,
+			"started_at":        nullStrPtr(startedAt.String),
+			"finished_at":       nullStrPtr(finishedAt.String),
+			"last_sync_at":      nullStrPtr(lastSyncAt.String),
+			"last_full_sync_at": nullStrPtr(lastFullSyncAt.String),
+			"risk_paused_until": nullStrPtr(riskPausedUntil.String),
+			"error":             errMsg,
+			"message":           msg,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":   items,

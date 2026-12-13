@@ -144,3 +144,37 @@ func BenchmarkDashboard_1000ConcurrentUsers(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkOrdersSummary_ReaderPool(b *testing.B) {
+	_, handler := setupBenchDashboardServer(b)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			req := httptest.NewRequest(http.MethodGet, "/api/orders/summary", nil)
+			req.Header.Set("Authorization", "Bearer bench-token-12345678")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Errorf("status=%d", rec.Code)
+				return
+			}
+		}
+	})
+}
+
+func BenchmarkListOrders_ReaderPool(b *testing.B) {
+	_, handler := setupBenchDashboardServer(b)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			req := httptest.NewRequest(http.MethodGet, "/api/orders?status=paid&limit=50", nil)
+			req.Header.Set("Authorization", "Bearer bench-token-12345678")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Errorf("status=%d", rec.Code)
+				return
+			}
+		}
+	})
+}

@@ -146,14 +146,17 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 			expectedSet[key] = struct{}{}
 		}
 
-		// Pre-insert a consumed historical item using uniquePool[0] to prove consumed rows
-		// neither block fresh unconsumed stock nor get deleted by dedup.
+		// Pre-insert a consumed historical item using uniquePool[0] to prove already-sold
+		// historical card codes BLOCK re-import (never re-sold to a second buyer!) and NEVER
+		// get deleted by dedup.
+		soldKey := uniquePool[0]
+		expectedAvailCount := len(expectedSet) - 1
 		nowStr := db.FormatUTCTime(db.NowUTC())
-		_, startHash, _ := NormalizeStockLine(uniquePool[0])
+		_, startHash, _ := NormalizeStockLine(soldKey)
 		_, err := srv.Store.DB.ExecContext(ctx, `
-			INSERT INTO inventory_items (product_id, content, content_hash, order_no, consumed_at, created_at)
-			VALUES (?, ?, ?, 'ORD-HIST-1', ?, ?)
-		`, prod.ID, uniquePool[0], startHash, nowStr, nowStr)
+			INSERT INTO inventory_items (product_id, content, content_hash, status, order_no, consumed_at, created_at)
+			VALUES (?, ?, ?, 'consumed', 'ORD-HIST-1', ?, ?)
+		`, prod.ID, soldKey, startHash, nowStr, nowStr)
 		if err != nil {
 			t.Fatalf("trial %d insert consumed row: %v", trial, err)
 		}
@@ -162,7 +165,7 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 		totalImported := 0
 		totalSkipped := 0
 		totalSubmittedNonEmpty := 0
-		seenGlobal := make(map[string]struct{})
+		seenGlobalAvail := make(map[string]struct{})
 
 		for b := 0; b < 3; b++ {
 			batchSize := 4 + rng.Intn(20)
@@ -170,7 +173,9 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 			for j := 0; j < batchSize; j++ {
 				chosen := uniquePool[rng.Intn(len(uniquePool))]
 				totalSubmittedNonEmpty++
-				seenGlobal[chosen] = struct{}{}
+				if chosen != soldKey {
+					seenGlobalAvail[chosen] = struct{}{}
+				}
 				// Add random whitespace / CRLF padding noise
 				switch j % 4 {
 				case 0:
@@ -205,12 +210,12 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 			_ = json.Unmarshal(iRec.Body.Bytes(), &iResp)
 			totalImported += iResp.Imported
 			totalSkipped += iResp.SkippedDuplicates
-			if iResp.AvailableCount != len(seenGlobal) {
-				t.Fatalf("trial %d batch %d available_count=%d, want %d", trial, b, iResp.AvailableCount, len(seenGlobal))
+			if iResp.AvailableCount != len(seenGlobalAvail) {
+				t.Fatalf("trial %d batch %d available_count=%d, want %d", trial, b, iResp.AvailableCount, len(seenGlobalAvail))
 			}
 		}
 
-		// Import entire uniquePool one final time to guarantee full coverage of uniquePool
+		// Import entire uniquePool one final time to guarantee full coverage of uniquePool[1..]
 		fullRec := stockReq(t, h, http.MethodPost, fmt.Sprintf("/api/products/%d/stock", prod.ID), map[string]any{
 			"lines": uniquePool,
 		}, authHdr)
@@ -227,16 +232,16 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 		totalSkipped += fullResp.SkippedDuplicates
 		totalSubmittedNonEmpty += len(uniquePool)
 
-		if totalImported != len(expectedSet) {
-			t.Fatalf("trial %d totalImported=%d, want %d", trial, totalImported, len(expectedSet))
+		if totalImported != expectedAvailCount {
+			t.Fatalf("trial %d totalImported=%d, want %d (soldKey must be skipped)", trial, totalImported, expectedAvailCount)
 		}
 		if totalImported+totalSkipped != totalSubmittedNonEmpty {
 			t.Fatalf("trial %d accounting mismatch: imported(%d)+skipped(%d) != submitted(%d)",
 				trial, totalImported, totalSkipped, totalSubmittedNonEmpty)
 		}
 
-		// Record earliest unconsumed ID for each key before injecting forced duplicates
-		earliestIDByKey := make(map[string]int64, len(expectedSet))
+		// Record earliest unconsumed ID for each unsold key before injecting forced duplicates
+		earliestIDByKey := make(map[string]int64, expectedAvailCount)
 		rows, _ := srv.Store.DB.QueryContext(ctx, `SELECT id, content FROM inventory_items WHERE product_id = ? AND consumed_at IS NULL ORDER BY id ASC`, prod.ID)
 		for rows.Next() {
 			var id int64
@@ -246,6 +251,9 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 			}
 		}
 		_ = rows.Close()
+		if _, leakedSold := earliestIDByKey[soldKey]; leakedSold {
+			t.Fatalf("trial %d historical consumed key %q was re-imported into unconsumed pool!", trial, soldKey)
+		}
 
 		// Phase B: Force-insert duplicates via skip_duplicates=false AND legacy empty-hash row
 		extraDups := make([]string, 0, 8)
@@ -259,11 +267,11 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 		if forceRec.Code != http.StatusOK {
 			t.Fatalf("trial %d force import: %d", trial, forceRec.Code)
 		}
-		// Legacy row with empty content_hash
+		// Legacy row with empty content_hash duplicating soldKey
 		_, _ = srv.Store.DB.ExecContext(ctx, `
 			INSERT INTO inventory_items (product_id, content, content_hash, created_at)
 			VALUES (?, ?, '', ?)
-		`, prod.ID, uniquePool[0], nowStr)
+		`, prod.ID, soldKey, nowStr)
 
 		// Run One-Click Dedup
 		dRec := stockReq(t, h, http.MethodPost, fmt.Sprintf("/api/products/%d/stock/dedup", prod.ID), nil, authHdr)
@@ -278,8 +286,8 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 		if dResp.Removed != len(extraDups)+1 {
 			t.Fatalf("trial %d dedup removed=%d, want %d", trial, dResp.Removed, len(extraDups)+1)
 		}
-		if dResp.AvailableCount != len(expectedSet) {
-			t.Fatalf("trial %d dedup available_count=%d, want %d", trial, dResp.AvailableCount, len(expectedSet))
+		if dResp.AvailableCount != expectedAvailCount {
+			t.Fatalf("trial %d dedup available_count=%d, want %d", trial, dResp.AvailableCount, expectedAvailCount)
 		}
 
 		// Idempotency: 2nd dedup removes 0
@@ -289,11 +297,11 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 			AvailableCount int `json:"available_count"`
 		}
 		_ = json.Unmarshal(dRec2.Body.Bytes(), &dResp2)
-		if dResp2.Removed != 0 || dResp2.AvailableCount != len(expectedSet) {
+		if dResp2.Removed != 0 || dResp2.AvailableCount != expectedAvailCount {
 			t.Fatalf("trial %d second dedup not idempotent: %+v", trial, dResp2)
 		}
 
-		// Verify kept IDs are strictly the earliest IDs and exported TXT matches uniquePool
+		// Verify kept IDs are strictly the earliest IDs and soldKey is absent from available pool
 		rowsAfter, _ := srv.Store.DB.QueryContext(ctx, `SELECT id, content FROM inventory_items WHERE product_id = ? AND consumed_at IS NULL ORDER BY id ASC`, prod.ID)
 		keptCount := 0
 		for rowsAfter.Next() {
@@ -307,8 +315,8 @@ func TestProperty_BatchImportAndDedupIdempotency(t *testing.T) {
 			}
 		}
 		_ = rowsAfter.Close()
-		if keptCount != len(expectedSet) {
-			t.Fatalf("trial %d keptCount=%d, want %d", trial, keptCount, len(expectedSet))
+		if keptCount != expectedAvailCount {
+			t.Fatalf("trial %d keptCount=%d, want %d", trial, keptCount, expectedAvailCount)
 		}
 
 		// Verify historical consumed row is still intact
@@ -662,5 +670,137 @@ func TestStockOps_ExportTxtCsv_ThresholdSync_AndRestockReArm(t *testing.T) {
 	sort.Strings(actions)
 	if !strings.Contains(strings.Join(actions, ","), "stock.export") {
 		t.Fatalf("expected stock.export in audit logs, got %v", actions)
+	}
+}
+
+func TestStage1P0_LockedAndConsumedDeleteGuard_LockedCounts_AndHistorySyncFailure(t *testing.T) {
+	srv, h, authHdr := setupStockOpsTestEnv(t)
+	ctx := context.Background()
+	nowStr := db.FormatUTCTime(db.NowUTC())
+
+	// 1. Create product and seed 1 available, 1 locked, and 1 consumed item.
+	pRec := stockReq(t, h, http.MethodPost, "/api/products", map[string]any{
+		"sku_code":          "P0-GUARD-1",
+		"name":              "P0 2-Phase Stock Guard",
+		"default_price_cny": 19.9,
+		"delivery_mode":     "stock",
+	}, authHdr)
+	if pRec.Code != http.StatusOK {
+		t.Fatalf("create product: %d %s", pRec.Code, pRec.Body.String())
+	}
+	var prod productDTO
+	_ = json.Unmarshal(pRec.Body.Bytes(), &prod)
+
+	_, hAvail, _ := NormalizeStockLine("AVAIL-CODE-1001")
+	_, hLocked, _ := NormalizeStockLine("LOCKED-CODE-1002")
+	_, hConsumed, _ := NormalizeStockLine("CONSUMED-CODE-1003")
+
+	rAvail, err := srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO inventory_items (product_id, content, content_hash, status, created_at)
+		VALUES (?, 'AVAIL-CODE-1001', ?, 'available', ?)
+	`, prod.ID, hAvail, nowStr)
+	if err != nil {
+		t.Fatalf("insert avail: %v", err)
+	}
+	availID, _ := rAvail.LastInsertId()
+
+	rLocked, err := srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO inventory_items (product_id, content, content_hash, status, locked_order_no, locked_sku_key, locked_at, created_at)
+		VALUES (?, 'LOCKED-CODE-1002', ?, 'locked', '5127635378241018940', 'P0-GUARD-1', ?, ?)
+	`, prod.ID, hLocked, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert locked: %v", err)
+	}
+	lockedID, _ := rLocked.LastInsertId()
+
+	rConsumed, err := srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO inventory_items (product_id, content, content_hash, status, order_no, consumed_at, created_at)
+		VALUES (?, 'CONSUMED-CODE-1003', ?, 'consumed', '5127635378241018941', ?, ?)
+	`, prod.ID, hConsumed, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert consumed: %v", err)
+	}
+	consumedID, _ := rConsumed.LastInsertId()
+
+	// 2. Verify /api/products reports stock_available=1 (excluding locked!), stock_locked=1, stock_used=1.
+	listProdRec := stockReq(t, h, http.MethodGet, "/api/products", nil, authHdr)
+	var prods []productDTO
+	_ = json.Unmarshal(listProdRec.Body.Bytes(), &prods)
+	if len(prods) == 0 || prods[0].StockAvailable != 1 || prods[0].StockLocked != 1 || prods[0].StockUsed != 1 {
+		t.Fatalf("expected stock_available=1 stock_locked=1 stock_used=1, got %+v", prods)
+	}
+
+	// 3. Verify /api/inventory includes counts.locked=1 and counts.available=1.
+	invRec := stockReq(t, h, http.MethodGet, fmt.Sprintf("/api/inventory?product_id=%d", prod.ID), nil, authHdr)
+	var invResp struct {
+		Counts map[string]int `json:"counts"`
+		Items  []stockItemDTO `json:"items"`
+	}
+	_ = json.Unmarshal(invRec.Body.Bytes(), &invResp)
+	if invResp.Counts["all"] != 3 || invResp.Counts["available"] != 1 || invResp.Counts["locked"] != 1 || invResp.Counts["consumed"] != 1 {
+		t.Fatalf("unexpected inventory counts: %+v", invResp.Counts)
+	}
+
+	// 4. Re-importing locked OR consumed historical codes MUST be skipped!
+	reimpRec := stockReq(t, h, http.MethodPost, fmt.Sprintf("/api/products/%d/stock", prod.ID), map[string]any{
+		"lines": []string{"LOCKED-CODE-1002", "CONSUMED-CODE-1003", "FRESH-CODE-1004"},
+	}, authHdr)
+	if reimpRec.Code != http.StatusOK {
+		t.Fatalf("reimport: %d %s", reimpRec.Code, reimpRec.Body.String())
+	}
+	var reimpResp struct {
+		Imported          int `json:"imported"`
+		SkippedDuplicates int `json:"skipped_duplicates"`
+		AvailableCount    int `json:"available_count"`
+	}
+	_ = json.Unmarshal(reimpRec.Body.Bytes(), &reimpResp)
+	if reimpResp.Imported != 1 || reimpResp.SkippedDuplicates != 2 || reimpResp.AvailableCount != 2 {
+		t.Fatalf("expected imported=1 skipped=2 available=2, got %+v", reimpResp)
+	}
+
+	// 5. DELETE /api/inventory/{id} MUST return 409 Conflict for locked and consumed items, and 200 OK for available item!
+	delLocked := stockReq(t, h, http.MethodDelete, fmt.Sprintf("/api/inventory/%d", lockedID), nil, authHdr)
+	if delLocked.Code != http.StatusConflict || !strings.Contains(delLocked.Body.String(), "严禁删除") {
+		t.Fatalf("expected 409 Conflict when deleting locked card, got %d: %s", delLocked.Code, delLocked.Body.String())
+	}
+	delConsumed := stockReq(t, h, http.MethodDelete, fmt.Sprintf("/api/inventory/%d", consumedID), nil, authHdr)
+	if delConsumed.Code != http.StatusConflict || !strings.Contains(delConsumed.Body.String(), "严禁删除") {
+		t.Fatalf("expected 409 Conflict when deleting consumed card, got %d: %s", delConsumed.Code, delConsumed.Body.String())
+	}
+	delAvail := stockReq(t, h, http.MethodDelete, fmt.Sprintf("/api/inventory/%d", availID), nil, authHdr)
+	if delAvail.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK when deleting available card, got %d: %s", delAvail.Code, delAvail.Body.String())
+	}
+
+	// 6. Account history sync with empty cookie MUST record status='failed' in sync_states (never fake 'success').
+	accRes, err := srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO accounts (account_id, nickname, cookie, seller_type, enabled, created_at, updated_at)
+		VALUES ('acc-empty-ck', 'EmptyCookieAcc', '', 'personal', 1, ?, ?)
+	`, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert empty-cookie account: %v", err)
+	}
+	emptyAccID, _ := accRes.LastInsertId()
+
+	syncStart := stockReq(t, h, http.MethodPost, fmt.Sprintf("/api/accounts/%d/sync", emptyAccID), map[string]any{
+		"scope": "orders",
+		"mode":  "full",
+	}, authHdr)
+	if syncStart.Code != http.StatusOK {
+		t.Fatalf("start history sync: %d %s", syncStart.Code, syncStart.Body.String())
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var finalStatus, finalErr string
+	for time.Now().Before(deadline) {
+		var running bool
+		_ = srv.Store.DB.QueryRowContext(ctx, `SELECT running, status, error FROM sync_states WHERE account_id = ?`, emptyAccID).Scan(&running, &finalStatus, &finalErr)
+		if !running && finalStatus != "running" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if finalStatus != "failed" || strings.TrimSpace(finalErr) == "" {
+		t.Fatalf("expected sync_states status='failed' with non-empty error on failed sync, got status=%q error=%q", finalStatus, finalErr)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -51,7 +52,7 @@ func (s *Server) handleItemsSummary(w http.ResponseWriter, r *http.Request) {
 		args = append(args, like, like)
 	}
 
-	rows, err := s.Store.DB.QueryContext(ctx, `
+	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT status, product_id IS NULL AS is_unbound, COUNT(*)
 		FROM platform_items
 		WHERE `+strings.Join(conds, " AND ")+`
@@ -137,7 +138,7 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 		conds = append(conds, "pi.product_id IS NULL")
 	}
 
-	rows, err := s.Store.DB.QueryContext(ctx, `
+	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT pi.id, pi.item_id, pi.account_id, COALESCE(a.nickname, ''), pi.product_id, p.name,
 		       pi.title, pi.description, pi.price_cny, pi.quantity, pi.status, pi.category_id,
 		       pi.image_urls_json, pi.video_url, pi.want_count, pi.view_count, pi.polished_at, pi.synced_at
@@ -226,7 +227,7 @@ func (s *Server) resolveItemAccount(ctx context.Context, itemID string, hintAcco
 		return *hintAccountID, cookie, err
 	}
 	var accID int64
-	err := s.Store.DB.QueryRowContext(ctx, `SELECT account_id FROM platform_items WHERE item_id = ? LIMIT 1`, itemID).Scan(&accID)
+	err := s.Store.Reader().QueryRowContext(ctx, `SELECT account_id FROM platform_items WHERE item_id = ? LIMIT 1`, itemID).Scan(&accID)
 	if err != nil {
 		return 0, "", fmt.Errorf("未找到商品 %s 对应的账号", itemID)
 	}
@@ -629,8 +630,8 @@ func (s *Server) handleUpdateSpecMapping(w http.ResponseWriter, r *http.Request)
 	}
 
 	ctx := r.Context()
-	cur, err := scanSpecMappingDTO(s.Store.DB.QueryRowContext(ctx, specMappingSelectSQL+` WHERE m.id = ?`, id))
-	if err == sql.ErrNoRows {
+	cur, err := scanSpecMappingDTO(s.Store.Reader().QueryRowContext(ctx, specMappingSelectSQL+` WHERE m.id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "规格映射规则不存在")
 		return
 	}

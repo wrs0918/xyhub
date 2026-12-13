@@ -33,17 +33,25 @@ func (c SupplierContext) Secrets() []string {
 
 // UpstreamProduct represents a live product quote from a supplier.
 type UpstreamProduct struct {
-	SKU           string         `json:"sku"`
-	Name          string         `json:"name"`
-	Price         *float64       `json:"price"`
-	Currency      string         `json:"currency"`
-	PriceCNY      *float64       `json:"price_cny"`
-	Stock         *int           `json:"stock"`
-	InStock       *bool          `json:"in_stock"`
-	RequiresEmail bool           `json:"requires_email"`
-	DeliveryType  string         `json:"delivery_type"`
-	ImageURL      string         `json:"image_url"`
-	Raw           map[string]any `json:"raw,omitempty"`
+	SKU                  string         `json:"sku"`
+	Name                 string         `json:"name"`
+	Price                *float64       `json:"price"`
+	Currency             string         `json:"currency"`
+	PriceCNY             *float64       `json:"price_cny"`
+	Stock                *int           `json:"stock"`
+	InStock              *bool          `json:"in_stock"`
+	RequiresEmail        bool           `json:"requires_email"`
+	DeliveryType         string         `json:"delivery_type"`
+	ImageURL             string         `json:"image_url"`
+	Description          string         `json:"description,omitempty"`
+	DeliveryInstructions string         `json:"delivery_instructions,omitempty"`
+	Category             string         `json:"category,omitempty"`
+	Duration             string         `json:"duration,omitempty"`
+	Region               string         `json:"region,omitempty"`
+	Warranty             string         `json:"warranty,omitempty"`
+	RequiredParams       []string       `json:"required_params,omitempty"`
+	AutoDelivery         *bool          `json:"auto_delivery,omitempty"`
+	Raw                  map[string]any `json:"raw,omitempty"`
 }
 
 // BalanceResult represents a supplier balance or connectivity probe response.
@@ -212,6 +220,7 @@ type EvidencePack struct {
 	WarrantyType     string            `json:"warranty_type"`
 	OrderStatus      string            `json:"order_status"`
 	FulfillmentState string            `json:"fulfillment_status"`
+	FulfillmentMode  string            `json:"fulfillment_mode,omitempty"`
 	DeliveredContent string            `json:"delivered_content,omitempty"`
 	PaidAt           string            `json:"paid_at,omitempty"`
 	ShippedAt        string            `json:"shipped_at,omitempty"`

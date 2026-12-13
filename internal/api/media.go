@@ -120,9 +120,10 @@ func (s *Server) handleAIGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	gen, err := xianyu.GenerateListing(r.Context(), xianyu.AIConfig{
-		BaseURL: eff.AIBaseURL,
-		APIKey:  eff.AIAPIKey,
-		Model:   eff.AIModel,
+		BaseURL:  eff.AIBaseURL,
+		APIKey:   eff.AIAPIKey,
+		Model:    eff.AIModel,
+		ProxyURL: eff.AIProxyURL,
 	}, body.Keyword, body.Notes, body.PriceCNY)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())

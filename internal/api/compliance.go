@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/compliance"
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/suppliers"
 	"github.com/wrs0918/xyhub/internal/types"
+	"github.com/wrs0918/xyhub/internal/watchdog"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
@@ -19,13 +22,21 @@ type WatchdogProductCheckResp struct {
 	ProductID       int64    `json:"product_id"`
 	SKUCode         string   `json:"sku_code"`
 	ProductName     string   `json:"product_name"`
+	SupplierName    string   `json:"supplier_name,omitempty"`
 	UpstreamSKU     string   `json:"upstream_sku,omitempty"`
 	InStock         *bool    `json:"in_stock"`
 	UpstreamStock   *int     `json:"upstream_stock,omitempty"`
 	UpstreamCostCNY *float64 `json:"upstream_cost_cny,omitempty"`
-	ActionTaken     string   `json:"action_taken,omitempty"`
-	Error           *string  `json:"error,omitempty"`
-	CheckedAt       string   `json:"checked_at,omitempty"`
+	DefaultPriceCNY *float64 `json:"default_price_cny,omitempty"`
+	MarginCNY       *float64 `json:"margin_cny,omitempty"`
+	AlertReason         string   `json:"alert_reason,omitempty"`
+	AlertMessage        string   `json:"alert_message,omitempty"`
+	ActionTaken         string   `json:"action_taken,omitempty"`
+	OOSStrategy         string   `json:"oos_strategy,omitempty"`
+	PriceProtectedCount int      `json:"price_protected_count"`
+	PriceRestoredCount  int      `json:"price_restored_count"`
+	Error               *string  `json:"error,omitempty"`
+	CheckedAt           string   `json:"checked_at,omitempty"`
 }
 
 // WatchdogStatusResp matches web/src/types/index.ts WatchdogStatus.
@@ -33,11 +44,14 @@ type WatchdogStatusResp struct {
 	Enabled        bool                       `json:"enabled"`
 	Running        bool                       `json:"running"`
 	IntervalSec    int                        `json:"interval_sec"`
+	OOSStrategy    string                     `json:"oos_strategy,omitempty"`
 	LastRunAt      *string                    `json:"last_run_at"`
 	LastDurationMS *int64                     `json:"last_duration_ms"`
 	CheckedCount   int                        `json:"checked_count"`
 	OOSCount       int                        `json:"oos_count"`
 	DownshelfCount int                        `json:"downshelf_count"`
+	PriceProtected int                        `json:"price_protected"`
+	PriceRestored  int                        `json:"price_restored"`
 	InversionCount int                        `json:"inversion_count"`
 	LastError      *string                    `json:"last_error"`
 	Results        []WatchdogProductCheckResp `json:"results"`
@@ -349,7 +363,120 @@ func (s *Server) handleWatchdogStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.watchdogState
 	st.Running = s.watchdogActive
 	s.watchdogMu.RUnlock()
+	if s.Store != nil && s.Store.DB != nil {
+		if raw, found, _ := s.Store.GetSetting(r.Context(), "watchdog_interval_sec", ""); found {
+			if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= 60 && n <= 86400 {
+				st.IntervalSec = n
+			}
+		}
+		if raw, found, _ := s.Store.GetSetting(r.Context(), "watchdog_oos_strategy", ""); found {
+			st.OOSStrategy = strings.TrimSpace(raw)
+		}
+	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) recordWatchdogReport(report *watchdog.RunReport, duration time.Duration, err error) WatchdogStatusResp {
+	durMS := duration.Milliseconds()
+	nowStr := db.FormatUTCTime(db.NowUTC())
+
+	s.watchdogMu.Lock()
+	defer s.watchdogMu.Unlock()
+	s.watchdogActive = false
+	s.watchdogState.LastRunAt = &nowStr
+	s.watchdogState.LastDurationMS = &durMS
+
+	if err != nil {
+		eStr := err.Error()
+		s.watchdogState.LastError = &eStr
+		return s.watchdogState
+	}
+	if report == nil {
+		return s.watchdogState
+	}
+
+	oosCnt := 0
+	invCnt := 0
+	results := make([]WatchdogProductCheckResp, 0, len(report.Results))
+	for _, r := range report.Results {
+		var inStockPtr *bool
+		if r.InStock != nil {
+			v := *r.InStock
+			inStockPtr = &v
+		} else if r.AlertReason == "out_of_stock" || r.AlertReason == "not_found" {
+			f := false
+			inStockPtr = &f
+		} else if r.OK {
+			t := true
+			inStockPtr = &t
+		}
+		if r.AlertReason == "out_of_stock" || r.AlertReason == "not_found" {
+			oosCnt++
+		}
+		if r.AlertReason == "max_cost_breached" || r.AlertReason == "min_profit_breached" {
+			invCnt++
+		}
+		action := "none"
+		switch {
+		case r.PriceProtectedCount > 0:
+			action = "price_hike"
+		case r.PriceRestoredCount > 0:
+			action = "price_restored"
+		case r.DownshelfCount > 0:
+			action = "downshelf"
+		case !r.OK:
+			action = "alert"
+		}
+		var errPtr *string
+		// Only mark Error for real probe/lookup failures; cost/stock alerts belong in alert_message so UI renders proper badges.
+		if (r.AlertReason == "lookup_failed" || r.AlertReason == "not_found") && r.AlertMessage != "" {
+			msg := r.AlertMessage
+			errPtr = &msg
+		}
+		prodName := strings.TrimSpace(r.ProductName)
+		if prodName == "" {
+			prodName = r.SKUCode
+		}
+		var defPricePtr, marginPtr *float64
+		if r.DefaultPriceCNY > 0 {
+			dp := r.DefaultPriceCNY
+			defPricePtr = &dp
+			if r.UpstreamCost != nil {
+				m := suppliers.Round2(dp - *r.UpstreamCost)
+				marginPtr = &m
+			}
+		}
+		results = append(results, WatchdogProductCheckResp{
+			ProductID:           r.ProductID,
+			SKUCode:             r.SKUCode,
+			ProductName:         prodName,
+			SupplierName:        r.SupplierName,
+			UpstreamSKU:         r.UpstreamSKU,
+			InStock:             inStockPtr,
+			UpstreamStock:       r.UpstreamStock,
+			UpstreamCostCNY:     r.UpstreamCost,
+			DefaultPriceCNY:     defPricePtr,
+			MarginCNY:           marginPtr,
+			AlertReason:         r.AlertReason,
+			AlertMessage:        r.AlertMessage,
+			ActionTaken:         action,
+			OOSStrategy:         r.OOSStrategy,
+			PriceProtectedCount: r.PriceProtectedCount,
+			PriceRestoredCount:  r.PriceRestoredCount,
+			Error:               errPtr,
+			CheckedAt:           nowStr,
+		})
+	}
+
+	s.watchdogState.CheckedCount = report.Checked
+	s.watchdogState.OOSCount = oosCnt
+	s.watchdogState.DownshelfCount = report.Downshelved
+	s.watchdogState.PriceProtected = report.PriceProtected
+	s.watchdogState.PriceRestored = report.PriceRestored
+	s.watchdogState.InversionCount = invCnt
+	s.watchdogState.LastError = nil
+	s.watchdogState.Results = results
+	return s.watchdogState
 }
 
 func (s *Server) handleWatchdogRun(w http.ResponseWriter, r *http.Request) {
@@ -366,65 +493,78 @@ func (s *Server) handleWatchdogRun(w http.ResponseWriter, r *http.Request) {
 
 	started := time.Now()
 	report, err := s.Watchdog.RunOnce(r.Context())
-	durMS := time.Since(started).Milliseconds()
-	nowStr := db.FormatUTCTime(db.NowUTC())
+	// Note: s.Watchdog.OnReport already records the report if wired, but calling recordWatchdogReport
+	// ensures state is always updated even if Watchdog was constructed without OnReport.
+	st := s.recordWatchdogReport(report, time.Since(started), err)
+	if s.Store != nil && s.Store.DB != nil {
+		if raw, found, _ := s.Store.GetSetting(r.Context(), "watchdog_interval_sec", ""); found {
+			if n, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && n >= 60 && n <= 86400 {
+				st.IntervalSec = n
+			}
+		}
+		if raw, found, _ := s.Store.GetSetting(r.Context(), "watchdog_oos_strategy", ""); found {
+			st.OOSStrategy = strings.TrimSpace(raw)
+		}
+	}
+	writeJSON(w, http.StatusOK, st)
+}
 
-	s.watchdogMu.Lock()
-	defer s.watchdogMu.Unlock()
-	s.watchdogActive = false
-	s.watchdogState.LastRunAt = &nowStr
-	s.watchdogState.LastDurationMS = &durMS
-
-	if err != nil {
-		eStr := err.Error()
-		s.watchdogState.LastError = &eStr
-		writeJSON(w, http.StatusOK, s.watchdogState)
+func (s *Server) handleWatchdogApplyStrategy(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		OOSStrategy     string   `json:"oos_strategy"`
+		OOSHikePriceCNY *float64 `json:"oos_hike_price_cny"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	strategy := strings.TrimSpace(body.OOSStrategy)
+	switch strategy {
+	case "price_hike", "downshelf", "alert_only":
+	default:
+		writeError(w, http.StatusBadRequest, "oos_strategy 必须为 price_hike / downshelf / alert_only")
 		return
 	}
 
-	oosCnt := 0
-	invCnt := 0
-	results := make([]WatchdogProductCheckResp, 0, len(report.Results))
-	for _, r := range report.Results {
-		inStock := r.OK
-		if r.AlertReason == "out_of_stock" || r.AlertReason == "not_found" {
-			oosCnt++
-			inStock = false
+	ctx := r.Context()
+	hikePrice := 999.0
+	if raw, found, _ := s.Store.GetSetting(ctx, "watchdog_hike_price_cny", ""); found {
+		if parsed, convErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); convErr == nil && parsed > 0 {
+			hikePrice = parsed
 		}
-		if r.AlertReason == "max_cost_breached" || r.AlertReason == "min_profit_breached" {
-			invCnt++
+	}
+	if body.OOSHikePriceCNY != nil {
+		if *body.OOSHikePriceCNY <= 0 {
+			writeError(w, http.StatusBadRequest, "oos_hike_price_cny 必须大于 0")
+			return
 		}
-		action := "none"
-		if r.DownshelfCount > 0 {
-			action = "downshelf"
-		} else if !r.OK {
-			action = "alert"
-		}
-		var errPtr *string
-		if r.AlertMessage != "" {
-			msg := r.AlertMessage
-			errPtr = &msg
-		}
-		results = append(results, WatchdogProductCheckResp{
-			ProductID:       r.ProductID,
-			SKUCode:         r.SKUCode,
-			ProductName:     r.SKUCode,
-			UpstreamSKU:     r.UpstreamSKU,
-			InStock:         &inStock,
-			UpstreamStock:   r.UpstreamStock,
-			UpstreamCostCNY: r.UpstreamCost,
-			ActionTaken:     action,
-			Error:           errPtr,
-			CheckedAt:       nowStr,
-		})
+		hikePrice = *body.OOSHikePriceCNY
 	}
 
-	s.watchdogState.CheckedCount = report.Checked
-	s.watchdogState.OOSCount = oosCnt
-	s.watchdogState.DownshelfCount = report.Downshelved
-	s.watchdogState.InversionCount = invCnt
-	s.watchdogState.LastError = nil
-	s.watchdogState.Results = results
+	_ = s.Store.SetSetting(ctx, "watchdog_oos_strategy", strategy)
+	_ = s.Store.SetSetting(ctx, "watchdog_hike_price_cny", strconv.FormatFloat(hikePrice, 'f', -1, 64))
 
-	writeJSON(w, http.StatusOK, s.watchdogState)
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	res, err := s.Store.DB.ExecContext(ctx, `
+		UPDATE products
+		SET oos_strategy = ?, oos_hike_price_cny = ?, updated_at = ?
+		WHERE active = 1 AND LOWER(delivery_mode) = 'supplier'
+	`, strategy, hikePrice, nowStr)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updatedProducts, _ := res.RowsAffected()
+
+	s.watchdogMu.Lock()
+	s.watchdogState.OOSStrategy = strategy
+	s.watchdogMu.Unlock()
+
+	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "watchdog.apply_strategy", fmt.Sprintf("应用上游断货保权重策略 %s (挂价 ¥%.2f)，更新 %d 个商品", strategy, hikePrice, updatedProducts))
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated_products":   updatedProducts,
+		"oos_strategy":       strategy,
+		"oos_hike_price_cny": hikePrice,
+	})
 }

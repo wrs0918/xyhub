@@ -32,6 +32,7 @@ type listingDTO struct {
 	SourceListingID *int64         `json:"source_listing_id"`
 	PlatformItemID  *string        `json:"platform_item_id"`
 	LastError       *string        `json:"last_error"`
+	PresetStats     map[string]int `json:"preset_stats,omitempty"`
 	CreatedAt       string         `json:"created_at"`
 	UpdatedAt       string         `json:"updated_at"`
 }
@@ -92,6 +93,31 @@ func (s *Server) queryListings(ctx context.Context, singleID *int64) ([]listingD
 		d.ImagePaths = []string{}
 		_ = json.Unmarshal([]byte(imgJSON), &d.ImagePaths)
 		out = append(out, d)
+	}
+
+	// Populate published_count for preset templates from cloned child listings.
+	pubCounts := map[int64]int{}
+	if cntRows, cntErr := s.Store.Reader().QueryContext(ctx, `
+		SELECT source_listing_id, COUNT(*)
+		FROM listings
+		WHERE source_listing_id IS NOT NULL AND status = 'published'
+		GROUP BY source_listing_id
+	`); cntErr == nil {
+		for cntRows.Next() {
+			var srcID int64
+			var cnt int
+			if cntRows.Scan(&srcID, &cnt) == nil {
+				pubCounts[srcID] = cnt
+			}
+		}
+		_ = cntRows.Close()
+	}
+	for i := range out {
+		if out[i].IsPreset || out[i].Status == "preset" {
+			out[i].PresetStats = map[string]int{
+				"published_count": pubCounts[out[i].ID],
+			}
+		}
 	}
 	return out, nil
 }
@@ -252,6 +278,17 @@ func (s *Server) handlePatchListing(w http.ResponseWriter, r *http.Request) {
 			args = append(args, fmt.Sprint(v))
 		}
 	}
+	if v, ok := raw["is_preset"]; ok {
+		if b, ok := v.(bool); ok {
+			sets = append(sets, "is_preset = ?")
+			args = append(args, boolToInt(b))
+			if b {
+				if _, hasStatus := raw["status"]; !hasStatus {
+					sets = append(sets, "status = 'preset'")
+				}
+			}
+		}
+	}
 	args = append(args, id)
 	res, err := s.Store.DB.ExecContext(r.Context(), "UPDATE listings SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
 	if err != nil {
@@ -328,24 +365,67 @@ func (s *Server) handlePublishListing(w http.ResponseWriter, r *http.Request) {
 		targetAccID = *body.AccountID
 	}
 
+	var sellerType string
+	_ = s.Store.Reader().QueryRowContext(ctx, `SELECT seller_type FROM accounts WHERE id = ?`, targetAccID).Scan(&sellerType)
+
+	effectiveQty := l.Quantity
+	if effectiveQty <= 0 {
+		effectiveQty = 1
+	}
+	qtyAdjusted := false
+	if sellerType != "fish_shop" && effectiveQty > 1 {
+		effectiveQty = 1
+		qtyAdjusted = true
+	}
+
+	isPresetTemplate := l.IsPreset || l.Status == "preset"
+	if isPresetTemplate && !body.AllowDuplicate {
+		var dupItemID string
+		_ = s.Store.Reader().QueryRowContext(ctx, `
+			SELECT item_id FROM platform_items
+			WHERE account_id = ? AND status IN ('online', 'auditing') AND TRIM(title) = ?
+			LIMIT 1
+		`, targetAccID, strings.TrimSpace(l.Title)).Scan(&dupItemID)
+		if dupItemID != "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":               false,
+				"dry_run":          body.DryRun,
+				"preset_id":        l.ID,
+				"account_id":       targetAccID,
+				"status":           "duplicate",
+				"platform_item_id": dupItemID,
+				"message":          fmt.Sprintf("该账号已有同名在售/审核中宝贝（ID: %s），如需重复铺货请勾选「允许重复上架」", dupItemID),
+			})
+			return
+		}
+	}
+
 	preview := map[string]any{
-		"listing_id":  l.ID,
-		"account_id":  targetAccID,
-		"title":       l.Title,
-		"price_cny":   l.PriceCNY,
-		"quantity":    l.Quantity,
-		"category_id": l.CategoryID,
-		"images":      l.ImagePaths,
+		"listing_id":         l.ID,
+		"account_id":         targetAccID,
+		"title":              l.Title,
+		"price_cny":          l.PriceCNY,
+		"quantity":           l.Quantity,
+		"effective_quantity": effectiveQty,
+		"quantity_adjusted":  qtyAdjusted,
+		"category_id":        l.CategoryID,
+		"images":             l.ImagePaths,
 	}
 	if body.DryRun {
+		dryMsg := "发布试运行预览成功（未提交到闲鱼）"
+		if qtyAdjusted {
+			dryMsg = "发布试运行预览成功（当前为闲鱼个人号，正式上架将自动按库存 1 件提交）"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":         true,
-			"dry_run":    true,
-			"preset_id":  l.ID,
-			"account_id": targetAccID,
-			"status":     "dry_run",
-			"preview":    preview,
-			"message":    "发布试运行预览成功（未提交到闲鱼）",
+			"ok":                 true,
+			"dry_run":            true,
+			"preset_id":          l.ID,
+			"account_id":         targetAccID,
+			"status":             "dry_run",
+			"effective_quantity": effectiveQty,
+			"quantity_adjusted":  qtyAdjusted,
+			"preview":            preview,
+			"message":            dryMsg,
 		})
 		return
 	}
@@ -375,31 +455,110 @@ func (s *Server) handlePublishListing(w http.ResponseWriter, r *http.Request) {
 		OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, targetAccID),
 	})
 
+	finalQty := pubRes.EffectiveQuantity
+	if finalQty <= 0 {
+		finalQty = effectiveQty
+	}
+	finalQtyAdjusted := pubRes.QuantityAdjusted || qtyAdjusted
 	nowStr := db.FormatUTCTime(db.NowUTC())
-	if !pubRes.Success {
+
+	addrJSON, _ := json.Marshal(l.Address)
+	if l.Address == nil {
+		addrJSON = []byte("{}")
+	}
+	imgJSON, _ := json.Marshal(l.ImagePaths)
+	if l.ImagePaths == nil {
+		imgJSON = []byte("[]")
+	}
+
+	resultListingID := l.ID
+	if isPresetTemplate {
+		childStatus := "published"
+		childItemID := pubRes.ItemID
+		var childPublishedAt any = nowStr
+		childErr := ""
+		if !pubRes.Success {
+			childStatus = "failed"
+			childItemID = ""
+			childPublishedAt = nil
+			childErr = pubRes.Message
+		}
+		if res, insErr := s.Store.DB.ExecContext(ctx, `
+			INSERT INTO listings (
+				product_id, account_id, item_id, title, description, price, quantity,
+				category_id, category_name, address_json, image_paths, video_path,
+				shipping_method, status, is_preset, source_listing_id, published_at,
+				last_error, version, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, 0, ?, ?, ?, 1, ?, ?)
+		`, l.ProductID, targetAccID, childItemID, l.Title, l.Description, l.PriceCNY, finalQty,
+			l.CategoryID, l.CategoryName, string(addrJSON), string(imgJSON), l.VideoPath,
+			childStatus, l.ID, childPublishedAt, childErr, nowStr, nowStr,
+		); insErr == nil {
+			if newID, idErr := res.LastInsertId(); idErr == nil && newID > 0 {
+				resultListingID = newID
+			}
+		}
+		_, _ = s.Store.DB.ExecContext(ctx, `UPDATE listings SET status = 'preset', last_error = '', updated_at = ? WHERE id = ?`, nowStr, l.ID)
+	} else if !pubRes.Success {
 		_, _ = s.Store.DB.ExecContext(ctx, `UPDATE listings SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`, pubRes.Message, nowStr, id)
+	} else {
+		_, _ = s.Store.DB.ExecContext(ctx, `UPDATE listings SET status = 'published', item_id = ?, quantity = ?, published_at = ?, last_error = '', updated_at = ? WHERE id = ?`, pubRes.ItemID, finalQty, nowStr, nowStr, id)
+	}
+
+	if !pubRes.Success {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":         false,
-			"dry_run":    false,
-			"preset_id":  l.ID,
-			"account_id": targetAccID,
-			"status":     "failed",
-			"message":    pubRes.Message,
+			"ok":                 false,
+			"dry_run":            false,
+			"preset_id":          l.ID,
+			"listing_id":         resultListingID,
+			"account_id":         targetAccID,
+			"status":             "failed",
+			"effective_quantity": finalQty,
+			"quantity_adjusted":  finalQtyAdjusted,
+			"message":            pubRes.Message,
 		})
 		return
 	}
 
-	_, _ = s.Store.DB.ExecContext(ctx, `UPDATE listings SET status = 'published', item_id = ?, published_at = ?, last_error = '', updated_at = ? WHERE id = ?`, pubRes.ItemID, nowStr, nowStr, id)
+	if pubRes.ItemID != "" {
+		videoURL := ""
+		if l.VideoPath != nil {
+			videoURL = strings.TrimSpace(*l.VideoPath)
+		}
+		_, _ = s.Store.DB.ExecContext(ctx, `
+			INSERT INTO platform_items (
+				account_id, product_id, item_id, title, description, price_cny, quantity,
+				status, category_id, image_urls_json, video_url, want_count, view_count,
+				relisted_item_id, synced_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, 0, 0, '', ?, ?, ?)
+			ON CONFLICT(account_id, item_id) DO UPDATE SET
+				product_id = COALESCE(excluded.product_id, platform_items.product_id),
+				title = excluded.title,
+				price_cny = excluded.price_cny,
+				quantity = excluded.quantity,
+				status = 'online',
+				updated_at = excluded.updated_at
+		`, targetAccID, l.ProductID, pubRes.ItemID, l.Title, l.Description, l.PriceCNY, finalQty,
+			l.CategoryID, string(imgJSON), videoURL, nowStr, nowStr, nowStr,
+		)
+	}
+
 	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "listing.publish", fmt.Sprintf("发布商品 %s -> %s", l.Title, pubRes.ItemID))
 
+	pubMsg := pubRes.Message
+	if strings.TrimSpace(pubMsg) == "" {
+		pubMsg = "发布成功"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":               true,
-		"dry_run":          false,
-		"preset_id":        l.ID,
-		"account_id":       targetAccID,
-		"listing_id":       l.ID,
-		"status":           "published",
-		"platform_item_id": pubRes.ItemID,
-		"message":          "发布成功",
+		"ok":                 true,
+		"dry_run":            false,
+		"preset_id":          l.ID,
+		"listing_id":         resultListingID,
+		"account_id":         targetAccID,
+		"status":             "published",
+		"platform_item_id":   pubRes.ItemID,
+		"effective_quantity": finalQty,
+		"quantity_adjusted":  finalQtyAdjusted,
+		"message":            pubMsg,
 	})
 }

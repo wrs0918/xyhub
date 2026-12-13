@@ -3,29 +3,39 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wrs0918/xyhub/internal/security"
+	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
 var defaultNotifyEvents = []string{
 	"order_delivered",
+	"fulfillment_failed",
 	"order_failed",
+	"order_refunding",
 	"low_stock",
+	"watchdog_alert",
 	"account_risk",
 	"publish_result",
 }
 
 type effectiveSettings struct {
 	AutomationEnabled    bool     `json:"automation_enabled"`
+	MessageJitterEnabled bool     `json:"message_jitter_enabled"`
+	FXRateUSDCNY         float64  `json:"fx_rate_usd_cny"`
+	WatchdogIntervalSec  int      `json:"watchdog_interval_sec"`
 	APIToken             string   `json:"api_token"`
 	MCPEndpoint          string   `json:"mcp_endpoint"`
 	AIBaseURL            string   `json:"ai_base_url"`
 	AIAPIKey             string   `json:"-"`
 	AIAPIKeySet          bool     `json:"ai_api_key_set"`
 	AIModel              string   `json:"ai_model"`
+	AIProxyURL           string   `json:"ai_proxy_url"`
 	AmapKey              string   `json:"-"`
 	AmapKeySet           bool     `json:"amap_key_set"`
 	NotifyWeComBotID     string   `json:"notify_wecom_bot_id"`
@@ -34,8 +44,22 @@ type effectiveSettings struct {
 	NotifyWeComChatIDs   []string `json:"notify_wecom_chat_ids"`
 	NotifyWebhookURL     string   `json:"notify_webhook_url"`
 	NotifyEvents         []string `json:"notify_events"`
-	RateDefaultText      string   `json:"rate_default_text"`
-	PolishHour           int      `json:"polish_hour"`
+	NotifyActiveCount    int      `json:"notify_active_count"`
+	NotifyActiveChannels []string `json:"notify_active_channels"`
+	RateDefaultText        string   `json:"rate_default_text"`
+	PolishHour             int      `json:"polish_hour"`
+	PolishHours            string   `json:"polish_hours"`
+	PublicBaseURL          string   `json:"public_base_url"`
+	ConfirmNudgeEnabled    bool     `json:"confirm_nudge_enabled"`
+	ConfirmNudgeHours      int      `json:"confirm_nudge_hours"`
+	ConfirmNudgeText       string   `json:"confirm_nudge_text"`
+	WatchdogOOSStrategy    string   `json:"watchdog_oos_strategy"`
+	WatchdogHikePriceCNY   float64  `json:"watchdog_hike_price_cny"`
+	CookieCloudEnabled     bool     `json:"cookiecloud_enabled"`
+	CookieCloudURL         string   `json:"cookiecloud_url"`
+	CookieCloudUUID        string   `json:"cookiecloud_uuid"`
+	CookieCloudPassword    string   `json:"-"`
+	CookieCloudPasswordSet bool     `json:"cookiecloud_password_set"`
 }
 
 func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings, error) {
@@ -56,6 +80,7 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	aiBaseURL := getOr("ai_base_url", s.Cfg.AIBaseURL)
 	aiAPIKey := getOr("ai_api_key", s.Cfg.AIAPIKey)
 	aiModel := getOr("ai_model", s.Cfg.AIModel)
+	aiProxyURL := getOr("ai_proxy_url", s.Cfg.AIProxyURL)
 	amapKey := getOr("amap_key", s.Cfg.AmapKey)
 	botID := getOr("notify_wecom_bot_id", s.Cfg.NotifyWeComBotID)
 	botSecret := getOr("notify_wecom_secret", s.Cfg.NotifyWeComSecret)
@@ -69,6 +94,36 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	if raw, found, _ := s.Store.GetSetting(ctx, "polish_hour", ""); found {
 		if n, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && n >= 0 && n <= 23 {
 			polishHour = n
+		}
+	}
+
+	polishHours := "9,13,20"
+	if raw, found, _ := s.Store.GetSetting(ctx, "polish_hours", ""); found && strings.TrimSpace(raw) != "" {
+		polishHours = strings.TrimSpace(raw)
+	}
+	publicBaseURL := strings.TrimRight(strings.TrimSpace(getOr("public_base_url", "")), "/")
+
+	messageJitterEnabled := true
+	if raw, found, _ := s.Store.GetSetting(ctx, "message_jitter_enabled", ""); found {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "false", "no", "off":
+			messageJitterEnabled = false
+		case "1", "true", "yes", "on":
+			messageJitterEnabled = true
+		}
+	}
+
+	fxRate := 7.25
+	if raw, found, _ := s.Store.GetSetting(ctx, "fx_rate_usd_cny", ""); found {
+		if parsed, convErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); convErr == nil && parsed > 0 {
+			fxRate = parsed
+		}
+	}
+
+	watchdogIntervalSec := 600
+	if raw, found, _ := s.Store.GetSetting(ctx, "watchdog_interval_sec", ""); found {
+		if n, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && n >= 60 && n <= 86400 {
+			watchdogIntervalSec = n
 		}
 	}
 
@@ -86,24 +141,88 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		}
 	}
 
+	confirmNudgeEnabled := true
+	if raw, found, _ := s.Store.GetSetting(ctx, "confirm_nudge_enabled", ""); found {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "false", "no", "off":
+			confirmNudgeEnabled = false
+		case "1", "true", "yes", "on":
+			confirmNudgeEnabled = true
+		}
+	}
+	confirmNudgeHours := 24
+	if raw, found, _ := s.Store.GetSetting(ctx, "confirm_nudge_hours", ""); found {
+		if n, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && n >= 1 && n <= 168 {
+			confirmNudgeHours = n
+		}
+	}
+	confirmNudgeText := strings.TrimSpace(getOr("confirm_nudge_text", ""))
+
+	watchdogOOSStrategy := strings.TrimSpace(getOr("watchdog_oos_strategy", ""))
+	watchdogHikePriceCNY := 999.0
+	if raw, found, _ := s.Store.GetSetting(ctx, "watchdog_hike_price_cny", ""); found {
+		if parsed, convErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); convErr == nil && parsed > 0 {
+			watchdogHikePriceCNY = parsed
+		}
+	}
+
+	cookieCloudEnabled := false
+	if raw, found, _ := s.Store.GetSetting(ctx, "cookiecloud_enabled", ""); found {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "1", "true", "yes", "on":
+			cookieCloudEnabled = true
+		case "0", "false", "no", "off":
+			cookieCloudEnabled = false
+		}
+	}
+	cookieCloudURL := strings.TrimRight(strings.TrimSpace(getOr("cookiecloud_url", "")), "/")
+	cookieCloudUUID := strings.TrimSpace(getOr("cookiecloud_uuid", ""))
+	cookieCloudPassword := strings.TrimSpace(getOr("cookiecloud_password", ""))
+
+	notifyActiveCount := 0
+	notifyActiveChannels := []string{}
+	if s.NotifySvc != nil {
+		snap := s.NotifySvc.GetChannelsSnapshot(ctx)
+		notifyActiveCount = snap.ActiveCount
+		notifyActiveChannels = snap.ActiveChannels
+	}
+
 	return &effectiveSettings{
-		AutomationEnabled:    autoEnabled,
-		APIToken:             apiToken,
-		MCPEndpoint:          "/mcp",
-		AIBaseURL:            aiBaseURL,
-		AIAPIKey:             aiAPIKey,
-		AIAPIKeySet:          strings.TrimSpace(aiAPIKey) != "",
-		AIModel:              aiModel,
-		AmapKey:              amapKey,
-		AmapKeySet:           strings.TrimSpace(amapKey) != "",
-		NotifyWeComBotID:     botID,
-		NotifyWeComSecret:    botSecret,
-		NotifyWeComSecretSet: strings.TrimSpace(botSecret) != "",
-		NotifyWeComChatIDs:   chatIDs,
-		NotifyWebhookURL:     webhookURL,
-		NotifyEvents:         notifyEvents,
-		RateDefaultText:      rateDefault,
-		PolishHour:           polishHour,
+		AutomationEnabled:      autoEnabled,
+		MessageJitterEnabled:   messageJitterEnabled,
+		FXRateUSDCNY:           fxRate,
+		WatchdogIntervalSec:    watchdogIntervalSec,
+		APIToken:               apiToken,
+		MCPEndpoint:            "/mcp",
+		AIBaseURL:              aiBaseURL,
+		AIAPIKey:               aiAPIKey,
+		AIAPIKeySet:            strings.TrimSpace(aiAPIKey) != "",
+		AIModel:                aiModel,
+		AIProxyURL:             aiProxyURL,
+		AmapKey:                amapKey,
+		AmapKeySet:             strings.TrimSpace(amapKey) != "",
+		NotifyWeComBotID:       botID,
+		NotifyWeComSecret:      botSecret,
+		NotifyWeComSecretSet:   strings.TrimSpace(botSecret) != "",
+		NotifyWeComChatIDs:     chatIDs,
+		NotifyWebhookURL:       webhookURL,
+		NotifyEvents:           notifyEvents,
+		NotifyActiveCount:      notifyActiveCount,
+		NotifyActiveChannels:   notifyActiveChannels,
+		RateDefaultText:        rateDefault,
+		PolishHour:             polishHour,
+		PolishHours:            polishHours,
+		PublicBaseURL:          publicBaseURL,
+		ConfirmNudgeEnabled:    confirmNudgeEnabled,
+		ConfirmNudgeHours:      confirmNudgeHours,
+		ConfirmNudgeText:       confirmNudgeText,
+		WatchdogOOSStrategy:    watchdogOOSStrategy,
+		WatchdogHikePriceCNY:   watchdogHikePriceCNY,
+		CookieCloudEnabled:     cookieCloudEnabled,
+		CookieCloudURL:         cookieCloudURL,
+		CookieCloudUUID:        cookieCloudUUID,
+		CookieCloudPassword:    cookieCloudPassword,
+		CookieCloudPasswordSet: cookieCloudPassword != "",
 	}, nil
 }
 
@@ -147,19 +266,36 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		AutomationEnabled  *bool     `json:"automation_enabled"`
-		RegenerateAPIToken bool      `json:"regenerate_api_token"`
-		AIBaseURL          *string   `json:"ai_base_url"`
-		AIAPIKey           *string   `json:"ai_api_key"`
-		AIModel            *string   `json:"ai_model"`
-		AmapKey            *string   `json:"amap_key"`
-		NotifyWeComBotID   *string   `json:"notify_wecom_bot_id"`
-		NotifyWeComSecret  *string   `json:"notify_wecom_secret"`
-		NotifyWeComChatIDs *[]string `json:"notify_wecom_chat_ids"`
-		NotifyWebhookURL   *string   `json:"notify_webhook_url"`
-		NotifyEvents       *[]string `json:"notify_events"`
-		RateDefaultText    *string   `json:"rate_default_text"`
-		PolishHour         *int      `json:"polish_hour"`
+		AutomationEnabled    *bool     `json:"automation_enabled"`
+		MessageJitterEnabled *bool     `json:"message_jitter_enabled"`
+		FXRateUSDCNY         *float64  `json:"fx_rate_usd_cny"`
+		WatchdogIntervalSec  *int      `json:"watchdog_interval_sec"`
+		RegenerateAPIToken   bool      `json:"regenerate_api_token"`
+		AIBaseURL            *string   `json:"ai_base_url"`
+		AIAPIKey             *string   `json:"ai_api_key"`
+		ClearAIAPIKey        bool      `json:"clear_ai_api_key"`
+		AIModel              *string   `json:"ai_model"`
+		AIProxyURL           *string   `json:"ai_proxy_url"`
+		AmapKey              *string   `json:"amap_key"`
+		NotifyWeComBotID     *string   `json:"notify_wecom_bot_id"`
+		NotifyWeComSecret    *string   `json:"notify_wecom_secret"`
+		NotifyWeComChatIDs   *[]string `json:"notify_wecom_chat_ids"`
+		NotifyWebhookURL     *string   `json:"notify_webhook_url"`
+		NotifyEvents         *[]string `json:"notify_events"`
+		RateDefaultText          *string   `json:"rate_default_text"`
+		PolishHour               *int      `json:"polish_hour"`
+		PolishHours              *string   `json:"polish_hours"`
+		PublicBaseURL            *string   `json:"public_base_url"`
+		ConfirmNudgeEnabled      *bool     `json:"confirm_nudge_enabled"`
+		ConfirmNudgeHours        *int      `json:"confirm_nudge_hours"`
+		ConfirmNudgeText         *string   `json:"confirm_nudge_text"`
+		WatchdogOOSStrategy      *string   `json:"watchdog_oos_strategy"`
+		WatchdogHikePriceCNY     *float64  `json:"watchdog_hike_price_cny"`
+		CookieCloudEnabled       *bool     `json:"cookiecloud_enabled"`
+		CookieCloudURL           *string   `json:"cookiecloud_url"`
+		CookieCloudUUID          *string   `json:"cookiecloud_uuid"`
+		CookieCloudPassword      *string   `json:"cookiecloud_password"`
+		ClearCookieCloudPassword bool      `json:"clear_cookiecloud_password"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
@@ -173,6 +309,40 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			val = "true"
 		}
 		_ = s.Store.SetSetting(ctx, "automation_enabled", val)
+		if s.ConnMgr != nil {
+			enableNow := *body.AutomationEnabled
+			go func() {
+				if enableNow {
+					_ = s.ConnMgr.StartAll(context.Background())
+				} else {
+					s.ConnMgr.StopAll(context.Background())
+				}
+			}()
+		}
+	}
+	if body.MessageJitterEnabled != nil {
+		val := "false"
+		if *body.MessageJitterEnabled {
+			val = "true"
+		}
+		_ = s.Store.SetSetting(ctx, "message_jitter_enabled", val)
+	}
+	if body.FXRateUSDCNY != nil {
+		if *body.FXRateUSDCNY <= 0 || *body.FXRateUSDCNY > 100 {
+			writeError(w, http.StatusBadRequest, "fx_rate_usd_cny 必须在 0~100 之间")
+			return
+		}
+		_ = s.Store.SetSetting(ctx, "fx_rate_usd_cny", strconv.FormatFloat(*body.FXRateUSDCNY, 'f', -1, 64))
+	}
+	if body.WatchdogIntervalSec != nil {
+		if *body.WatchdogIntervalSec < 60 || *body.WatchdogIntervalSec > 86400 {
+			writeError(w, http.StatusBadRequest, "watchdog_interval_sec 必须在 60~86400 秒之间")
+			return
+		}
+		_ = s.Store.SetSetting(ctx, "watchdog_interval_sec", strconv.Itoa(*body.WatchdogIntervalSec))
+		s.watchdogMu.Lock()
+		s.watchdogState.IntervalSec = *body.WatchdogIntervalSec
+		s.watchdogMu.Unlock()
 	}
 	if body.RegenerateAPIToken {
 		_, _ = security.RegenerateAPIToken(ctx, s.Store)
@@ -180,11 +350,16 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	if body.AIBaseURL != nil {
 		_ = s.Store.SetSetting(ctx, "ai_base_url", strings.TrimSpace(*body.AIBaseURL))
 	}
-	if body.AIAPIKey != nil {
+	if body.ClearAIAPIKey {
+		_ = s.Store.SetSetting(ctx, "ai_api_key", "")
+	} else if body.AIAPIKey != nil && strings.TrimSpace(*body.AIAPIKey) != "" {
 		_ = s.Store.SetSetting(ctx, "ai_api_key", strings.TrimSpace(*body.AIAPIKey))
 	}
 	if body.AIModel != nil {
 		_ = s.Store.SetSetting(ctx, "ai_model", strings.TrimSpace(*body.AIModel))
+	}
+	if body.AIProxyURL != nil {
+		_ = s.Store.SetSetting(ctx, "ai_proxy_url", strings.TrimSpace(*body.AIProxyURL))
 	}
 	if body.AmapKey != nil {
 		_ = s.Store.SetSetting(ctx, "amap_key", strings.TrimSpace(*body.AmapKey))
@@ -216,14 +391,257 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = s.Store.SetSetting(ctx, "polish_hour", strconv.Itoa(*body.PolishHour))
 	}
+	if body.PolishHours != nil {
+		trimmed := strings.TrimSpace(*body.PolishHours)
+		if trimmed == "" {
+			_ = s.Store.SetSetting(ctx, "polish_hours", "9,13,20")
+		} else {
+			parts := strings.Split(trimmed, ",")
+			normalized := make([]string, 0, len(parts))
+			for _, p := range parts {
+				p = strings.TrimSpace(p)
+				if p == "" {
+					continue
+				}
+				h, convErr := strconv.Atoi(p)
+				if convErr != nil || h < 0 || h > 23 {
+					writeError(w, http.StatusBadRequest, "polish_hours 必须是逗号分隔的 0-23 小时数，例如 9,13,20")
+					return
+				}
+				normalized = append(normalized, strconv.Itoa(h))
+			}
+			if len(normalized) == 0 {
+				normalized = []string{"9", "13", "20"}
+			}
+			_ = s.Store.SetSetting(ctx, "polish_hours", strings.Join(normalized, ","))
+		}
+	}
+	if body.PublicBaseURL != nil {
+		cleaned := strings.TrimRight(strings.TrimSpace(*body.PublicBaseURL), "/")
+		_ = s.Store.SetSetting(ctx, "public_base_url", cleaned)
+	}
+	if body.ConfirmNudgeEnabled != nil {
+		val := "false"
+		if *body.ConfirmNudgeEnabled {
+			val = "true"
+		}
+		_ = s.Store.SetSetting(ctx, "confirm_nudge_enabled", val)
+	}
+	if body.ConfirmNudgeHours != nil {
+		if *body.ConfirmNudgeHours < 1 || *body.ConfirmNudgeHours > 168 {
+			writeError(w, http.StatusBadRequest, "confirm_nudge_hours 必须在 1~168 小时之间")
+			return
+		}
+		_ = s.Store.SetSetting(ctx, "confirm_nudge_hours", strconv.Itoa(*body.ConfirmNudgeHours))
+	}
+	if body.ConfirmNudgeText != nil {
+		_ = s.Store.SetSetting(ctx, "confirm_nudge_text", strings.TrimSpace(*body.ConfirmNudgeText))
+	}
+	if body.WatchdogOOSStrategy != nil {
+		st := strings.TrimSpace(*body.WatchdogOOSStrategy)
+		switch st {
+		case "", "price_hike", "downshelf", "alert_only":
+			_ = s.Store.SetSetting(ctx, "watchdog_oos_strategy", st)
+		default:
+			writeError(w, http.StatusBadRequest, "watchdog_oos_strategy 必须为 price_hike / downshelf / alert_only 或空")
+			return
+		}
+	}
+	if body.WatchdogHikePriceCNY != nil {
+		if *body.WatchdogHikePriceCNY <= 0 {
+			writeError(w, http.StatusBadRequest, "watchdog_hike_price_cny 必须大于 0")
+			return
+		}
+		_ = s.Store.SetSetting(ctx, "watchdog_hike_price_cny", strconv.FormatFloat(*body.WatchdogHikePriceCNY, 'f', -1, 64))
+	}
+	if body.CookieCloudEnabled != nil {
+		val := "false"
+		if *body.CookieCloudEnabled {
+			val = "true"
+		}
+		_ = s.Store.SetSetting(ctx, "cookiecloud_enabled", val)
+	}
+	if body.CookieCloudURL != nil {
+		cleaned := strings.TrimRight(strings.TrimSpace(*body.CookieCloudURL), "/")
+		_ = s.Store.SetSetting(ctx, "cookiecloud_url", cleaned)
+	}
+	if body.CookieCloudUUID != nil {
+		_ = s.Store.SetSetting(ctx, "cookiecloud_uuid", strings.TrimSpace(*body.CookieCloudUUID))
+	}
+	if body.ClearCookieCloudPassword {
+		_ = s.Store.SetSetting(ctx, "cookiecloud_password", "")
+	} else if body.CookieCloudPassword != nil && strings.TrimSpace(*body.CookieCloudPassword) != "" {
+		_ = s.Store.SetSetting(ctx, "cookiecloud_password", strings.TrimSpace(*body.CookieCloudPassword))
+	}
 
+	s.Store.InvalidateSettingsCache()
+	s.invalidateReadCache()
 	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "settings.update", "更新系统设置")
 	eff, err := s.loadEffectiveSettings(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.EmitEvent("settings.updated", map[string]any{
+		"automation_enabled": eff.AutomationEnabled,
+	})
 	writeJSON(w, http.StatusOK, eff)
+}
+
+func (s *Server) handleTestAIConnection(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AIBaseURL  *string `json:"ai_base_url"`
+		AIAPIKey   *string `json:"ai_api_key"`
+		AIModel    *string `json:"ai_model"`
+		AIProxyURL *string `json:"ai_proxy_url"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	eff, err := s.loadEffectiveSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	baseURL := strings.TrimSpace(eff.AIBaseURL)
+	if body.AIBaseURL != nil && strings.TrimSpace(*body.AIBaseURL) != "" {
+		baseURL = strings.TrimSpace(*body.AIBaseURL)
+	}
+	baseURL = xianyu.NormalizeAIBaseURL(baseURL)
+
+	apiKey := strings.TrimSpace(eff.AIAPIKey)
+	if body.AIAPIKey != nil && strings.TrimSpace(*body.AIAPIKey) != "" {
+		apiKey = strings.TrimSpace(*body.AIAPIKey)
+	}
+
+	model := strings.TrimSpace(eff.AIModel)
+	if body.AIModel != nil && strings.TrimSpace(*body.AIModel) != "" {
+		model = strings.TrimSpace(*body.AIModel)
+	}
+
+	proxyURL := strings.TrimSpace(eff.AIProxyURL)
+	if body.AIProxyURL != nil {
+		proxyURL = strings.TrimSpace(*body.AIProxyURL)
+	}
+
+	callCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	reply, callErr := xianyu.CallChatCompletion(callCtx, xianyu.AIConfig{
+		BaseURL:  baseURL,
+		APIKey:   apiKey,
+		Model:    model,
+		ProxyURL: proxyURL,
+	}, []xianyu.LLMChatMessage{
+		{Role: "user", Content: "请仅回复 OK"},
+	}, 0, 32, false)
+	latencyMs := time.Since(start).Milliseconds()
+
+	if callErr != nil {
+		msg := callErr.Error()
+		if apiKey != "" {
+			msg = strings.ReplaceAll(msg, apiKey, "[REDACTED]")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         false,
+			"model":      model,
+			"base_url":   baseURL,
+			"reply":      "",
+			"latency_ms": latencyMs,
+			"message":    msg,
+		})
+		return
+	}
+
+	if apiKey != "" {
+		reply = strings.ReplaceAll(reply, apiKey, "[REDACTED]")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"model":      model,
+		"base_url":   baseURL,
+		"reply":      reply,
+		"latency_ms": latencyMs,
+		"message":    "连接成功",
+	})
+}
+
+func (s *Server) handleListAIModels(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AIBaseURL  *string `json:"ai_base_url"`
+		AIAPIKey   *string `json:"ai_api_key"`
+		AIProxyURL *string `json:"ai_proxy_url"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	eff, err := s.loadEffectiveSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	baseURL := strings.TrimSpace(eff.AIBaseURL)
+	if body.AIBaseURL != nil && strings.TrimSpace(*body.AIBaseURL) != "" {
+		baseURL = strings.TrimSpace(*body.AIBaseURL)
+	}
+	baseURL = xianyu.NormalizeAIBaseURL(baseURL)
+
+	apiKey := strings.TrimSpace(eff.AIAPIKey)
+	if body.AIAPIKey != nil && strings.TrimSpace(*body.AIAPIKey) != "" {
+		apiKey = strings.TrimSpace(*body.AIAPIKey)
+	}
+
+	proxyURL := strings.TrimSpace(eff.AIProxyURL)
+	if body.AIProxyURL != nil {
+		proxyURL = strings.TrimSpace(*body.AIProxyURL)
+	}
+
+	callCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	models, listErr := xianyu.ListModels(callCtx, xianyu.AIConfig{
+		BaseURL:  baseURL,
+		APIKey:   apiKey,
+		ProxyURL: proxyURL,
+	})
+	latencyMs := time.Since(start).Milliseconds()
+
+	if listErr != nil {
+		msg := listErr.Error()
+		if apiKey != "" {
+			msg = strings.ReplaceAll(msg, apiKey, "[REDACTED]")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         false,
+			"base_url":   baseURL,
+			"models":     []xianyu.AIModelInfo{},
+			"count":      0,
+			"latency_ms": latencyMs,
+			"message":    msg,
+		})
+		return
+	}
+	if models == nil {
+		models = []xianyu.AIModelInfo{}
+	}
+	msg := fmt.Sprintf("已拉取 %d 个可用模型", len(models))
+	if len(models) == 0 {
+		msg = "接口返回成功，但模型列表为空，可手动输入模型名称"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"base_url":   baseURL,
+		"models":     models,
+		"count":      len(models),
+		"latency_ms": latencyMs,
+		"message":    msg,
+	})
 }
 
 func (s *Server) handleTestNotify(w http.ResponseWriter, r *http.Request) {
@@ -250,7 +668,7 @@ func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 	if limit > 500 {
 		limit = 500
 	}
-	rows, err := s.Store.DB.QueryContext(r.Context(), `
+	rows, err := s.Store.Reader().QueryContext(r.Context(), `
 		SELECT id, actor, action, detail, created_at
 		FROM audit_logs
 		ORDER BY id DESC
@@ -274,6 +692,46 @@ func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request) {
 		var e entry
 		if err := rows.Scan(&e.ID, &e.Actor, &e.Action, &e.Detail, &e.CreatedAt); err == nil {
 			out = append(out, e)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleNotificationLogs(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.Store.Reader().QueryContext(r.Context(), `
+		SELECT id, event, title, channel, success, detail, created_at
+		FROM notification_logs
+		ORDER BY id DESC
+		LIMIT 50
+	`)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			writeJSON(w, http.StatusOK, []any{})
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	type notifLogDTO struct {
+		ID        int64  `json:"id"`
+		Event     string `json:"event"`
+		Title     string `json:"title"`
+		Channel   string `json:"channel"`
+		Success   bool   `json:"success"`
+		Detail    string `json:"detail"`
+		CreatedAt string `json:"created_at"`
+	}
+	out := []notifLogDTO{}
+	for rows.Next() {
+		var (
+			item    notifLogDTO
+			succInt int
+		)
+		if rows.Scan(&item.ID, &item.Event, &item.Title, &item.Channel, &succInt, &item.Detail, &item.CreatedAt) == nil {
+			item.Success = succInt != 0
+			out = append(out, item)
 		}
 	}
 	writeJSON(w, http.StatusOK, out)

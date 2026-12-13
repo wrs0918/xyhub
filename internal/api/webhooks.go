@@ -1,8 +1,10 @@
 package api
 
 import (
+	"database/sql"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -59,7 +61,9 @@ func (s *Server) handlePublicRedeem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var prodName, warrantyType string
-	_ = s.Store.DB.QueryRowContext(r.Context(), `SELECT name, warranty_type FROM products WHERE id = ?`, res.ProductID).Scan(&prodName, &warrantyType)
+	if pErr := s.Store.Reader().QueryRowContext(r.Context(), `SELECT name, warranty_type FROM products WHERE id = ?`, res.ProductID).Scan(&prodName, &warrantyType); pErr != nil && !errors.Is(pErr, sql.ErrNoRows) {
+		slog.Warn("query product warranty notice for public redeem failed", "product_id", res.ProductID, "err", pErr)
+	}
 
 	warrantyNotice := "虚拟数字商品一经核销交付即视为已使用，请妥善保存凭证。"
 	if warrantyType == "first_login" {

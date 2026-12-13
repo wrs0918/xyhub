@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/db"
@@ -19,13 +23,22 @@ const (
 	maxWebhookResponseBody = 256 * 1024
 )
 
+var reloginURLRegex = regexp.MustCompile(`https?://[^\s)\]"'<>]+/m/relogin[^\s)\]"'<>]*`)
+
 // Service dispatches operational notifications over WeCom Smart Bot WebSocket
 // and/or generic HTTP webhooks configured in DB settings.
 type Service struct {
-	Store        *db.Store
-	HTTPClient   *http.Client
-	WeComWSURL   string
-	AllowPrivate bool
+	Store           *db.Store
+	HTTPClient      *http.Client
+	WeComWSURL      string
+	TelegramAPIBase string
+	AllowPrivate    bool
+
+	guardMu sync.Mutex
+	guard   *AlertGuard
+
+	wecomMu     sync.Mutex
+	wecomActive *wecomActiveConn
 }
 
 // NewService constructs a notification Service with sensible defaults.
@@ -35,13 +48,43 @@ func NewService(store *db.Store) *Service {
 	}
 }
 
-// BuildWebhookPayload formats the notification body for WeCom, Feishu/Lark,
-// DingTalk, Bark, or generic webhook receivers.
+func extractReloginURL(markdown string) string {
+	return strings.TrimSpace(reloginURLRegex.FindString(markdown))
+}
+
+// BuildWebhookPayload formats the notification body for PushPlus, ServerChan,
+// Telegram, WeCom, Feishu/Lark, DingTalk, Bark, or generic webhook receivers.
 func BuildWebhookPayload(rawURL, event, title, markdown string) map[string]any {
-	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	trimmedURL := strings.TrimSpace(rawURL)
+	lower := strings.ToLower(trimmedURL)
 	plain := strings.ReplaceAll(strings.ReplaceAll(markdown, "**", ""), "> ", "")
 
 	switch {
+	case strings.Contains(lower, "pushplus.plus"):
+		tok := ""
+		if u, err := url.Parse(trimmedURL); err == nil {
+			tok = strings.TrimSpace(u.Query().Get("token"))
+		}
+		return map[string]any{
+			"token":    tok,
+			"title":    title,
+			"content":  markdown,
+			"template": "markdown",
+		}
+	case strings.Contains(lower, "sctapi.ftqq.com"):
+		return map[string]any{
+			"title": title,
+			"desp":  markdown,
+		}
+	case strings.Contains(lower, "api.telegram.org"):
+		chatID := ""
+		if u, err := url.Parse(trimmedURL); err == nil {
+			chatID = strings.TrimSpace(u.Query().Get("chat_id"))
+		}
+		return map[string]any{
+			"chat_id": chatID,
+			"text":    title + "\n\n" + plain,
+		}
 	case strings.Contains(lower, "open.feishu.cn") || strings.Contains(lower, "open.larksuite.com"):
 		return map[string]any{
 			"msg_type": "text",
@@ -53,10 +96,17 @@ func BuildWebhookPayload(rawURL, event, title, markdown string) map[string]any {
 			"markdown": map[string]any{"title": title, "text": markdown},
 		}
 	case strings.Contains(lower, "api.day.app") || strings.Contains(lower, "/bark/"):
-		return map[string]any{
+		p := map[string]any{
 			"title": title,
 			"body":  plain,
 		}
+		if event == "account_risk" || event == "order_refunding" || event == "fulfillment_failed" {
+			p["level"] = "timeSensitive"
+		}
+		if reloginURL := extractReloginURL(markdown); reloginURL != "" {
+			p["url"] = reloginURL
+		}
+		return p
 	case strings.Contains(lower, "qyapi.weixin.qq.com"):
 		return map[string]any{
 			"msgtype":  "markdown",
@@ -120,7 +170,10 @@ func SendGenericWebhook(
 	}
 	defer resp.Body.Close()
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxWebhookResponseBody))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxWebhookResponseBody))
+	if readErr != nil && resp.StatusCode < 400 {
+		slog.Warn("read notification webhook response body warning", "error", readErr)
+	}
 	if resp.StatusCode >= 400 {
 		return false, fmt.Sprintf("Webhook 返回 HTTP %d", resp.StatusCode)
 	}
@@ -135,8 +188,55 @@ func SendGenericWebhook(
 				return false, security.Redact(fmt.Sprintf("Webhook 业务错误: %s", string(bodyBytes)), urlStr)
 			}
 		}
+		if strings.Contains(strings.ToLower(urlStr), "api.telegram.org") {
+			if okVal, exists := parsed["ok"]; exists {
+				if b, isBool := okVal.(bool); isBool && !b {
+					return false, security.Redact(fmt.Sprintf("Telegram 推送错误: %s", string(bodyBytes)), urlStr)
+				}
+			}
+		}
+		if strings.Contains(strings.ToLower(urlStr), "pushplus.plus") {
+			if v, exists := parsed["code"]; exists && v != nil {
+				if code, ok := toInt(v); ok && code != 200 {
+					return false, security.Redact(fmt.Sprintf("PushPlus 推送错误: %s", string(bodyBytes)), urlStr)
+				}
+			}
+		}
 	}
 	return true, "Webhook 推送成功"
+}
+
+func (s *Service) logDelivery(ctx context.Context, event, title, channel string, success bool, detail string) {
+	if !success {
+		slog.Warn("notification delivery failed", "channel", channel, "event", event, "title", title, "detail", detail)
+	}
+	if s == nil || s.Store == nil || s.Store.DB == nil {
+		return
+	}
+	successInt := 0
+	if success {
+		successInt = 1
+	}
+	if _, err := s.Store.DB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS notification_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			event VARCHAR(40) NOT NULL DEFAULT '',
+			title VARCHAR(200) NOT NULL DEFAULT '',
+			channel VARCHAR(40) NOT NULL DEFAULT '',
+			success INTEGER NOT NULL DEFAULT 0,
+			detail TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)
+	`); err != nil {
+		slog.Warn("ensure notification_logs table failed", "channel", channel, "event", event, "error", err)
+		return
+	}
+	if _, err := s.Store.DB.ExecContext(ctx, `
+		INSERT INTO notification_logs (event, title, channel, success, detail, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, event, title, channel, successInt, detail, db.FormatUTCTime(db.NowUTC())); err != nil {
+		slog.Warn("persist notification_logs failed", "channel", channel, "event", event, "error", err)
+	}
 }
 
 // Send dispatches an operational notification using DB-stored settings.
@@ -155,6 +255,18 @@ func (s *Service) Send(ctx context.Context, event, title, markdown string, force
 		}
 	}
 
+	if event == "account_risk" {
+		accountKey := extractAccountKeyFromMarkdown(markdown)
+		if !force && !s.alertGuard().ShouldSend(accountKey) {
+			return false, fmt.Sprintf("账号 %s 处于告警冷却期，已抑制重复推送", accountKey)
+		}
+		markdown = s.enrichAccountRiskMarkdown(ctx, accountKey, markdown)
+	}
+
+	if s.HasExplicitChannels(ctx) {
+		return s.dispatchEnabledChannels(ctx, event, title, markdown)
+	}
+
 	var details []string
 	anyOK := false
 
@@ -164,12 +276,8 @@ func (s *Service) Send(ctx context.Context, event, title, markdown string, force
 	chatIDs := parseListSetting(chatIDsRaw)
 
 	if strings.TrimSpace(botID) != "" && strings.TrimSpace(botSecret) != "" && len(chatIDs) > 0 {
-		ok, msg := SendWeComAIBot(ctx, WeComConfig{
-			BotID:   botID,
-			Secret:  botSecret,
-			ChatIDs: chatIDs,
-			WSURL:   s.WeComWSURL,
-		}, markdown)
+		ok, msg := s.sendWeComViaActiveOrEphemeral(ctx, botID, botSecret, chatIDs, markdown)
+		s.logDelivery(ctx, event, title, "wecom", ok, msg)
 		anyOK = anyOK || ok
 		details = append(details, msg)
 	}
@@ -177,6 +285,7 @@ func (s *Service) Send(ctx context.Context, event, title, markdown string, force
 	webhookURL, _, _ := s.Store.GetSetting(ctx, "notify_webhook_url", "")
 	if strings.TrimSpace(webhookURL) != "" {
 		ok, msg := SendGenericWebhook(ctx, s.HTTPClient, webhookURL, event, title, markdown, s.AllowPrivate)
+		s.logDelivery(ctx, event, title, "webhook", ok, msg)
 		anyOK = anyOK || ok
 		details = append(details, msg)
 	}
@@ -219,6 +328,11 @@ func parseListSetting(raw string) []string {
 func containsString(items []string, target string) bool {
 	for _, item := range items {
 		if item == target {
+			return true
+		}
+		// Keep legacy "order_failed" and runtime "fulfillment_failed" mutually compatible.
+		if (target == "fulfillment_failed" && item == "order_failed") ||
+			(target == "order_failed" && item == "fulfillment_failed") {
 			return true
 		}
 	}

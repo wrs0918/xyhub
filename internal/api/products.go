@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -33,6 +34,7 @@ type productDTO struct {
 	AutoRelist           bool              `json:"auto_relist"`
 	Active               bool              `json:"active"`
 	StockAvailable       int               `json:"stock_available"`
+	StockLocked          int               `json:"stock_locked"`
 	StockUsed            int               `json:"stock_used"`
 	StockExpired         int               `json:"stock_expired"`
 	SupplierID           *int64            `json:"supplier_id"`
@@ -45,6 +47,8 @@ type productDTO struct {
 	SupplierAdapter      *string           `json:"supplier_adapter"`
 	WarrantyType         string            `json:"warranty_type"`
 	AutoDownshelfOnOOS   bool              `json:"auto_downshelf_on_oos"`
+	OOSStrategy          string            `json:"oos_strategy"`
+	OOSHikePriceCNY      float64           `json:"oos_hike_price_cny"`
 	UpstreamStock        *int              `json:"upstream_stock"`
 	UpstreamCostCNY      *float64          `json:"upstream_cost_cny"`
 	UpstreamCheckedAt    *string           `json:"upstream_checked_at"`
@@ -52,6 +56,9 @@ type productDTO struct {
 
 func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productDTO, error) {
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
+	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
 		return nil, err
 	}
 
@@ -72,10 +79,12 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 		       p.supplier_id, p.upstream_sku, p.supplier_params_json,
 		       p.margin_guard, p.min_profit_cny, p.max_cost_cny,
 		       s.name, s.adapter, p.warranty_type, p.auto_downshelf_on_oos,
+		       COALESCE(p.oos_strategy, ''), COALESCE(p.oos_hike_price_cny, 0),
 		       p.upstream_stock, p.upstream_cost_cny, p.upstream_checked_at,
-		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL AND (i.expires_at IS NULL OR TRIM(i.expires_at) = '' OR julianday(i.expires_at) > julianday(?)) THEN 1 ELSE 0 END), 0) AS stock_avail,
-		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS stock_used,
-		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL AND i.expires_at IS NOT NULL AND TRIM(i.expires_at) != '' AND julianday(i.expires_at) <= julianday(?) THEN 1 ELSE 0 END), 0) AS stock_expired
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND COALESCE(NULLIF(TRIM(i.status), ''), 'available') = 'available' AND i.consumed_at IS NULL AND (i.expires_at IS NULL OR TRIM(i.expires_at) = '' OR julianday(i.expires_at) > julianday(?)) THEN 1 ELSE 0 END), 0) AS stock_avail,
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.status = 'locked' AND i.consumed_at IS NULL THEN 1 ELSE 0 END), 0) AS stock_locked,
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND (i.consumed_at IS NOT NULL OR i.status = 'consumed') THEN 1 ELSE 0 END), 0) AS stock_used,
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL AND COALESCE(i.status, 'available') NOT IN ('locked', 'consumed') AND (i.status = 'expired' OR (i.expires_at IS NOT NULL AND TRIM(i.expires_at) != '' AND julianday(i.expires_at) <= julianday(?))) THEN 1 ELSE 0 END), 0) AS stock_expired
 		FROM products p
 		LEFT JOIN suppliers s ON s.id = p.supplier_id
 		LEFT JOIN inventory_items i ON i.product_id = p.id
@@ -113,8 +122,9 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			&supID, &d.UpstreamSKU, &supParamsJSON,
 			&d.MarginGuard, &d.MinProfitCNY, &maxCost,
 			&supName, &supAdapter, &d.WarrantyType, &d.AutoDownshelfOnOOS,
+			&d.OOSStrategy, &d.OOSHikePriceCNY,
 			&upStock, &upCost, &upChecked,
-			&d.StockAvailable, &d.StockUsed, &d.StockExpired,
+			&d.StockAvailable, &d.StockLocked, &d.StockUsed, &d.StockExpired,
 		); err != nil {
 			continue
 		}
@@ -202,6 +212,8 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 		MaxCostCNY           *float64          `json:"max_cost_cny"`
 		WarrantyType         string            `json:"warranty_type"`
 		AutoDownshelfOnOOS   *bool             `json:"auto_downshelf_on_oos"`
+		OOSStrategy          string            `json:"oos_strategy"`
+		OOSHikePriceCNY      float64           `json:"oos_hike_price_cny"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
@@ -252,6 +264,17 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 	if body.AutoDownshelfOnOOS != nil {
 		autoDownshelf = *body.AutoDownshelfOnOOS
 	}
+	oosStrategy := strings.TrimSpace(body.OOSStrategy)
+	switch oosStrategy {
+	case "", "price_hike", "downshelf", "alert_only":
+	default:
+		writeError(w, http.StatusBadRequest, "oos_strategy 必须为 price_hike / downshelf / alert_only 或空")
+		return
+	}
+	oosHikePrice := body.OOSHikePriceCNY
+	if oosHikePrice < 0 {
+		oosHikePrice = 0
+	}
 	kwJSON, _ := json.Marshal(body.TitleKeywords)
 	if body.TitleKeywords == nil {
 		kwJSON = []byte("[]")
@@ -272,13 +295,15 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 			title_keywords_json, image_paths, webhook_url, webhook_method, webhook_headers_json,
 			webhook_body_template, webhook_response_field, webhook_timeout_sec,
 			supplier_id, upstream_sku, supplier_params_json, margin_guard, min_profit_cny, max_cost_cny,
-			low_stock_alert, low_stock_threshold, auto_relist, active, warranty_type, auto_downshelf_on_oos, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			low_stock_alert, low_stock_threshold, auto_relist, active, warranty_type, auto_downshelf_on_oos,
+			oos_strategy, oos_hike_price_cny, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, strings.TrimSpace(body.SKUCode), strings.TrimSpace(body.Name), body.Description, body.DefaultPriceCNY, minPrice,
 		body.DeliveryMode, body.DeliveryTemplate, string(kwJSON), body.WebhookURL, body.WebhookMethod, string(whHeadersJSON),
 		body.WebhookBodyTemplate, body.WebhookResponseField, body.WebhookTimeoutSec,
 		body.SupplierID, body.UpstreamSKU, string(supParamsJSON), boolToInt(marginGuard), body.MinProfitCNY, body.MaxCostCNY,
-		threshold, threshold, boolToInt(body.AutoRelist), boolToInt(active), body.WarrantyType, boolToInt(autoDownshelf), nowStr, nowStr,
+		threshold, threshold, boolToInt(body.AutoRelist), boolToInt(active), body.WarrantyType, boolToInt(autoDownshelf),
+		oosStrategy, oosHikePrice, nowStr, nowStr,
 	)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("创建商品失败: %v", err))
@@ -332,15 +357,26 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 			args = append(args, fmt.Sprint(v))
 		}
 	}
-	for _, k := range []string{"default_price_cny", "min_profit_cny", "min_price_cny"} {
+	for _, k := range []string{"default_price_cny", "min_profit_cny", "min_price_cny", "oos_hike_price_cny"} {
 		if v, ok := raw[k]; ok && v != nil {
 			if f, ok := suppliers.ToFloat(v); ok {
-				if k == "min_price_cny" && f < 0 {
+				if (k == "min_price_cny" || k == "oos_hike_price_cny") && f < 0 {
 					f = 0
 				}
 				sets = append(sets, k+" = ?")
 				args = append(args, f)
 			}
+		}
+	}
+	if v, ok := raw["oos_strategy"]; ok && v != nil {
+		st := strings.TrimSpace(fmt.Sprint(v))
+		switch st {
+		case "", "price_hike", "downshelf", "alert_only":
+			sets = append(sets, "oos_strategy = ?")
+			args = append(args, st)
+		default:
+			writeError(w, http.StatusBadRequest, "oos_strategy 必须为 price_hike / downshelf / alert_only 或空")
+			return
 		}
 	}
 	if v, ok := raw["max_cost_cny"]; ok {
@@ -481,6 +517,63 @@ func (s *Server) loadProductRow(ctx context.Context, id int64) (*db.Product, err
 	return &p, nil
 }
 
+func renderProductDryRunPreview(prod *db.Product, sampleVal string, amountCNY float64) string {
+	if prod == nil {
+		return sampleVal
+	}
+	if amountCNY <= 0 {
+		amountCNY = prod.DefaultPriceCNY
+	}
+	previewOrder := &db.Order{
+		OrderNo:   "DRYRUN-ORDER-001",
+		BuyerID:   "dryrun-buyer",
+		ItemID:    prod.SKUCode,
+		ItemTitle: prod.Name,
+		Amount:    amountCNY,
+		Quantity:  1,
+	}
+	var items []string
+	if strings.TrimSpace(sampleVal) != "" {
+		items = []string{sampleVal}
+	}
+	return fulfillment.RenderMultiDeliveryTemplate(prod.DeliveryTemplate, items, previewOrder, prod, "")
+}
+
+func (s *Server) runTestProductWebhook(w http.ResponseWriter, r *http.Request, prod *db.Product, amountCNY float64) {
+	if amountCNY <= 0 {
+		amountCNY = prod.DefaultPriceCNY
+	}
+	res, err := suppliers.CallWebhookSupplier(r.Context(), prod, suppliers.WebhookRequest{
+		OrderNo:   "dryrun-test-order",
+		AccountID: "dryrun",
+		BuyerID:   "dryrun-buyer",
+		ItemID:    prod.SKUCode,
+		Quantity:  1,
+		AmountCNY: amountCNY,
+		DryRun:    true,
+	}, s.SupplierOpts...)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      false,
+			"mode":    "webhook",
+			"dry_run": true,
+			"spent":   false,
+			"error":   err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"mode":           "webhook",
+		"dry_run":        true,
+		"spent":          false,
+		"status_code":    res.StatusCode,
+		"cost_cny":       res.CostCNY,
+		"sample_content": renderProductDryRunPreview(prod, res.Content, amountCNY),
+		"message":        "Webhook 试运行通过（未扣款）",
+	})
+}
+
 func (s *Server) handleTestProductWebhook(w http.ResponseWriter, r *http.Request) {
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
@@ -492,29 +585,7 @@ func (s *Server) handleTestProductWebhook(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, "商品不存在")
 		return
 	}
-	res, err := suppliers.CallWebhookSupplier(r.Context(), prod, suppliers.WebhookRequest{
-		OrderNo:   "dryrun-test-order",
-		AccountID: "dryrun",
-		BuyerID:   "dryrun-buyer",
-		ItemID:    prod.SKUCode,
-		Quantity:  1,
-		AmountCNY: prod.DefaultPriceCNY,
-		DryRun:    true,
-	}, s.SupplierOpts...)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      false,
-			"dry_run": true,
-			"error":   err.Error(),
-		})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"dry_run":        true,
-		"status_code":    res.StatusCode,
-		"sample_content": res.Content,
-	})
+	s.runTestProductWebhook(w, r, prod, prod.DefaultPriceCNY)
 }
 
 func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Request) {
@@ -545,36 +616,64 @@ func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Reques
 			sup, _ = s.loadSupplierRow(r.Context(), *prod.SupplierID)
 		}
 		res := suppliers.DryRunDelivery(r.Context(), sup, prod, amount, s.SupplierOpts...)
+		if res != nil && res.OK {
+			res.SampleContent = renderProductDryRunPreview(prod, "[模拟上游返回的卡密/账号凭证]", amount)
+		}
 		writeJSON(w, http.StatusOK, res)
 	case "webhook":
-		s.handleTestProductWebhook(w, r)
+		s.runTestProductWebhook(w, r, prod, amount)
 	case "stock":
 		nowStr := db.FormatUTCTime(db.NowUTC())
-		var avail, expired int
-		_ = s.Store.Reader().QueryRowContext(r.Context(), `
+		var avail, locked, expired int
+		if qErr := s.Store.Reader().QueryRowContext(r.Context(), `
 			SELECT
-				COALESCE(SUM(CASE WHEN consumed_at IS NULL AND `+db.StockUnexpiredCond+` THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN consumed_at IS NULL AND `+db.StockExpiredCond+` THEN 1 ELSE 0 END), 0)
+				COALESCE(SUM(CASE WHEN COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available' AND consumed_at IS NULL AND `+db.StockUnexpiredCond+` THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status = 'locked' AND consumed_at IS NULL THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN consumed_at IS NULL AND COALESCE(status, 'available') NOT IN ('locked', 'consumed') AND (status = 'expired' OR (`+db.StockExpiredCond+`)) THEN 1 ELSE 0 END), 0)
 			FROM inventory_items
 			WHERE product_id = ?
-		`, nowStr, nowStr, prod.ID).Scan(&avail, &expired)
+		`, nowStr, nowStr, prod.ID).Scan(&avail, &locked, &expired); qErr != nil {
+			slog.Warn("query dry-run stock counts failed", "product_id", prod.ID, "err", qErr)
+		}
+		var nextMasked string
+		var rawNext string
+		if avail > 0 {
+			if err := s.Store.Reader().QueryRowContext(r.Context(), `
+				SELECT content FROM inventory_items
+				WHERE product_id = ?
+				  AND COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available'
+				  AND consumed_at IS NULL
+				  AND `+db.StockUnexpiredCond+`
+				ORDER BY id ASC LIMIT 1
+			`, prod.ID, nowStr).Scan(&rawNext); err == nil && strings.TrimSpace(rawNext) != "" {
+				nextMasked = maskCardContent(rawNext)
+			}
+		}
+		sampleMsg := ""
+		if nextMasked != "" {
+			sampleMsg = renderProductDryRunPreview(prod, nextMasked, amount)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        avail > 0,
-			"mode":      "stock",
-			"dry_run":   true,
-			"spent":     false,
-			"available": avail,
-			"expired":   expired,
-			"message":   fmt.Sprintf("本地库存试运行：当前可用卡密 %d 条（已过期 %d 条，未消耗）", avail, expired),
+			"ok":             avail > 0,
+			"mode":           "stock",
+			"dry_run":        true,
+			"spent":          false,
+			"available":      avail,
+			"locked":         locked,
+			"expired":        expired,
+			"sample_content": sampleMsg,
+			"message":        fmt.Sprintf("本地库存试运行：当前可用卡密 %d 条（锁定 %d 条，已过期 %d 条，未消耗）", avail, locked, expired),
 		})
 	default:
+		preview := renderProductDryRunPreview(prod, "", amount)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      strings.TrimSpace(prod.DeliveryTemplate) != "",
-			"mode":    "text",
-			"dry_run": true,
-			"spent":   false,
-			"preview": prod.DeliveryTemplate,
-			"message": "固定话术模式预览成功",
+			"ok":             strings.TrimSpace(prod.DeliveryTemplate) != "",
+			"mode":           "text",
+			"dry_run":        true,
+			"spent":          false,
+			"preview":        preview,
+			"sample_content": preview,
+			"message":        "固定话术模式预览成功",
 		})
 	}
 }

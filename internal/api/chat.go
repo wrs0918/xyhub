@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -51,7 +53,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	args = append(args, limit)
 
-	rows, err := s.Store.DB.QueryContext(ctx, `
+	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT id, account_id, conversation_id, sender_id, content, direction, handled, created_at,
 		       COALESCE(msg_type, 'text'), COALESCE(payload_json, '{}'), COALESCE(source, '')
 		FROM messages
@@ -136,6 +138,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		Direction:  "out",
 		Content:    body.Content,
 		Type:       "text",
+		Payload:    map[string]any{"peer_read": false},
 		CreatedAt:  &nowUTC,
 	}, "manual")
 	if strings.TrimSpace(body.ConversationID) != "" {
@@ -158,10 +161,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) ensureAICSSchema(ctx context.Context) {
 	if s != nil && s.Store != nil && s.Store.DB != nil {
-		var dummy sql.NullString
-		if err := s.Store.Reader().QueryRowContext(ctx, `SELECT ai_paused_until FROM chat_conversations LIMIT 1`).Scan(&dummy); err != nil && strings.Contains(err.Error(), "no such column") {
-			_ = db.EnsureAICSMigrations(ctx, s.Store.DB)
-		}
+		_ = db.EnsureAICSMigrations(ctx, s.Store.DB)
 	}
 }
 
@@ -174,11 +174,12 @@ func (s *Server) lookupConversation(ctx context.Context, ref string) (map[string
 		       unread_count, message_count, order_no, history_complete, last_read_at, ai_paused_until
 		FROM chat_conversations
 	`
+	rdb := s.Store.Reader()
 	var row *sql.Row
 	if idNum, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		row = s.Store.DB.QueryRowContext(ctx, query+` WHERE id = ?`, idNum)
+		row = rdb.QueryRowContext(ctx, query+` WHERE id = ?`, idNum)
 	} else {
-		row = s.Store.DB.QueryRowContext(ctx, query+` WHERE conversation_id = ? ORDER BY id ASC LIMIT 1`, raw)
+		row = rdb.QueryRowContext(ctx, query+` WHERE conversation_id = ? ORDER BY id ASC LIMIT 1`, raw)
 	}
 	var (
 		id, accID           int64
@@ -273,11 +274,12 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	}
 
 	where := strings.Join(conds, " AND ")
+	rdb := s.Store.Reader()
 	var total, unreadTotal int
-	_ = s.Store.DB.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(unread_count), 0) FROM chat_conversations WHERE "+where, args...).Scan(&total, &unreadTotal)
+	_ = rdb.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(unread_count), 0) FROM chat_conversations WHERE "+where, args...).Scan(&total, &unreadTotal)
 
 	qArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := s.Store.DB.QueryContext(ctx, `
+	rows, err := rdb.QueryContext(ctx, `
 		SELECT id, account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar,
 		       item_id, item_title, item_image, last_message, last_message_at, last_message_direction,
 		       unread_count, message_count, order_no, history_complete, last_read_at, ai_paused_until
@@ -362,7 +364,7 @@ func (s *Server) handleChatSummary(w http.ResponseWriter, r *http.Request) {
 		args = append(args, *accID)
 	}
 	var total, unreadConvs, unreadTotal int
-	_ = s.Store.DB.QueryRowContext(ctx, `
+	_ = s.Store.Reader().QueryRowContext(ctx, `
 		SELECT COUNT(*),
 		       COALESCE(SUM(CASE WHEN unread_count > 0 THEN 1 ELSE 0 END), 0),
 		       COALESCE(SUM(unread_count), 0)
@@ -392,7 +394,7 @@ func (s *Server) lazySyncConversationMessages(ctx context.Context, accID int64, 
 	}
 	if s.ConnMgr != nil {
 		var acctID, cookie string
-		_ = s.Store.DB.QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accID).Scan(&acctID, &cookie)
+		_ = s.Store.Reader().QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accID).Scan(&acctID, &cookie)
 		myUID := strings.TrimSpace(xianyu.ExtractAccountID(cookie))
 		if myUID == "" {
 			myUID = strings.TrimSpace(acctID)
@@ -479,7 +481,7 @@ func (s *Server) handleOpenConversation(w http.ResponseWriter, r *http.Request) 
 		found      bool
 	)
 	lookupBy := func(where string, arg any) bool {
-		err := s.Store.DB.QueryRowContext(ctx, `
+		err := s.Store.Reader().QueryRowContext(ctx, `
 			SELECT id, conversation_id, buyer_id, buyer_nick, message_count
 			FROM chat_conversations
 			WHERE account_id = ? AND `+where+`
@@ -602,8 +604,8 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 	if beforeID == nil {
 		forceSync := strings.TrimSpace(r.URL.Query().Get("sync")) == "1"
 		var localCount, staleAudioCount int
-		_ = s.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?`, accID, convID).Scan(&localCount)
-		_ = s.Store.DB.QueryRowContext(ctx, `
+		_ = s.Store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?`, accID, convID).Scan(&localCount)
+		_ = s.Store.Reader().QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM messages
 			WHERE account_id = ? AND conversation_id = ?
 			  AND (
@@ -611,7 +613,38 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 			    OR (msg_type = 'audio' AND TRIM(COALESCE(payload_json, '')) IN ('', '{}'))
 			  )
 		`, accID, convID).Scan(&staleAudioCount)
-		if forceSync || localCount == 0 || staleAudioCount > 0 {
+
+		needStateHydrate := false
+		if !forceSync && localCount > 0 && staleAudioCount == 0 && s.ConnMgr != nil {
+			var latestOutPayload string
+			if qErr := s.Store.Reader().QueryRowContext(ctx, `
+				SELECT COALESCE(payload_json, '{}')
+				FROM messages
+				WHERE account_id = ? AND conversation_id = ? AND direction = 'out'
+				ORDER BY created_at DESC, id DESC LIMIT 1
+			`, accID, convID).Scan(&latestOutPayload); qErr == nil && !strings.Contains(latestOutPayload, `"peer_read"`) {
+				needStateHydrate = true
+			}
+			if !needStateHydrate {
+				if lm, _ := convDTO["last_message"].(string); strings.TrimSpace(lm) == "[撤回了一条消息]" {
+					var latestPayload, latestType string
+					if qErr := s.Store.Reader().QueryRowContext(ctx, `
+						SELECT COALESCE(payload_json, '{}'), COALESCE(msg_type, '')
+						FROM messages
+						WHERE account_id = ? AND conversation_id = ?
+						ORDER BY created_at DESC, id DESC LIMIT 1
+					`, accID, convID).Scan(&latestPayload, &latestType); qErr == nil && latestType != "withdraw" && !strings.Contains(latestPayload, `"recalled":true`) {
+						needStateHydrate = true
+					}
+				}
+			}
+			if needStateHydrate && !s.allowAutoLazyChatSync(accID, convID, 25*time.Second) {
+				needStateHydrate = false
+			}
+		}
+
+		if forceSync || localCount == 0 || staleAudioCount > 0 || needStateHydrate {
+			s.markAutoLazyChatSync(accID, convID)
 			s.lazySyncConversationMessages(ctx, accID, convID, buyerID, "")
 			if updatedDTO, _, _, _, _, lErr := s.lookupConversation(ctx, strconv.FormatInt(convDBID, 10)); lErr == nil {
 				convDTO = updatedDTO
@@ -621,7 +654,7 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 
 	var beforeCreatedAt string
 	if beforeID != nil {
-		_ = s.Store.DB.QueryRowContext(ctx, `
+		_ = s.Store.Reader().QueryRowContext(ctx, `
 			SELECT created_at FROM messages WHERE id = ? AND account_id = ? AND conversation_id = ?
 		`, *beforeID, accID, convID).Scan(&beforeCreatedAt)
 	}
@@ -640,7 +673,7 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 		}
 		args = append(args, limit+1)
 
-		rows, qErr := s.Store.DB.QueryContext(ctx, `
+		rows, qErr := s.Store.Reader().QueryContext(ctx, `
 			SELECT id, account_id, conversation_id, sender_id, sender_nick, direction, content, msg_type,
 			       COALESCE(payload_json, '{}'), COALESCE(source, ''), created_at
 			FROM messages
@@ -672,7 +705,11 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 						}
 					}
 				}
-				out = append(out, map[string]any{
+				recalled, _ := payload["recalled"].(bool)
+				if msgType == "withdraw" {
+					recalled = true
+				}
+				dto := map[string]any{
 					"id":              id,
 					"account_id":      aID,
 					"conversation_id": cID,
@@ -683,9 +720,14 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 					"content":         content,
 					"msg_type":        msgType,
 					"payload":         payload,
+					"recalled":        recalled,
 					"auto":            source == "auto",
 					"created_at":      createdAt,
-				})
+				}
+				if pr, ok := payload["peer_read"].(bool); ok {
+					dto["peer_read"] = pr
+				}
+				out = append(out, dto)
 			}
 		}
 		return out, nil
@@ -702,7 +744,7 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 		if parsedTime, pErr := db.ParseUTCTime(beforeCreatedAt); pErr == nil {
 			cursorMs := parsedTime.UTC().UnixMilli()
 			var acctID, cookie string
-			_ = s.Store.DB.QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accID).Scan(&acctID, &cookie)
+			_ = s.Store.Reader().QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accID).Scan(&acctID, &cookie)
 			myUID := strings.TrimSpace(xianyu.ExtractAccountID(cookie))
 			if myUID == "" {
 				myUID = strings.TrimSpace(acctID)
@@ -775,16 +817,177 @@ func (s *Server) handleListConversationMessages(w http.ResponseWriter, r *http.R
 	})
 }
 
+func (s *Server) allowAutoLazyChatSync(accID int64, convID string, cooldown time.Duration) bool {
+	if s == nil {
+		return false
+	}
+	key := fmt.Sprintf("%d:%s", accID, strings.TrimSpace(convID))
+	s.lazyChatMu.Lock()
+	defer s.lazyChatMu.Unlock()
+	if s.lastLazyChatSync == nil {
+		s.lastLazyChatSync = make(map[string]time.Time)
+	}
+	if last, ok := s.lastLazyChatSync[key]; ok && time.Since(last) < cooldown {
+		return false
+	}
+	return true
+}
+
+func (s *Server) markAutoLazyChatSync(accID int64, convID string) {
+	if s == nil {
+		return
+	}
+	key := fmt.Sprintf("%d:%s", accID, strings.TrimSpace(convID))
+	s.lazyChatMu.Lock()
+	if s.lastLazyChatSync == nil {
+		s.lastLazyChatSync = make(map[string]time.Time)
+	}
+	s.lastLazyChatSync[key] = time.Now()
+	s.lazyChatMu.Unlock()
+}
+
 func (s *Server) handleMarkConversationRead(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	_, convDBID, _, _, _, err := s.lookupConversation(ctx, chi.URLParam(r, "id"))
+	_, convDBID, accID, convID, _, err := s.lookupConversation(ctx, chi.URLParam(r, "id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "会话不存在")
 		return
 	}
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	_, _ = s.Store.DB.ExecContext(ctx, `UPDATE chat_conversations SET unread_count = 0, last_read_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, convDBID)
+
+	if s.ConnMgr != nil && accID > 0 && strings.TrimSpace(convID) != "" {
+		reader := s.Store.Reader()
+		var lastExtID string
+		if lRows, lErr := reader.QueryContext(ctx, `
+			SELECT external_id FROM messages
+			WHERE account_id = ? AND conversation_id = ?
+			ORDER BY created_at DESC, id DESC LIMIT 10
+		`, accID, convID); lErr == nil {
+			for lRows.Next() {
+				var ext string
+				if lRows.Scan(&ext) == nil && strings.TrimSpace(ext) != "" && !xianyu.IsSyntheticExternalID(ext) {
+					lastExtID = strings.TrimSpace(ext)
+					break
+				}
+			}
+			_ = lRows.Close()
+		}
+		var unreadInIDs []string
+		if inRows, inErr := reader.QueryContext(ctx, `
+			SELECT external_id FROM messages
+			WHERE account_id = ? AND conversation_id = ? AND direction = 'in'
+			  AND COALESCE(payload_json, '{}') NOT LIKE '%"self_read":true%'
+			ORDER BY created_at DESC, id DESC LIMIT 20
+		`, accID, convID); inErr == nil {
+			for inRows.Next() {
+				var ext string
+				if inRows.Scan(&ext) == nil && strings.TrimSpace(ext) != "" && !xianyu.IsSyntheticExternalID(ext) {
+					unreadInIDs = append(unreadInIDs, strings.TrimSpace(ext))
+				}
+			}
+			_ = inRows.Close()
+		}
+		if lastExtID != "" || len(unreadInIDs) > 0 {
+			go func(aID int64, cID, lastID string, inIDs []string) {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				s.ConnMgr.TryMarkReadActive(bgCtx, aID, cID, lastID, inIDs)
+			}(accID, convID, lastExtID, unreadInIDs)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRecallChatMessage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	msgID, err := parsePathInt64(r, "id")
+	if err != nil || msgID <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的消息 ID")
+		return
+	}
+	var (
+		accID                                  int64
+		convID, extID, dir, content, msgType   string
+		payloadJSON, createdAtRaw              string
+	)
+	if qErr := s.Store.Reader().QueryRowContext(ctx, `
+		SELECT account_id, conversation_id, COALESCE(external_id, ''), COALESCE(direction, ''),
+		       COALESCE(content, ''), COALESCE(msg_type, ''), COALESCE(payload_json, '{}'), COALESCE(created_at, '')
+		FROM messages WHERE id = ?
+	`, msgID).Scan(&accID, &convID, &extID, &dir, &content, &msgType, &payloadJSON, &createdAtRaw); qErr != nil {
+		writeError(w, http.StatusNotFound, "消息不存在")
+		return
+	}
+	if dir != "out" {
+		writeError(w, http.StatusBadRequest, "仅支持撤回自己发送的消息")
+		return
+	}
+	payload := parsePayloadJSON(payloadJSON)
+	if already, _ := payload["recalled"].(bool); already || msgType == "withdraw" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recalled": true, "message": "消息已撤回"})
+		return
+	}
+	if parsedAt, pErr := db.ParseUTCTime(createdAtRaw); pErr == nil {
+		if time.Since(parsedAt) > 125*time.Second {
+			writeError(w, http.StatusBadRequest, "发送超过 2 分钟的消息闲鱼不支持撤回")
+			return
+		}
+	}
+	if s.ConnMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "IM 连接管理器未启动")
+		return
+	}
+
+	resolvePlatformID := func(eID string, p map[string]any) string {
+		eID = strings.TrimSpace(eID)
+		if eID != "" && !xianyu.IsSyntheticExternalID(eID) {
+			return eID
+		}
+		if srv, ok := p["server_msg_id"].(string); ok && strings.TrimSpace(srv) != "" && !xianyu.IsSyntheticExternalID(srv) {
+			return strings.TrimSpace(srv)
+		}
+		return ""
+	}
+	platformMsgID := resolvePlatformID(extID, payload)
+	if platformMsgID == "" && convID != "" {
+		s.lazySyncConversationMessages(ctx, accID, convID, "", "")
+		if s.Store.Reader().QueryRowContext(ctx, `SELECT COALESCE(external_id, ''), COALESCE(payload_json, '{}') FROM messages WHERE id = ?`, msgID).Scan(&extID, &payloadJSON) == nil {
+			payload = parsePayloadJSON(payloadJSON)
+			platformMsgID = resolvePlatformID(extID, payload)
+		}
+	}
+	if platformMsgID == "" {
+		writeError(w, http.StatusBadRequest, "未获取到平台消息 ID，请稍后刷新重试")
+		return
+	}
+
+	if rErr := s.ConnMgr.RecallMessage(ctx, accID, convID, platformMsgID, content); rErr != nil {
+		writeError(w, http.StatusBadGateway, rErr.Error())
+		return
+	}
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	payload["recalled"] = true
+	payload["recalled_at"] = nowStr
+	if b, mErr := json.Marshal(payload); mErr == nil && len(b) > 0 {
+		_, _ = s.Store.DB.ExecContext(ctx, `UPDATE messages SET payload_json = ? WHERE id = ?`, string(b), msgID)
+	}
+	if convID != "" {
+		var latestID int64
+		_ = s.Store.Reader().QueryRowContext(ctx, `
+			SELECT id FROM messages WHERE account_id = ? AND conversation_id = ?
+			ORDER BY created_at DESC, id DESC LIMIT 1
+		`, accID, convID).Scan(&latestID)
+		if latestID == msgID {
+			_, _ = s.Store.DB.ExecContext(ctx, `
+				UPDATE chat_conversations SET last_message = '[撤回了一条消息]', updated_at = ?
+				WHERE account_id = ? AND conversation_id = ?
+			`, nowStr, accID, convID)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recalled": true, "message": "消息已撤回"})
 }
 
 func (s *Server) handleMarkAllConversationsRead(w http.ResponseWriter, r *http.Request) {
@@ -834,6 +1037,7 @@ func (s *Server) handleReplyConversation(w http.ResponseWriter, r *http.Request)
 		Direction:  "out",
 		Content:    body.Content,
 		Type:       "text",
+		Payload:    map[string]any{"peer_read": false},
 		CreatedAt:  &nowUTC,
 	}, "manual")
 	_, _ = s.Store.DB.ExecContext(ctx, `
@@ -1080,6 +1284,19 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 	if s == nil || s.Store == nil || s.Store.DB == nil {
 		return
 	}
+
+	// 0. Apply non-message live state events (40103 peer_read, 40104 recall, 40004/40102 self_read).
+	if stateEvents := xianyu.ExtractWSStateEvents(frame); len(stateEvents) > 0 {
+		var acctID, ck string
+		_ = s.Store.Reader().QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accountDBID).Scan(&acctID, &ck)
+		myUID := strings.TrimSpace(acctID)
+		if myUID == "" {
+			myUID = xianyu.ExtractAccountID(ck)
+		}
+		xianyu.ApplyWSStateEvents(ctx, s.Store, accountDBID, myUID, stateEvents)
+		s.invalidateReadCache()
+	}
+
 	ev := xianyu.ExtractChatEvent(frame)
 	if ev == nil || strings.TrimSpace(ev.ConversationID) == "" {
 		return
@@ -1087,7 +1304,7 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 
 	var acctID, nickname, cookie string
 	var autoReply, autoDelivery bool
-	if err := s.Store.DB.QueryRowContext(ctx, `
+	if err := s.Store.Reader().QueryRowContext(ctx, `
 		SELECT account_id, nickname, cookie, auto_reply, auto_delivery
 		FROM accounts WHERE id = ?
 	`, accountDBID).Scan(&acctID, &nickname, &cookie, &autoReply, &autoDelivery); err != nil {
@@ -1111,7 +1328,7 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 			}
 		}
 		if peerID == "" {
-			_ = s.Store.DB.QueryRowContext(ctx, `
+			_ = s.Store.Reader().QueryRowContext(ctx, `
 				SELECT buyer_id FROM chat_conversations WHERE account_id = ? AND conversation_id = ?
 			`, accountDBID, ev.ConversationID).Scan(&peerID)
 		}
@@ -1144,6 +1361,20 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		senderNick = nickname
 	}
 
+	msgPayload := ev.Payload
+	if direction == "out" && msgType != "withdraw" {
+		cp := make(map[string]any, len(ev.Payload)+1)
+		for k, v := range ev.Payload {
+			cp[k] = v
+		}
+		if ev.HasReadStatus && ev.UnreadCount != nil {
+			cp["peer_read"] = *ev.UnreadCount <= 0
+		} else {
+			cp["peer_read"] = false
+		}
+		msgPayload = cp
+	}
+
 	inserted, _ := xianyu.UpsertChatMessage(ctx, s.Store, accountDBID, xianyu.NormalizedMessage{
 		ExternalID:   extID,
 		CandidateIDs: ev.CandidateIDs,
@@ -1155,7 +1386,7 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		Direction:    direction,
 		Content:      ev.Content,
 		Type:         msgType,
-		Payload:      ev.Payload,
+		Payload:      msgPayload,
 		CreatedAt:    &msgTime,
 	}, "live")
 
@@ -1187,6 +1418,16 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		Unread:               newUnread,
 	})
 	xianyu.BackfillOrderConversationID(ctx, s.Store, accountDBID, ev.ConversationID, ev.OrderID, peerID)
+	s.EmitEvent("chat.message", map[string]any{
+		"account_id":      accountDBID,
+		"conversation_id": ev.ConversationID,
+		"direction":       direction,
+		"msg_type":        msgType,
+		"content":         ev.Content,
+		"sender_id":       ev.SenderID,
+		"buyer_nick":      peerNick,
+		"order_no":        ev.OrderID,
+	})
 	if inserted && direction == "out" {
 		s.ensureAICSSchema(ctx)
 		xianyu.MaybePauseConversationOnManualOut(ctx, s.Store, accountDBID, xianyu.NormalizedMessage{
@@ -1204,14 +1445,17 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 
 	// 1. Order / Paid event -> hydrate order detail and auto-fulfill if eligible.
 	if ev.OrderID != "" || ev.IsPaidEvent {
-		orderNo := ev.OrderID
-		convID := ev.ConversationID
-		buyerID := peerID
-		ck := cookie
+		orderNo := strings.TrimSpace(ev.OrderID)
+		isPaidEvent := ev.IsPaidEvent
+		convID := strings.TrimSpace(ev.ConversationID)
+		buyerID := strings.TrimSpace(peerID)
+		buyerNick := strings.TrimSpace(peerNick)
+		itemID := strings.TrimSpace(ev.ItemID)
+		ck := strings.TrimSpace(cookie)
 		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			if orderNo == "" || strings.TrimSpace(ck) == "" {
+			if ck == "" {
 				return
 			}
 			var mtopOpts *xianyu.MTOPOptions
@@ -1222,33 +1466,159 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 			} else {
 				mtopOpts = &xianyu.MTOPOptions{OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accountDBID)}
 			}
-			det := xianyu.FetchOrderDetail(bgCtx, ck, orderNo, mtopOpts)
-			if det == nil || !det.Success || !det.IsSeller {
+
+			// If a live payment push frame arrived without an embedded order_no, resolve it from
+			// chat_conversations, recent local orders, or MTOP NOT_SHIP list so no paid push is dropped.
+			if orderNo == "" && isPaidEvent {
+				if convID != "" {
+					_ = s.Store.Reader().QueryRowContext(bgCtx, `
+						SELECT COALESCE(order_no, '') FROM chat_conversations
+						WHERE account_id = ? AND conversation_id = ? AND TRIM(COALESCE(order_no, '')) != ''
+						LIMIT 1
+					`, accountDBID, convID).Scan(&orderNo)
+					orderNo = strings.TrimSpace(orderNo)
+				}
+				if orderNo == "" && convID != "" {
+					_ = s.Store.Reader().QueryRowContext(bgCtx, `
+						SELECT order_no FROM orders
+						WHERE account_id = ? AND conversation_id = ?
+						ORDER BY id DESC LIMIT 1
+					`, accountDBID, convID).Scan(&orderNo)
+					orderNo = strings.TrimSpace(orderNo)
+				}
+				if orderNo == "" && buyerID != "" {
+					_ = s.Store.Reader().QueryRowContext(bgCtx, `
+						SELECT order_no FROM orders
+						WHERE account_id = ? AND buyer_id = ?
+						ORDER BY id DESC LIMIT 1
+					`, accountDBID, buyerID).Scan(&orderNo)
+					orderNo = strings.TrimSpace(orderNo)
+				}
+				if orderNo == "" {
+					if soldPage := xianyu.FetchMerchantSoldPage(bgCtx, ck, "NOT_SHIP", 1, 20, nil, mtopOpts); soldPage != nil && soldPage.Success {
+						for _, cand := range soldPage.Orders {
+							if !cand.IsSeller || cand.OrderNo == "" {
+								continue
+							}
+							if (convID != "" && cand.ConversationID == convID) ||
+								(buyerID != "" && cand.BuyerID == buyerID) ||
+								(itemID != "" && cand.ItemID == itemID) {
+								orderNo = cand.OrderNo
+								break
+							}
+						}
+					}
+				}
+			}
+			if orderNo == "" {
 				return
 			}
-			node := det.OrderNode
+
+			det := xianyu.FetchOrderDetail(bgCtx, ck, orderNo, mtopOpts)
+			// Guard against sub-second MTOP eventual-consistency lag immediately after Alipay payment push.
+			if isPaidEvent && (det == nil || !det.Success || (!det.CanShip && !det.IsCompleted)) && bgCtx.Err() == nil {
+				timer := time.NewTimer(700 * time.Millisecond)
+				select {
+				case <-bgCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if retryDet := xianyu.FetchOrderDetail(bgCtx, ck, orderNo, mtopOpts); retryDet != nil && retryDet.Success {
+					det = retryDet
+				}
+			}
+
+			var node xianyu.OrderNode
+			hasNode := false
+			if det != nil && det.Success {
+				if !det.IsSeller {
+					return
+				}
+				node = det.OrderNode
+				hasNode = true
+			} else if batch := xianyu.FetchMerchantSoldPage(bgCtx, ck, "ALL", 1, 1, []string{orderNo}, mtopOpts); batch != nil && batch.Success && len(batch.Orders) > 0 {
+				if !batch.Orders[0].IsSeller {
+					return
+				}
+				node = batch.Orders[0]
+				hasNode = true
+			}
+			if !hasNode {
+				return
+			}
+
 			if node.ConversationID == "" {
 				node.ConversationID = convID
 			}
 			if node.BuyerID == "" {
 				node.BuyerID = buyerID
 			}
+			if node.BuyerNick == "" {
+				node.BuyerNick = buyerNick
+			}
+			if node.ItemID == "" {
+				node.ItemID = itemID
+			}
 			ord, _, err := xianyu.UpsertSyncedOrder(bgCtx, s.Store, accountDBID, node, "ws", false)
 			if err != nil || ord == nil {
 				return
 			}
-			if autoEnabled && autoDelivery && s.FulfillSvc != nil && xianyu.ShouldTriggerAutoFulfill(ord) {
-				if _, fErr := s.FulfillSvc.Fulfill(bgCtx, ord.ID, fulfillment.FulfillOptions{}); fErr != nil {
+			s.EmitEvent("order.updated", map[string]any{
+				"account_id": accountDBID,
+				"order_id":   ord.ID,
+				"order_no":   ord.OrderNo,
+				"status":     ord.Status,
+				"amount":     ord.Amount,
+				"item_title": ord.ItemTitle,
+			})
+
+			curAutoEnabled, _ := s.Store.IsAutomationEnabled(bgCtx, s.Cfg != nil && s.Cfg.AutomationEnabled)
+			var curAutoDelivery = autoDelivery
+			_ = s.Store.Reader().QueryRowContext(bgCtx, `SELECT auto_delivery FROM accounts WHERE id = ?`, accountDBID).Scan(&curAutoDelivery)
+			if curAutoEnabled && curAutoDelivery && s.FulfillSvc != nil && xianyu.ShouldTriggerAutoFulfill(ord) {
+				fulfillCtx, fulfillCancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer fulfillCancel()
+				rec, fErr := s.FulfillSvc.Fulfill(fulfillCtx, ord.ID, fulfillment.FulfillOptions{
+					Actor: "system_ws",
+				})
+				if fErr != nil {
 					log.Printf("[ws] auto-fulfill order %s failed: %v", ord.OrderNo, fErr)
 				}
+				fStatus := "failed"
+				fErrStr := ""
+				if rec != nil && rec.Status != "" {
+					fStatus = rec.Status
+					fErrStr = rec.Error
+				} else if fErr != nil {
+					fErrStr = fErr.Error()
+				}
+				var latestOrderStatus = ord.Status
+				_ = s.Store.Reader().QueryRowContext(fulfillCtx, `SELECT status FROM orders WHERE id = ?`, ord.ID).Scan(&latestOrderStatus)
+				s.EmitEvent("fulfillment.updated", map[string]any{
+					"account_id": accountDBID,
+					"order_id":   ord.ID,
+					"order_no":   ord.OrderNo,
+					"status":     fStatus,
+					"error":      fErrStr,
+				})
+				s.EmitEvent("order.updated", map[string]any{
+					"account_id":         accountDBID,
+					"order_id":           ord.ID,
+					"order_no":           ord.OrderNo,
+					"status":             latestOrderStatus,
+					"fulfillment_status": fStatus,
+				})
 			}
 		}()
 	}
 
 	// 2. Auto-reply pipeline (human takeover pause -> loop guard -> keyword rules -> AI Smart CS + guardrails).
-	if inserted && direction == "in" && !ev.IsPaidEvent && autoEnabled && autoReply && s.ConnMgr != nil {
+	if inserted && direction == "in" && !ev.IsPaidEvent && autoEnabled && autoReply && s.ConnMgr != nil && ctx.Err() == nil {
 		s.ensureAICSSchema(ctx)
-		outcome := xianyu.ProcessIncomingAutoReply(ctx, s.Store, xianyu.IncomingAutoReplyRequest{
+		replyCtx, replyCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer replyCancel()
+		outcome := xianyu.ProcessIncomingAutoReply(replyCtx, s.Store, xianyu.IncomingAutoReplyRequest{
 			AccountDBID:    accountDBID,
 			MyUID:          myUID,
 			SellerNickname: nickname,
@@ -1275,7 +1645,18 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 				}
 			},
 		})
-		_ = outcome
+		if outcome.Replied {
+			s.EmitEvent("chat.message", map[string]any{
+				"account_id":      accountDBID,
+				"conversation_id": ev.ConversationID,
+				"direction":       "out",
+				"msg_type":        "text",
+				"content":         outcome.ReplyText,
+				"sender_id":       myUID,
+				"auto":            true,
+				"source":          outcome.Source,
+			})
+		}
 	}
 }
 

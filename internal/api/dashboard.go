@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
@@ -161,14 +163,16 @@ func (s *Server) computeDashboardPayload() (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	_ = db.EnsureStockOpsMigrations(ctx, s.Store.DB)
 	rdb := s.Store.Reader()
 	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
 
-	// Single consolidated scalar query for accounts, platform_items, drafts, and orders.
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	// Single consolidated scalar query for accounts, platform_items, drafts/cards, and orders.
 	var (
-		accountsTotal, onlineAccounts             int
-		itemsOnline, itemsAuditing, itemsOffline  int
-		drafts, ordersTotal, ordersPending        int
+		accountsTotal, onlineAccounts            int
+		itemsOnline, itemsAuditing, itemsOffline int
+		drafts, ordersTotal, ordersPending       int
 	)
 	_ = rdb.QueryRowContext(ctx, `
 		SELECT
@@ -177,16 +181,16 @@ func (s *Server) computeDashboardPayload() (map[string]any, error) {
 			(SELECT COALESCE(SUM(CASE WHEN status = 'online' THEN 1 ELSE 0 END), 0) FROM platform_items WHERE status != 'deleted'),
 			(SELECT COALESCE(SUM(CASE WHEN status = 'auditing' THEN 1 ELSE 0 END), 0) FROM platform_items WHERE status != 'deleted'),
 			(SELECT COALESCE(SUM(CASE WHEN status = 'offline' THEN 1 ELSE 0 END), 0) FROM platform_items WHERE status != 'deleted'),
-			(SELECT COUNT(*) FROM listings WHERE is_preset = 0 AND status IN ('draft', 'approved')),
+			(SELECT COUNT(*) FROM listings WHERE source_listing_id IS NULL AND (is_preset = 1 OR status IN ('preset', 'draft', 'approved'))),
 			(SELECT COUNT(*) FROM orders),
-			(SELECT COALESCE(SUM(CASE WHEN LOWER(status) IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款') THEN 1 ELSE 0 END), 0) FROM orders)
+			(SELECT COALESCE(SUM(CASE WHEN LOWER(status) IN ('paid', 'pending_ship', 'wait_ship', 'to_ship', 'wait_seller_send', '待发货', '已付款', '买家已付款', '等待卖家发货') THEN 1 ELSE 0 END), 0) FROM orders)
 	`).Scan(
 		&accountsTotal, &onlineAccounts,
 		&itemsOnline, &itemsAuditing, &itemsOffline,
 		&drafts, &ordersTotal, &ordersPending,
 	)
 
-	// Single GROUP BY SQL query for low-stock products (uses partial index ix_inventory_items_avail).
+	// Single GROUP BY SQL query for low-stock products (excludes expired cards!).
 	type lowStockRow struct {
 		ID             int64  `json:"id"`
 		SKUCode        string `json:"sku_code"`
@@ -204,13 +208,15 @@ func (s *Server) computeDashboardPayload() (map[string]any, error) {
 		LEFT JOIN (
 			SELECT product_id, COUNT(*) AS avail
 			FROM inventory_items
-			WHERE consumed_at IS NULL
+			WHERE COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available'
+			  AND consumed_at IS NULL
+			  AND `+db.StockUnexpiredCond+`
 			GROUP BY product_id
 		) inv ON inv.product_id = p.id
 		WHERE p.active = 1 AND LOWER(p.delivery_mode) = 'stock'
 		  AND COALESCE(inv.avail, 0) <= p.low_stock_alert
 		ORDER BY avail ASC, p.id ASC
-	`); err == nil {
+	`, nowStr); err == nil {
 		defer stockRows.Close()
 		for stockRows.Next() {
 			var row lowStockRow
@@ -350,7 +356,9 @@ func (s *Server) handleSyncTouch(w http.ResponseWriter, r *http.Request) {
 		s.runTouchTask(func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
-			_, _ = xianyu.SyncAccountItems(bgCtx, s.Store, s.RiskGuard, accID, "all", 2, nil)
+			if _, err := xianyu.SyncAccountItems(bgCtx, s.Store, s.RiskGuard, accID, "all", 2, nil); err != nil {
+				slog.Warn("touch sync account items failed", "account_id", accID, "err", err)
+			}
 		})
 		s.runTouchTask(func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -360,7 +368,9 @@ func (s *Server) handleSyncTouch(w http.ResponseWriter, r *http.Request) {
 					OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
 				})
 				for _, node := range pageRes.Orders {
-					_, _, _ = xianyu.UpsertSyncedOrder(bgCtx, s.Store, accID, node, "live", false)
+					if _, _, uErr := xianyu.UpsertSyncedOrder(bgCtx, s.Store, accID, node, "live", false); uErr != nil {
+						slog.Warn("touch upsert synced order failed", "account_id", accID, "order_no", node.OrderNo, "err", uErr)
+					}
 				}
 			}
 		})

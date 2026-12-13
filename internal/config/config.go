@@ -25,9 +25,10 @@ type Settings struct {
 	Port              int
 
 	// Optional AI copywriting (OpenAI-compatible)
-	AIBaseURL string
-	AIAPIKey  string
-	AIModel   string
+	AIBaseURL  string
+	AIAPIKey   string
+	AIModel    string
+	AIProxyURL string
 
 	// Optional custom Amap POI key
 	AmapKey string
@@ -140,6 +141,7 @@ func Load(envFiles ...string) *Settings {
 	s.AIBaseURL = getStr("AI_BASE_URL", s.AIBaseURL)
 	s.AIAPIKey = getStr("AI_API_KEY", s.AIAPIKey)
 	s.AIModel = getStr("AI_MODEL", s.AIModel)
+	s.AIProxyURL = getStr("AI_PROXY_URL", s.AIProxyURL)
 	s.AmapKey = getStr("AMAP_KEY", s.AmapKey)
 
 	s.NotifyWeComBotID = getStr("NOTIFY_WECOM_BOT_ID", s.NotifyWeComBotID)

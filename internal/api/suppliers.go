@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/suppliers"
+	"github.com/wrs0918/xyhub/internal/types"
 )
 
 type supplierDTO struct {
@@ -21,9 +23,10 @@ type supplierDTO struct {
 	BaseURL      string         `json:"base_url"`
 	Enabled      bool           `json:"enabled"`
 	HasKey       bool           `json:"has_key"`
-	Config       map[string]any `json:"config"`
-	Capabilities map[string]any `json:"capabilities,omitempty"`
-	LastStatus   string         `json:"last_status"`
+	Config          map[string]any `json:"config"`
+	Capabilities    map[string]any `json:"capabilities,omitempty"`
+	DeliveryProfile map[string]any `json:"delivery_profile,omitempty"`
+	LastStatus      string         `json:"last_status"`
 	LastError    *string        `json:"last_error"`
 	Balance      map[string]any `json:"balance"`
 	ProductCount int            `json:"product_count"`
@@ -120,6 +123,9 @@ func (s *Server) querySuppliers(ctx context.Context, singleID *int64) ([]supplie
 				"catalog":      caps.Catalog,
 				"price_lookup": caps.PriceLookup,
 				"order_lookup": caps.OrderLookup,
+			}
+			if gh, ok := adp.(*suppliers.GenericHTTPAdapter); ok {
+				d.DeliveryProfile = gh.DeliveryProfile()
 			}
 		}
 		out = append(out, d)
@@ -326,6 +332,121 @@ func (s *Server) handleTestSupplier(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, bal)
 }
 
+type catalogItemDTO struct {
+	types.UpstreamProduct
+	SupplierID   int64  `json:"supplier_id,omitempty"`
+	SupplierName string `json:"supplier_name,omitempty"`
+}
+
+func filterCatalogProducts(products []types.UpstreamProduct, q string, limit int, supID int64, supName string) []catalogItemDTO {
+	qLower := strings.ToLower(strings.TrimSpace(q))
+	out := make([]catalogItemDTO, 0, len(products))
+	for _, p := range products {
+		if qLower != "" {
+			if !strings.Contains(strings.ToLower(p.Name), qLower) &&
+				!strings.Contains(strings.ToLower(p.SKU), qLower) &&
+				!strings.Contains(strings.ToLower(p.DeliveryType), qLower) &&
+				!strings.Contains(strings.ToLower(p.Description), qLower) &&
+				!strings.Contains(strings.ToLower(p.Category), qLower) &&
+				!strings.Contains(strings.ToLower(supName), qLower) {
+				continue
+			}
+		}
+		out = append(out, catalogItemDTO{
+			UpstreamProduct: p,
+			SupplierID:      supID,
+			SupplierName:    supName,
+		})
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func (s *Server) handleAllSuppliersCatalog(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	includeDisabled := false
+	if v := parseQueryBoolPtr(r, "include_disabled"); v != nil {
+		includeDisabled = *v
+	}
+	where := "WHERE enabled = 1"
+	if includeDisabled {
+		where = ""
+	}
+	rows, err := s.Store.Reader().QueryContext(ctx, `
+		SELECT id, name, adapter, base_url, api_key, config_json, enabled,
+		       last_status, last_error, last_balance, balance_currency, last_checked_at
+		FROM suppliers `+where+` ORDER BY id ASC
+	`)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var sups []*db.Supplier
+	for rows.Next() {
+		var (
+			sup     db.Supplier
+			lastBal sql.NullFloat64
+			lastChk sql.NullString
+		)
+		if scanErr := rows.Scan(
+			&sup.ID, &sup.Name, &sup.Adapter, &sup.BaseURL, &sup.APIKey, &sup.ConfigJSON, &sup.Enabled,
+			&sup.LastStatus, &sup.LastError, &lastBal, &sup.BalanceCurrency, &lastChk,
+		); scanErr != nil {
+			continue
+		}
+		if lastBal.Valid {
+			v := lastBal.Float64
+			sup.LastBalance = &v
+		}
+		sup.LastCheckedAt, _ = db.ParseNullUTCTime(lastChk)
+		sups = append(sups, &sup)
+	}
+	_ = rows.Close()
+
+	q := r.URL.Query().Get("q")
+	limit := parseQueryInt(r, "limit", 0)
+	allItems := make([]catalogItemDTO, 0)
+	errs := make([]string, 0)
+	catSuppliers := 0
+	totalAll := 0
+
+	for _, sup := range sups {
+		adp, adpErr := suppliers.BuildAdapter(sup, s.SupplierOpts...)
+		if adpErr != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", sup.Name, adpErr))
+			continue
+		}
+		if !adp.Capabilities().Catalog {
+			continue
+		}
+		catSuppliers++
+		prods, listErr := adp.ListProducts(ctx)
+		if listErr != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", sup.Name, listErr))
+			continue
+		}
+		totalAll += len(prods)
+		allItems = append(allItems, filterCatalogProducts(prods, q, 0, sup.ID, sup.Name)...)
+	}
+	if limit > 0 && len(allItems) > limit {
+		allItems = allItems[:limit]
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"supported":      catSuppliers > 0,
+		"items":          allItems,
+		"products":       allItems,
+		"total":          len(allItems),
+		"total_all":      totalAll,
+		"supplier_count": catSuppliers,
+		"errors":         errs,
+		"fetched_at":     db.FormatUTCTime(db.NowUTC()),
+	})
+}
+
 func (s *Server) handleSupplierCatalog(w http.ResponseWriter, r *http.Request) {
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
@@ -342,14 +463,41 @@ func (s *Server) handleSupplierCatalog(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !adp.Capabilities().Catalog {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            false,
+			"supported":     false,
+			"items":         []catalogItemDTO{},
+			"products":      []catalogItemDTO{},
+			"total":         0,
+			"total_all":     0,
+			"supplier_id":   sup.ID,
+			"supplier_name": sup.Name,
+			"error":         "该供货商未配置商品目录接口 (catalog.path)",
+		})
+		return
+	}
 	products, err := adp.ListProducts(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	if products == nil {
+		products = []types.UpstreamProduct{}
+	}
+	q := r.URL.Query().Get("q")
+	limit := parseQueryInt(r, "limit", 0)
+	items := filterCatalogProducts(products, q, limit, sup.ID, sup.Name)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"products": products,
+		"ok":            true,
+		"supported":     true,
+		"items":         items,
+		"products":      items,
+		"total":         len(items),
+		"total_all":     len(products),
+		"supplier_id":   sup.ID,
+		"supplier_name": sup.Name,
+		"fetched_at":    db.FormatUTCTime(db.NowUTC()),
 	})
 }
 
@@ -359,7 +507,18 @@ func (s *Server) handleSupplierProduct(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无效的供货商 ID")
 		return
 	}
-	sku := strings.TrimSpace(chi.URLParam(r, "*"))
+	sku := strings.TrimSpace(r.URL.Query().Get("sku"))
+	if sku == "" {
+		rawSKU := strings.TrimSpace(chi.URLParam(r, "*"))
+		sku = rawSKU
+		// Only unescape when RawPath was preserved (e.g. encoded slashes %2F);
+		// otherwise net/http has already unescaped r.URL.Path once and a second unescape would corrupt literal %XX SKUs.
+		if r.URL.RawPath != "" && rawSKU != "" {
+			if unescaped, uErr := url.PathUnescape(rawSKU); uErr == nil && strings.TrimSpace(unescaped) != "" {
+				sku = strings.TrimSpace(unescaped)
+			}
+		}
+	}
 	if sku == "" {
 		writeError(w, http.StatusBadRequest, "缺少商品 SKU")
 		return
@@ -379,7 +538,20 @@ func (s *Server) handleSupplierProduct(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, prod)
+	resp := struct {
+		*types.UpstreamProduct
+		SupplierID      int64          `json:"supplier_id"`
+		SupplierName    string         `json:"supplier_name"`
+		DeliveryProfile map[string]any `json:"delivery_profile,omitempty"`
+	}{
+		UpstreamProduct: prod,
+		SupplierID:      sup.ID,
+		SupplierName:    sup.Name,
+	}
+	if gh, ok := adp.(*suppliers.GenericHTTPAdapter); ok {
+		resp.DeliveryProfile = gh.DeliveryProfile()
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSupplierOrders(w http.ResponseWriter, r *http.Request) {

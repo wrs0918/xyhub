@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -13,6 +14,42 @@ import (
 )
 
 const DefaultWeComAIBotWSURL = "wss://openws.work.weixin.qq.com"
+
+// wecomWSHeaderFixTransport works around Tencent WeCom Wwebsvr's non-RFC case-sensitive
+// WebSocket handshake check: Go's net/http canonicalizes "Sec-WebSocket-Key" and
+// "Sec-WebSocket-Version" to "Sec-Websocket-*", which Wwebsvr rejects with HTTP 404.
+// Rewriting the Header map keys directly preserves exact casing on the wire.
+type wecomWSHeaderFixTransport struct {
+	base http.RoundTripper
+}
+
+func (t wecomWSHeaderFixTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	for _, pair := range [][2]string{
+		{"Sec-Websocket-Key", "Sec-WebSocket-Key"},
+		{"Sec-Websocket-Version", "Sec-WebSocket-Version"},
+		{"Sec-Websocket-Protocol", "Sec-WebSocket-Protocol"},
+		{"Sec-Websocket-Extensions", "Sec-WebSocket-Extensions"},
+	} {
+		if vals, ok := clone.Header[pair[0]]; ok {
+			delete(clone.Header, pair[0])
+			clone.Header[pair[1]] = vals
+		}
+	}
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(clone)
+}
+
+func wecomDialOptions() *websocket.DialOptions {
+	return &websocket.DialOptions{
+		HTTPClient: &http.Client{
+			Transport: wecomWSHeaderFixTransport{base: http.DefaultTransport},
+		},
+	}
+}
 
 // WeComConfig holds credentials and target chats for the WeCom Smart Bot WebSocket API.
 type WeComConfig struct {
@@ -129,7 +166,7 @@ func SendWeComAIBot(ctx context.Context, cfg WeComConfig, markdown string) (bool
 
 	dialCtx, cancelDial := context.WithTimeout(ctx, timeout)
 	defer cancelDial()
-	conn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	conn, _, err := websocket.Dial(dialCtx, wsURL, wecomDialOptions())
 	if err != nil {
 		return false, security.Redact(fmt.Sprintf("企微智能机器人连接异常: %v", err), secret)
 	}
