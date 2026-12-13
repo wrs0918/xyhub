@@ -798,16 +798,20 @@ export function OrderDrawer({
   const [savedCostCny, setSavedCostCny] = useState<number | null>(null)
 
   useEffect(() => {
-    setSavedCostCny(order?.cost_cny ?? null)
-    setCostInput(order?.cost_cny != null && order.cost_cny > 0 ? String(order.cost_cny) : '')
-    setCostCurrency(order?.cost_cny != null && order.cost_cny > 0 ? 'CNY' : 'USD')
-    setUpstreamOrderIdInput(order?.upstream_order_id ?? '')
+    setDryRunResult(null)
     setShowAdvancedOps(false)
     setShowTechDetails(false)
     setShowDiagRaw(false)
     setForceConfirmOpen(false)
     setPreviewRevealed(false)
     setExpandedLogIds({})
+  }, [order?.id])
+
+  useEffect(() => {
+    setSavedCostCny(order?.cost_cny ?? null)
+    setCostInput(order?.cost_cny != null && order.cost_cny > 0 ? String(order.cost_cny) : '')
+    setCostCurrency(order?.cost_cny != null && order.cost_cny > 0 ? 'CNY' : 'USD')
+    setUpstreamOrderIdInput(order?.upstream_order_id ?? '')
   }, [order?.id, order?.cost_cny, order?.upstream_order_id])
 
   const orderLogsQuery = useQuery({
