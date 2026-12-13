@@ -41,10 +41,13 @@ const (
 
 // BrowserKeeperConfig configures the persistent Chromium session keeper.
 type BrowserKeeperConfig struct {
-	ProfileRoot string
-	BrowserBin  string
-	IdleTimeout time.Duration
+	ProfileRoot   string
+	BrowserBin    string
+	IdleTimeout   time.Duration
+	MaxConcurrent int
 }
+
+const defaultBrowserMaxConcurrent = 2
 
 // BrowserKeeperStatus reports runtime availability and profile inventory.
 type BrowserKeeperStatus struct {
@@ -149,9 +152,11 @@ type BrowserKeeper struct {
 	browserBin  string
 	available   bool
 	initErr     string
-	idleTimeout time.Duration
-	refreshWait time.Duration
-	actionDelay time.Duration
+	idleTimeout   time.Duration
+	refreshWait   time.Duration
+	actionDelay   time.Duration
+	maxConcurrent int
+	sem           chan struct{}
 
 	// launchFn can be overridden in unit tests to connect to a mock CDP WebSocket server.
 	launchFn func(ctx context.Context, accountDBID int64, profileDir string) (*browserProcess, error)
@@ -195,20 +200,37 @@ func NewBrowserKeeper(cfg BrowserKeeperConfig) *BrowserKeeper {
 		idleTimeout = defaultBrowserIdleTimeout
 	}
 
+	maxConcurrent := cfg.MaxConcurrent
+	if maxConcurrent <= 0 {
+		if raw := strings.TrimSpace(os.Getenv("BROWSER_MAX_CONCURRENT")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				maxConcurrent = n
+			}
+		}
+	}
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultBrowserMaxConcurrent
+	}
+	if maxConcurrent > 16 {
+		maxConcurrent = 16
+	}
+
 	bin, ok, errMsg := discoverBrowserBinary(cfg.BrowserBin)
 
 	bk := &BrowserKeeper{
-		profileRoot:  profileRoot,
-		browserBin:   bin,
-		available:    ok,
-		initErr:      errMsg,
-		idleTimeout:  idleTimeout,
-		refreshWait:  defaultBrowserRefreshWait,
-		actionDelay:  180 * time.Millisecond,
-		accountLocks: make(map[int64]*sync.Mutex),
-		sessions:     make(map[int64]*interactiveSession),
-		reaperStop:   make(chan struct{}),
-		reaperDone:   make(chan struct{}),
+		profileRoot:   profileRoot,
+		browserBin:    bin,
+		available:     ok,
+		initErr:       errMsg,
+		idleTimeout:   idleTimeout,
+		refreshWait:   defaultBrowserRefreshWait,
+		actionDelay:   180 * time.Millisecond,
+		maxConcurrent: maxConcurrent,
+		sem:           make(chan struct{}, maxConcurrent),
+		accountLocks:  make(map[int64]*sync.Mutex),
+		sessions:      make(map[int64]*interactiveSession),
+		reaperStop:    make(chan struct{}),
+		reaperDone:    make(chan struct{}),
 	}
 	bk.launchFn = bk.launchChromium
 
@@ -521,7 +543,7 @@ func (bk *BrowserKeeper) RefreshAccount(ctx context.Context, store *db.Store, ac
 	}
 	removeStaleProfileLocks(profileDir)
 
-	proc, err := bk.launchFn(ctx, accountDBID, profileDir)
+	proc, err := bk.launchWithSlot(ctx, accountDBID, profileDir)
 	if err != nil {
 		res.Message = "启动托管浏览器失败: " + err.Error()
 		return res
@@ -710,7 +732,7 @@ func (bk *BrowserKeeper) StartInteractive(ctx context.Context, store *db.Store, 
 	}
 	removeStaleProfileLocks(profileDir)
 
-	proc, err := bk.launchFn(ctx, accountDBID, profileDir)
+	proc, err := bk.launchWithSlot(ctx, accountDBID, profileDir)
 	if err != nil {
 		return nil, fmt.Errorf("启动托管浏览器失败: %w", err)
 	}
@@ -1578,12 +1600,53 @@ func (p *browserProcess) isDead() bool {
 	return false
 }
 
+func (bk *BrowserKeeper) acquireBrowserSlot(ctx context.Context) (func(), error) {
+	if bk == nil || bk.sem == nil {
+		return func() {}, nil
+	}
+	select {
+	case bk.sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-bk.sem
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("等待可用浏览器并发槽位超时(上限 %d): %w", bk.maxConcurrent, ctx.Err())
+	}
+}
+
+func (bk *BrowserKeeper) launchWithSlot(ctx context.Context, accountDBID int64, profileDir string) (*browserProcess, error) {
+	release, err := bk.acquireBrowserSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	proc, err := bk.launchFn(ctx, accountDBID, profileDir)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	if proc == nil {
+		release()
+		return nil, errors.New("browser launcher returned nil process")
+	}
+	prevClose := proc.closeFn
+	proc.closeFn = func() {
+		if prevClose != nil {
+			prevClose()
+		}
+		release()
+	}
+	return proc, nil
+}
+
 func (p *browserProcess) close() {
 	if p == nil || !p.closed.CompareAndSwap(false, true) {
 		return
 	}
 	if p.closeFn != nil {
-		p.closeFn()
+		defer p.closeFn()
 	}
 
 	// Ask Chromium to exit gracefully first so its SQLite Cookies DB flushes to user-data-dir.
@@ -1601,6 +1664,15 @@ func (p *browserProcess) close() {
 	}
 
 	pid := p.cmd.Process.Pid
+	hasPgid := p.cmd.SysProcAttr != nil && p.cmd.SysProcAttr.Setpgid
+	if hasPgid && pid > 0 {
+		defer func() {
+			// Non-blocking fallback cleanup of the entire process group (-pid) to catch
+			// any orphaned renderer/zygote children even after the main process exits.
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}()
+	}
+
 	if p.waitWithTimeout(1500 * time.Millisecond) {
 		return
 	}
