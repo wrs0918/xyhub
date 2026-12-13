@@ -275,11 +275,14 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 				probe.OK = false
 				probe.AlertReason = "max_cost_breached"
 				probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游成本 ¥%.2f 超过成本上限 ¥%.2f", prod.Name, prod.SKUCode, *up.PriceCNY, *prod.MaxCostCNY)
-			case up.PriceCNY != nil && prod.MarginGuard && prod.DefaultPriceCNY > 0 && *up.PriceCNY > prod.DefaultPriceCNY-prod.MinProfitCNY+1e-9:
-				probe.OK = false
-				probe.AlertReason = "min_profit_breached"
-				probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游成本 ¥%.2f 击穿毛利底线（售价 ¥%.2f，最低毛利 ¥%.2f）",
-					prod.Name, prod.SKUCode, *up.PriceCNY, prod.DefaultPriceCNY, prod.MinProfitCNY)
+			case up.PriceCNY != nil && prod.MarginGuard:
+				effPrice := w.effectiveSellPrice(ctx, prod.ID, prod.DefaultPriceCNY)
+				if effPrice > 0 && *up.PriceCNY > effPrice-prod.MinProfitCNY+1e-9 {
+					probe.OK = false
+					probe.AlertReason = "min_profit_breached"
+					probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游成本 ¥%.2f 击穿毛利底线（售价 ¥%.2f，最低毛利 ¥%.2f）",
+						prod.Name, prod.SKUCode, *up.PriceCNY, effPrice, prod.MinProfitCNY)
+				}
 			}
 		}
 
@@ -612,6 +615,21 @@ func (w *Watchdog) loadSupplier(ctx context.Context, id int64) (*db.Supplier, er
 		return nil, err
 	}
 	return &s, nil
+}
+
+// effectiveSellPrice returns the lowest active Xianyu listing price bound to prodID
+// (using pre_oos_price_cny for OOS-protected listings), falling back to fallback when none exist.
+func (w *Watchdog) effectiveSellPrice(ctx context.Context, prodID int64, fallback float64) float64 {
+	var minPrice sql.NullFloat64
+	err := w.Store.Reader().QueryRowContext(ctx, `
+		SELECT MIN(CASE WHEN COALESCE(oos_protected, 0) = 1 AND COALESCE(pre_oos_price_cny, 0) > 0 THEN pre_oos_price_cny ELSE price_cny END)
+		FROM platform_items
+		WHERE product_id = ? AND LOWER(status) = 'online' AND price_cny > 0
+	`, prodID).Scan(&minPrice)
+	if err == nil && minPrice.Valid && minPrice.Float64 > 0 {
+		return minPrice.Float64
+	}
+	return fallback
 }
 
 func (w *Watchdog) loadOnlineBoundItems(ctx context.Context, productID int64) ([]db.PlatformItem, error) {

@@ -433,6 +433,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/products/{id}/test-webhook", s.handleTestProductWebhook)
 			priv.Post("/products/{id}/test-delivery", s.handleTestProductDelivery)
 			priv.Post("/products/{id}/listings", s.handleCreateProductListing)
+			priv.Post("/products/{id}/sync-price", s.handleSyncProductPrice)
 			priv.Get("/products/{id}/stock", s.handleListStock)
 			priv.Post("/products/{id}/stock", s.handleBatchImportStock)
 			priv.Delete("/products/{id}/stock", s.handlePurgeStock)

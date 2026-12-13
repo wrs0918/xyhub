@@ -282,10 +282,14 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-        <span>
-          系统每 {Math.max(1, Math.round((watchdogStatusQuery.data?.interval_sec ?? 300) / 60))} 分钟自动同步上游库存与成本
-        </span>
+      <div className="space-y-1 text-xs text-muted-foreground">
+        <div>
+          发货规则管「拍下后发什么、进价多少、最低赚多少」；闲鱼标价在「商品管理」修改，或编辑规则时勾选同步。
+        </div>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span>
+            系统每 {Math.max(1, Math.round((watchdogStatusQuery.data?.interval_sec ?? 300) / 60))} 分钟自动同步上游库存与成本
+          </span>
         {watchdogStatusQuery.data?.last_run_at && (
           <>
             <span aria-hidden="true">·</span>
@@ -295,6 +299,7 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
             </span>
           </>
         )}
+        </div>
       </div>
 
       {products.length === 0 ? (

@@ -4,7 +4,7 @@ import { CopyableText } from '@/components/common/CopyableText'
 import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
 import { StatusBadge } from '@/components/common/StatusBadge'
 import { apiClient } from '@/lib/api'
-import { computeProfitFloor } from '@/lib/pricing'
+import { computeProfitFloor, effectiveSellPrice } from '@/lib/pricing'
 import { getStockStatusToneMeta } from '@/lib/status-tokens'
 import { cn, formatPrice } from '@/lib/utils'
 import type { DeliveryProduct } from '@/types/index'
@@ -47,7 +47,8 @@ function aiBargainBadge(
   if (floor === null) {
     return { label: 'AI不议价（无进价）', tone: 'neutral' }
   }
-  if (p.default_price_cny > 0 && floor >= p.default_price_cny - 1e-6) {
+  const effPrice = effectiveSellPrice(p)
+  if (effPrice > 0 && floor >= effPrice - 1e-6) {
     return { label: 'AI不让价（保底≥售价）', tone: 'warning' }
   }
   if (bargainOn) {
@@ -93,9 +94,21 @@ export function RulesListView({
                         label={p.active ? '已启用' : '已暂停'}
                         dot={Boolean(p.active)}
                       />
-                      <span className="text-sm font-semibold text-foreground tabular-nums">
-                        {formatPrice(p.default_price_cny)}
-                      </span>
+                      {(p.listing_online_count ?? 0) > 0 && p.listing_min_price_cny ? (
+                        <span className="text-sm font-semibold text-foreground tabular-nums">
+                          {p.listing_max_price_cny &&
+                          Math.abs(p.listing_max_price_cny - p.listing_min_price_cny) > 1e-6
+                            ? `${formatPrice(p.listing_min_price_cny)}–${formatPrice(p.listing_max_price_cny)}`
+                            : formatPrice(p.listing_min_price_cny)}
+                          <span className="ml-1 text-[11px] font-normal text-muted-foreground">
+                            ({p.listing_online_count}个在售)
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="text-xs text-muted-foreground tabular-nums">
+                          未上架 · 默认 {formatPrice(p.default_price_cny)}
+                        </span>
+                      )}
                     </div>
                     <div className="font-medium text-sm leading-snug break-words">{p.name}</div>
                     <div>
@@ -265,7 +278,7 @@ export function RulesListView({
             <TableRow>
               <TableHead>规则名称</TableHead>
               <TableHead>发货模式</TableHead>
-              <TableHead className="text-right">参考售价</TableHead>
+              <TableHead className="text-right">闲鱼标价</TableHead>
               <TableHead>风控与保护</TableHead>
               <TableHead className="text-center">库存状态</TableHead>
               <TableHead className="text-center">状态</TableHead>
@@ -311,8 +324,27 @@ export function RulesListView({
                   <TableCell>
                     <StatusBadge tone="neutral" label={modeMeta.shortLabel} />
                   </TableCell>
-                  <TableCell className="text-right font-medium tabular-nums">
-                    {formatPrice(p.default_price_cny)}
+                  <TableCell className="text-right tabular-nums">
+                    {(p.listing_online_count ?? 0) > 0 && p.listing_min_price_cny ? (
+                      <div className="space-y-0.5">
+                        <div className="font-medium text-foreground">
+                          {p.listing_max_price_cny &&
+                          Math.abs(p.listing_max_price_cny - p.listing_min_price_cny) > 1e-6
+                            ? `${formatPrice(p.listing_min_price_cny)}–${formatPrice(p.listing_max_price_cny)}`
+                            : formatPrice(p.listing_min_price_cny)}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          {p.listing_online_count} 个在售宝贝
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-0.5">
+                        <div className="text-xs text-muted-foreground">未上架</div>
+                        <div className="text-[11px] text-muted-foreground">
+                          默认 {formatPrice(p.default_price_cny)}
+                        </div>
+                      </div>
+                    )}
                   </TableCell>
                   <TableCell>
                     <div className="flex flex-wrap items-center gap-1">

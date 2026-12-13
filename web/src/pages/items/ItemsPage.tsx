@@ -25,6 +25,7 @@ import {
 import { toast } from 'sonner'
 import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
+import { computeProfitFloor } from '@/lib/pricing'
 import { getShelfStatusToneMeta } from '@/lib/status-tokens'
 import {
   cn,
@@ -196,6 +197,12 @@ export function ItemsPage() {
   const productNameMap = useMemo(() => {
     const map = new Map<number, string>()
     products.forEach((p) => map.set(p.id, p.name))
+    return map
+  }, [products])
+
+  const productById = useMemo(() => {
+    const map = new Map<number, (typeof products)[number]>()
+    products.forEach((p) => map.set(p.id, p))
     return map
   }, [products])
 
@@ -760,9 +767,31 @@ export function ItemsPage() {
                             {item.title}
                           </div>
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-sm font-semibold text-foreground tabular-nums">
-                              {formatPrice(item.price_cny)}
-                            </span>
+                            <div className="flex flex-wrap items-baseline gap-2">
+                              <span className="text-sm font-semibold text-foreground tabular-nums">
+                                {formatPrice(item.price_cny)}
+                              </span>
+                              {(() => {
+                                const prod = item.product_id ? productById.get(item.product_id) : undefined
+                                const cost = prod?.upstream_cost_cny
+                                const isOosProtected = Boolean(oosInfo?.oos_protected) || item.price_cny >= 999
+                                if (!prod || !cost || cost <= 0 || isOosProtected) return null
+                                const floor = computeProfitFloor(cost, prod.min_profit_cny)
+                                const profit = Math.round((item.price_cny - cost) * 100) / 100
+                                if (floor !== null && item.price_cny < floor - 1e-6) {
+                                  return (
+                                    <span className="text-[11px] font-medium text-amber-700 dark:text-amber-300 tabular-nums">
+                                      低于保底 {formatPrice(floor)}
+                                    </span>
+                                  )
+                                }
+                                return (
+                                  <span className="text-[11px] text-muted-foreground tabular-nums">
+                                    每单赚 {formatPrice(profit)}
+                                  </span>
+                                )
+                              })()}
+                            </div>
                             <StatusBadge
                               tone={shelfMeta.tone}
                               label={shelfMeta.shortLabel || shelfMeta.label}
@@ -1069,6 +1098,26 @@ export function ItemsPage() {
                               <div className="text-xs text-muted-foreground">
                                 库存 {item.quantity ?? 0}
                               </div>
+                              {(() => {
+                                const prod = item.product_id ? productById.get(item.product_id) : undefined
+                                const cost = prod?.upstream_cost_cny
+                                const isOosProtected = Boolean(oosInfo?.oos_protected) || item.price_cny >= 999
+                                if (!prod || !cost || cost <= 0 || isOosProtected) return null
+                                const floor = computeProfitFloor(cost, prod.min_profit_cny)
+                                const profit = Math.round((item.price_cny - cost) * 100) / 100
+                                if (floor !== null && item.price_cny < floor - 1e-6) {
+                                  return (
+                                    <div className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                      低于保底 {formatPrice(floor)}
+                                    </div>
+                                  )
+                                }
+                                return (
+                                  <div className="text-[11px] text-muted-foreground">
+                                    每单赚 {formatPrice(profit)}
+                                  </div>
+                                )
+                              })()}
                             </div>
                           </TableCell>
                           <TableCell>
@@ -1341,7 +1390,7 @@ export function ItemsPage() {
               </div>
               <div className="grid grid-cols-2 gap-3 [&>*]:min-w-0">
                 <div className="space-y-1.5">
-                  <Label htmlFor="edit-price">售价 (¥)</Label>
+                  <Label htmlFor="edit-price">闲鱼标价 (¥)</Label>
                   <Input
                     id="edit-price"
                     type="number"
@@ -1350,6 +1399,33 @@ export function ItemsPage() {
                     value={editPrice}
                     onChange={(e) => setEditPrice(e.target.value)}
                   />
+                  {(() => {
+                    const boundProd = editingItem.product_id
+                      ? productById.get(editingItem.product_id)
+                      : undefined
+                    const cost = boundProd?.upstream_cost_cny
+                    if (!boundProd || !cost || cost <= 0) return null
+                    const minProf = boundProd.min_profit_cny ?? 0
+                    const floor = computeProfitFloor(cost, minProf)
+                    const nextPrice = Number(editPrice) || 0
+                    const profit = Math.round((nextPrice - cost) * 100) / 100
+                    const belowFloor = floor !== null && nextPrice > 0 && nextPrice < floor - 1e-6
+                    return (
+                      <p
+                        className={cn(
+                          'text-[11px] leading-snug tabular-nums',
+                          belowFloor
+                            ? 'font-medium text-amber-700 dark:text-amber-300'
+                            : 'text-muted-foreground'
+                        )}
+                      >
+                        进价 {formatPrice(cost)} · 最低净利 ¥{minProf}
+                        {floor !== null ? ` · 保底 ${formatPrice(floor)}` : ''} · 按此价每单赚{' '}
+                        {formatPrice(profit)}
+                        {belowFloor && '（低于保底，买家下单会被防亏本拦截）'}
+                      </p>
+                    )
+                  })()}
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="edit-qty">库存数量</Label>
@@ -1497,7 +1573,7 @@ export function ItemsPage() {
                             {p.name}
                           </span>
                           <span className="text-xs text-muted-foreground tabular-nums">
-                            {formatPrice(p.default_price_cny)}
+                            默认 {formatPrice(p.default_price_cny)}
                           </span>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">

@@ -25,6 +25,7 @@ import type {
 } from '@/types/index'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -85,6 +86,7 @@ export function RuleFormDialog({
   const [showWebhookChoice, setShowWebhookChoice] = React.useState(initialShowWebhook)
   const [missingSlotConfirmOpen, setMissingSlotConfirmOpen] = React.useState(false)
   const [debouncedSku, setDebouncedSku] = React.useState(initialForm.upstream_sku)
+  const [syncListings, setSyncListings] = React.useState(false)
 
   React.useEffect(() => {
     if (open) {
@@ -93,6 +95,7 @@ export function RuleFormDialog({
       setShowAdvancedInModal(false)
       setShowWebhookChoice(initialShowWebhook)
       setMissingSlotConfirmOpen(false)
+      setSyncListings(false)
     }
   }, [open, initialForm, initialShowWebhook])
 
@@ -253,14 +256,44 @@ export function RuleFormDialog({
       }
       return apiClient.createProduct(payload)
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       toast.success(
         editing
           ? '发货规则已保存，可点击「测试发货」验证输出内容'
           : '发货规则已创建，可前往「商品管理」绑定到在售商品'
       )
+      const shouldSync =
+        Boolean(editing) &&
+        syncListings &&
+        (editing?.listing_online_count ?? 0) > 0 &&
+        numericPrice > 0
+      const editId = editing?.id
+      const targetPrice = numericPrice
       onOpenChange(false)
       void qc.invalidateQueries({ queryKey: ['products'] })
+
+      if (shouldSync && editId) {
+        try {
+          const syncRes = await apiClient.syncProductPrice(editId, targetPrice)
+          const parts: string[] = [`已同步 ${syncRes.updated} 个宝贝改价`]
+          if (syncRes.skipped > 0) {
+            parts.push(`${syncRes.skipped} 个缺货保护中补货后生效`)
+          }
+          if (syncRes.failed > 0) {
+            const firstErr = syncRes.results.find((r) => r.status === 'failed')?.message
+            parts.push(`${syncRes.failed} 个失败${firstErr ? `：${firstErr}` : ''}`)
+          }
+          if (syncRes.failed > 0) {
+            toast.warning(parts.join('，'))
+          } else {
+            toast.success(parts.join('，'))
+          }
+          void qc.invalidateQueries({ queryKey: ['products'] })
+          void qc.invalidateQueries({ queryKey: ['items'] })
+        } catch (err) {
+          toast.error(errorMessage(err, '同步闲鱼在售宝贝改价失败'))
+        }
+      }
     },
     onError: (err) => toast.error(errorMessage(err, '保存发货规则失败')),
   })
@@ -451,7 +484,7 @@ export function RuleFormDialog({
               </div>
               <div className="min-w-0 space-y-1.5">
                 <Label htmlFor="rule-price" className="text-xs font-medium">
-                  售价 (¥)
+                  默认售价 (¥)
                 </Label>
                 <Input
                   id="rule-price"
@@ -480,11 +513,43 @@ export function RuleFormDialog({
                   </p>
                 ) : (
                   <p className="text-[11px] leading-snug text-muted-foreground">
-                    只用于利润计算和跟价；闲鱼标价请在「在售宝贝」修改
+                    新发布宝贝和其他渠道的默认价；闲鱼标价以「商品管理」为准
                   </p>
                 )}
               </div>
             </div>
+
+            {editing && (editing.listing_online_count ?? 0) > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-xs">
+                <div className="text-muted-foreground tabular-nums">
+                  闲鱼在售：
+                  <strong className="font-semibold text-foreground">
+                    {editing.listing_min_price_cny
+                      ? editing.listing_max_price_cny &&
+                        Math.abs(editing.listing_max_price_cny - editing.listing_min_price_cny) > 1e-6
+                        ? `${formatPrice(editing.listing_min_price_cny)}–${formatPrice(editing.listing_max_price_cny)}`
+                        : formatPrice(editing.listing_min_price_cny)
+                      : '—'}
+                  </strong>
+                  {' · '}
+                  {editing.listing_online_count} 个宝贝
+                </div>
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id="rule-sync-listings"
+                    checked={syncListings}
+                    onCheckedChange={(checked) => setSyncListings(Boolean(checked))}
+                  />
+                  <Label
+                    htmlFor="rule-sync-listings"
+                    className="cursor-pointer text-xs font-normal text-foreground tabular-nums"
+                  >
+                    保存时把这 {editing.listing_online_count} 个在售宝贝也改成{' '}
+                    {numericPrice > 0 ? formatPrice(numericPrice) : '新售价'}
+                  </Label>
+                </div>
+              </div>
+            )}
 
             {/* Xianyu Peer Price Suggestion Panel */}
             <PriceSuggestPanel
@@ -495,7 +560,12 @@ export function RuleFormDialog({
               costCny={effectiveCost}
               minProfitCny={numericMinProfit}
               currentPrice={numericPrice}
-              onApply={(price) => setForm((f) => ({ ...f, default_price_cny: String(price) }))}
+              onApply={(price) => {
+                setForm((f) => ({ ...f, default_price_cny: String(price) }))
+                if (editing && (editing.listing_online_count ?? 0) > 0) {
+                  toast.info('勾选「同步到在售宝贝」后保存，闲鱼标价才会改')
+                }
+              }}
             />
 
             {/* Stock Mode Hint right below when selected */}

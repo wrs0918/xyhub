@@ -708,6 +708,25 @@ export interface DeliveryProduct {
   upstream_stock?: number | null
   upstream_cost_cny?: number | null
   upstream_checked_at?: string | null
+  listing_online_count?: number
+  listing_min_price_cny?: number | null
+  listing_max_price_cny?: number | null
+}
+
+export interface ProductPriceSyncItemResult {
+  item_id: string
+  title: string
+  status: 'updated' | 'skipped' | 'failed'
+  message?: string
+}
+
+export interface ProductPriceSyncResponse {
+  ok: boolean
+  price_cny: number
+  updated: number
+  skipped: number
+  failed: number
+  results: ProductPriceSyncItemResult[]
 }
 
 export interface DeliveryProductInput {

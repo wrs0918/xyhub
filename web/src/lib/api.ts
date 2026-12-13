@@ -69,6 +69,7 @@ import type {
   PolishBatchResponse,
   PresetPublishResponse,
   ProductDeliveryTestResponse,
+  ProductPriceSyncResponse,
   ProfitAnalytics,
   PublicReloginInfo,
   QrPollResponse,
@@ -702,6 +703,12 @@ export const apiClient = {
     api<ProductDeliveryTestResponse>(`/products/${id}/test-delivery`, {
       method: 'POST',
       body: amount_cny !== undefined ? { amount_cny } : {},
+    }),
+  syncProductPrice: (id: number, price_cny: number) =>
+    api<ProductPriceSyncResponse>(`/products/${id}/sync-price`, {
+      method: 'POST',
+      body: { price_cny },
+      timeoutMs: LONG_API_TIMEOUT_MS,
     }),
   listInventory: (
     filters: { product_id?: number; consumed?: boolean; status?: string } = {}

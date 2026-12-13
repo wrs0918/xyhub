@@ -1,6 +1,24 @@
+import type { DeliveryProduct } from '@/types/index'
+
 /**
  * Frontend pricing helpers matching backend internal/xianyu/ai_cs_guard.go & price_suggest.go.
  */
+
+/**
+ * Returns the effective selling price for a rule: prefers the lowest bound online
+ * Xianyu listing price (excluding OOS 999 hikes) when > 0, falling back to default_price_cny.
+ */
+export function effectiveSellPrice(p: Pick<DeliveryProduct, 'listing_min_price_cny' | 'default_price_cny'>): number {
+  if (
+    p.listing_min_price_cny !== null &&
+    p.listing_min_price_cny !== undefined &&
+    Number.isFinite(p.listing_min_price_cny) &&
+    p.listing_min_price_cny > 0
+  ) {
+    return p.listing_min_price_cny
+  }
+  return Number.isFinite(p.default_price_cny) && p.default_price_cny > 0 ? p.default_price_cny : 0
+}
 
 function roundUpCents(v: number): number {
   if (!Number.isFinite(v) || v <= 0) return 0

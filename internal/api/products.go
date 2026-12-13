@@ -53,6 +53,9 @@ type productDTO struct {
 	UpstreamCostCNY      *float64          `json:"upstream_cost_cny"`
 	PriceRefCostCNY      *float64          `json:"price_ref_cost_cny,omitempty"`
 	UpstreamCheckedAt    *string           `json:"upstream_checked_at"`
+	ListingOnlineCount   int               `json:"listing_online_count"`
+	ListingMinPriceCNY   *float64          `json:"listing_min_price_cny"`
+	ListingMaxPriceCNY   *float64          `json:"listing_max_price_cny"`
 }
 
 func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productDTO, error) {
@@ -88,7 +91,10 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND COALESCE(NULLIF(TRIM(i.status), ''), 'available') = 'available' AND i.consumed_at IS NULL AND (i.expires_at IS NULL OR TRIM(i.expires_at) = '' OR julianday(i.expires_at) > julianday(?)) THEN 1 ELSE 0 END), 0) AS stock_avail,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.status = 'locked' AND i.consumed_at IS NULL THEN 1 ELSE 0 END), 0) AS stock_locked,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND (i.consumed_at IS NOT NULL OR i.status = 'consumed') THEN 1 ELSE 0 END), 0) AS stock_used,
-		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL AND COALESCE(i.status, 'available') NOT IN ('locked', 'consumed') AND (i.status = 'expired' OR (i.expires_at IS NOT NULL AND TRIM(i.expires_at) != '' AND julianday(i.expires_at) <= julianday(?))) THEN 1 ELSE 0 END), 0) AS stock_expired
+		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.consumed_at IS NULL AND COALESCE(i.status, 'available') NOT IN ('locked', 'consumed') AND (i.status = 'expired' OR (i.expires_at IS NOT NULL AND TRIM(i.expires_at) != '' AND julianday(i.expires_at) <= julianday(?))) THEN 1 ELSE 0 END), 0) AS stock_expired,
+		       (SELECT COUNT(*) FROM platform_items pi WHERE pi.product_id = p.id AND LOWER(pi.status) = 'online') AS listing_online,
+		       (SELECT MIN(CASE WHEN COALESCE(pi.oos_protected, 0) = 1 AND COALESCE(pi.pre_oos_price_cny, 0) > 0 THEN pi.pre_oos_price_cny ELSE pi.price_cny END) FROM platform_items pi WHERE pi.product_id = p.id AND LOWER(pi.status) = 'online' AND pi.price_cny > 0) AS listing_min,
+		       (SELECT MAX(CASE WHEN COALESCE(pi.oos_protected, 0) = 1 AND COALESCE(pi.pre_oos_price_cny, 0) > 0 THEN pi.pre_oos_price_cny ELSE pi.price_cny END) FROM platform_items pi WHERE pi.product_id = p.id AND LOWER(pi.status) = 'online' AND pi.price_cny > 0) AS listing_max
 		FROM products p
 		LEFT JOIN suppliers s ON s.id = p.supplier_id
 		LEFT JOIN inventory_items i ON i.product_id = p.id
@@ -116,6 +122,8 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			upCost        sql.NullFloat64
 			priceRefCost  sql.NullFloat64
 			upChecked     sql.NullString
+			listingMin    sql.NullFloat64
+			listingMax    sql.NullFloat64
 		)
 		if err := rows.Scan(
 			&d.ID, &d.SKUCode, &d.Name, &d.DefaultPriceCNY, &d.MinPriceCNY,
@@ -130,6 +138,7 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			&d.OOSStrategy, &d.OOSHikePriceCNY,
 			&upStock, &upCost, &priceRefCost, &upChecked,
 			&d.StockAvailable, &d.StockLocked, &d.StockUsed, &d.StockExpired,
+			&d.ListingOnlineCount, &listingMin, &listingMax,
 		); err != nil {
 			continue
 		}
@@ -172,6 +181,14 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 		if priceRefCost.Valid {
 			v := priceRefCost.Float64
 			d.PriceRefCostCNY = &v
+		}
+		if listingMin.Valid && listingMin.Float64 > 0 {
+			v := listingMin.Float64
+			d.ListingMinPriceCNY = &v
+		}
+		if listingMax.Valid && listingMax.Float64 > 0 {
+			v := listingMax.Float64
+			d.ListingMaxPriceCNY = &v
 		}
 		d.UpstreamCheckedAt = nullStrPtr(upChecked.String)
 		out = append(out, d)

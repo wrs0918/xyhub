@@ -421,7 +421,7 @@ export function WatchdogTab() {
                         </div>
                       </div>
                       <div>
-                        <div className="text-muted-foreground">参考售价</div>
+                        <div className="text-muted-foreground">默认售价</div>
                         <div className="mt-0.5 font-semibold tabular-nums">
                           {formatPrice(row.default_price_cny)}
                         </div>
@@ -476,7 +476,7 @@ export function WatchdogTab() {
                   <TableHead>上游供货商 / SKU</TableHead>
                   <TableHead className="text-center">库存状态</TableHead>
                   <TableHead className="text-right">最新进价</TableHead>
-                  <TableHead className="text-right">参考售价</TableHead>
+                  <TableHead className="text-right">默认售价</TableHead>
                   <TableHead>单笔毛利与保护状态</TableHead>
                   <TableHead>最近巡检</TableHead>
                 </TableRow>

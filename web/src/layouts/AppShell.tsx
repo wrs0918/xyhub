@@ -126,14 +126,14 @@ export const APP_NAV_GROUPS: NavGroup[] = [
       {
         to: '/items',
         label: '商品管理',
-        hint: '在售商品、曝光擦亮、发布商品与商品模板',
+        hint: '闲鱼在售商品与标价、曝光擦亮、发布商品与模板',
         icon: ShoppingBag,
         matchPrefixes: ['/items', '/publish', '/cards'],
       },
       {
         to: '/delivery/rules',
         label: '自动发货',
-        hint: '发货规则、卡密库存、自动货源与缺货保护',
+        hint: '拍下发什么：发货规则、卡密库存、自动货源与缺货保护',
         icon: Truck,
         matchPrefixes: ['/delivery'],
       },
