@@ -30,10 +30,13 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Build Frontend SPA
+      - name: Lint, Typecheck & Build Frontend SPA
+        working-directory: web
         run: |
-          npm --prefix web ci --no-audit --no-fund
-          npm --prefix web run build
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit -p .
+          npm run lint --if-present
+          npm run build
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -41,10 +44,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Verify Go Tests (Static & Race)
+      - name: Verify Go Mod Tidy, Vet & Tests (Static & Race)
         run: |
-          CGO_ENABLED=0 go test ./...
-          go test -race ./...
+          go mod tidy && git diff --exit-code go.mod go.sum
+          go vet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+          go test -race -count=1 ./internal/fulfillment/... ./internal/db/... ./internal/xianyu/... ./internal/api/... ./internal/security/... ./internal/mcp/... ./internal/config/... ./internal/watchdog/... ./internal/suppliers/... ./internal/channels/... ./internal/notify/... ./internal/jobs/...
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o xyhub ./cmd/xyhub
 
   docker:

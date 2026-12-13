@@ -7,7 +7,7 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Native Go cross-compilation with embedded SPA (no QEMU emulation)
-FROM --platform=$BUILDPLATFORM golang:alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
@@ -19,11 +19,14 @@ COPY embed.go ./
 COPY --from=web-builder /build/dist ./web/dist
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/xyhub ./cmd/xyhub
 
-# Stage 3: Single-container Alpine runtime with headless Chromium for persistent session keeping
+# Stage 3: Single-container Alpine runtime with optional headless Chromium (set --build-arg INSTALL_CHROMIUM=0 for slim)
 FROM alpine:3.21
+ARG INSTALL_CHROMIUM=1
 RUN apk add --no-cache ca-certificates tzdata ffmpeg \
-        chromium nss freetype harfbuzz fontconfig font-wqy-zenhei \
-    && fc-cache -f \
+    && if [ "${INSTALL_CHROMIUM}" = "1" ]; then \
+         apk add --no-cache chromium nss freetype harfbuzz fontconfig font-wqy-zenhei \
+         && fc-cache -f; \
+       fi \
     && adduser -D -u 1000 appuser \
     && mkdir -p /data/uploads /data/browser_profile \
     && chown -R appuser:appuser /data
