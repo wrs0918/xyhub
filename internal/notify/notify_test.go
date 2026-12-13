@@ -449,6 +449,7 @@ func TestWeComBotDaemon_SingleConnectionReuseAndCallback(t *testing.T) {
 
 	_ = store.SetSetting(ctx, "notify_wecom_bot_id", "bot-single")
 	_ = store.SetSetting(ctx, "notify_wecom_secret", "sec-single")
+	_ = store.SetSetting(ctx, "notify_wecom_chat_ids", "1:boss_01")
 
 	svc := NewService(store)
 	svc.WeComWSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -467,12 +468,6 @@ func TestWeComBotDaemon_SingleConnectionReuseAndCallback(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for WeCom bot reply")
-	}
-
-	// Verify auto-saved notify_wecom_chat_ids
-	savedChats, _, _ := store.GetSetting(ctx, "notify_wecom_chat_ids", "")
-	if savedChats != "1:boss_01" {
-		t.Fatalf("expected auto-saved chat_ids=1:boss_01, got %q", savedChats)
 	}
 
 	// Now send a notification via svc.Send — it MUST reuse the single daemon connection!
@@ -833,5 +828,475 @@ func TestLegacyHydration_AndHelpers(t *testing.T) {
 	mimeRaw := string(BuildMIMEMessage("from@qq.com", []string{"to@qq.com"}, "闲鱼告警", "纯文本", "<p>HTML</p>"))
 	if !strings.Contains(mimeRaw, "Content-Type: multipart/alternative;") || !strings.Contains(mimeRaw, "Subject: =?utf-8?b?") {
 		t.Fatalf("unexpected MIME output: %s", mimeRaw)
+	}
+}
+
+func TestWeComBotDaemon_RejectsUnauthorizedAndDoesNotAutoRegister(t *testing.T) {
+	gotReplyCh := make(chan string, 4)
+	var (
+		mu             sync.Mutex
+		handlerCalls   int
+		inboundTrigger = make(chan map[string]any, 4)
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "ok")
+
+		ctx := r.Context()
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var sub map[string]any
+		_ = json.Unmarshal(data, &sub)
+		reqID := sub["headers"].(map[string]any)["req_id"].(string)
+		resp, _ := json.Marshal(map[string]any{
+			"headers": map[string]any{"req_id": reqID},
+			"errcode": 0,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, resp)
+
+		go func() {
+			for frame := range inboundTrigger {
+				raw, _ := json.Marshal(frame)
+				if wErr := conn.Write(ctx, websocket.MessageText, raw); wErr != nil {
+					return
+				}
+			}
+		}()
+
+		for {
+			_, msgData, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var frame map[string]any
+			_ = json.Unmarshal(msgData, &frame)
+			if frame["cmd"] == "aibot_send_msg" {
+				rid := frame["headers"].(map[string]any)["req_id"].(string)
+				ack, _ := json.Marshal(map[string]any{
+					"headers": map[string]any{"req_id": rid},
+					"body":    map[string]any{"errcode": 0},
+				})
+				_ = conn.Write(ctx, websocket.MessageText, ack)
+				if body, ok := frame["body"].(map[string]any); ok {
+					if md, ok := body["markdown"].(map[string]any); ok {
+						gotReplyCh <- md["content"].(string)
+					}
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	_ = store.SetSetting(ctx, "notify_wecom_bot_id", "bot-auth")
+	_ = store.SetSetting(ctx, "notify_wecom_secret", "sec-auth")
+
+	svc := NewService(store)
+	svc.WeComWSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+	svc.StartWeComBotDaemon(ctx, func(ctx context.Context, chatType int, chatID, userID, text string, reply func(md string)) string {
+		mu.Lock()
+		handlerCalls++
+		mu.Unlock()
+		return "executed:" + text
+	})
+
+	// 1. Empty whitelist: single chat sender must be rejected and NOT auto-saved.
+	inboundTrigger <- map[string]any{
+		"cmd": "aibot_msg_callback",
+		"body": map[string]any{
+			"chattype": "single",
+			"msgtype":  "text",
+			"from":     map[string]any{"userid": "stranger_01"},
+			"text":     map[string]any{"content": "重登"},
+		},
+	}
+
+	select {
+	case reply := <-gotReplyCh:
+		if !strings.Contains(reply, "白名单") || !strings.Contains(reply, "stranger_01") {
+			t.Fatalf("expected polite rejection reply with userID, got: %s", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for unauthorized single chat reply")
+	}
+
+	savedChats, _, _ := store.GetSetting(ctx, "notify_wecom_chat_ids", "")
+	if strings.TrimSpace(savedChats) != "" {
+		t.Fatalf("expected notify_wecom_chat_ids to remain empty, got %q", savedChats)
+	}
+
+	// 2. Group chat not in whitelist: must be rejected and include both userID and chatID.
+	_ = store.SetSetting(ctx, "notify_wecom_chat_ids", `["1:boss_01","2:ops_group"]`)
+	inboundTrigger <- map[string]any{
+		"cmd": "aibot_msg_callback",
+		"body": map[string]any{
+			"chattype": "group",
+			"chatid":   "evil_group",
+			"msgtype":  "text",
+			"from":     map[string]any{"userid": "mallory"},
+			"text":     map[string]any{"content": "待发货"},
+		},
+	}
+
+	select {
+	case reply := <-gotReplyCh:
+		if !strings.Contains(reply, "mallory") || !strings.Contains(reply, "evil_group") {
+			t.Fatalf("expected group rejection reply with userID & chatID, got: %s", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for unauthorized group reply")
+	}
+
+	mu.Lock()
+	if handlerCalls != 0 {
+		t.Fatalf("expected 0 handler calls for unauthorized messages, got %d", handlerCalls)
+	}
+	mu.Unlock()
+
+	// 3. Authorized group chat must execute handler.
+	inboundTrigger <- map[string]any{
+		"cmd": "aibot_msg_callback",
+		"body": map[string]any{
+			"chattype": "group",
+			"chatid":   "ops_group",
+			"msgtype":  "text",
+			"from":     map[string]any{"userid": "ops_member"},
+			"text":     map[string]any{"content": "状态"},
+		},
+	}
+
+	select {
+	case reply := <-gotReplyCh:
+		if reply != "executed:状态" {
+			t.Fatalf("expected authorized group command to execute, got: %s", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for authorized group reply")
+	}
+	close(inboundTrigger)
+}
+
+func TestWeComBotDaemon_DisablingChannelDisconnectsWebSocket(t *testing.T) {
+	connectedCh := make(chan struct{}, 4)
+	disconnectedCh := make(chan struct{}, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() {
+			conn.Close(websocket.StatusNormalClosure, "bye")
+			disconnectedCh <- struct{}{}
+		}()
+
+		ctx := r.Context()
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var sub map[string]any
+		_ = json.Unmarshal(data, &sub)
+		reqID := sub["headers"].(map[string]any)["req_id"].(string)
+		resp, _ := json.Marshal(map[string]any{
+			"headers": map[string]any{"req_id": reqID},
+			"errcode": 0,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, resp)
+		connectedCh <- struct{}{}
+
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	svc := NewService(store)
+	svc.WeComWSURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+	svc.wecomCheckInterval = 100 * time.Millisecond
+
+	enTrue := true
+	_, _, err = svc.UpdateChannel(ctx, "wecom_bot", &enTrue, map[string]any{
+		"bot_id":   "bot-toggle",
+		"secret":   "sec-toggle",
+		"chat_ids": []string{"1:boss_01"},
+	}, false)
+	if err != nil {
+		t.Fatalf("enable wecom_bot: %v", err)
+	}
+
+	svc.StartWeComBotDaemon(ctx, nil)
+
+	select {
+	case <-connectedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial WeCom bot connection")
+	}
+
+	// Disable wecom_bot via UpdateChannel: active WS must close promptly and NOT reconnect.
+	enFalse := false
+	_, _, err = svc.UpdateChannel(ctx, "wecom_bot", &enFalse, nil, false)
+	if err != nil {
+		t.Fatalf("disable wecom_bot: %v", err)
+	}
+
+	select {
+	case <-disconnectedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for WeCom bot WS disconnect after disabling channel")
+	}
+
+	// Ensure daemon does not reconnect while disabled.
+	select {
+	case <-connectedCh:
+		t.Fatal("expected WeCom bot daemon NOT to reconnect while disabled")
+	case <-time.After(400 * time.Millisecond):
+	}
+}
+
+func TestSendEmailSMTP_SSRFBlocked(t *testing.T) {
+	ctx := context.Background()
+	secretPwd := "smtp-secret-pass-9876"
+	blockedHosts := []string{
+		"127.0.0.1",
+		"10.0.0.1",
+		"192.168.1.10",
+		"169.254.169.254",
+		"100.100.100.200",
+		"localhost",
+		"metadata.google.internal",
+		"metadata.google.internal.",
+	}
+	for _, host := range blockedHosts {
+		ok, msg := SendEmailSMTP(ctx, EmailSMTPConfig{
+			SMTPHost: host,
+			SMTPPort: 465,
+			Username: "bot@example.com",
+			Password: secretPwd,
+			ToEmail:  "boss@example.com",
+		}, "测试", "正文")
+		if ok {
+			t.Fatalf("expected SSRF block for SMTP host %q, got ok", host)
+		}
+		if !strings.Contains(msg, "被拒绝") {
+			t.Fatalf("expected SSRF rejection message for %q, got: %s", host, msg)
+		}
+		if strings.Contains(msg, secretPwd) {
+			t.Fatalf("SMTP password leaked in error for %q: %s", host, msg)
+		}
+	}
+}
+
+func TestSendTelegramChannel_ProxySSRFBlocked(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	svc := NewService(store)
+	svc.AllowPrivate = false
+
+	cases := []struct {
+		name     string
+		proxyURL string
+	}{
+		{"loopback_http", "http://127.0.0.1:7890"},
+		{"loopback_socks5", "socks5://127.0.0.1:1080"},
+		{"private_http", "http://10.0.0.5:8080"},
+		{"metadata_ip", "http://169.254.169.254:80"},
+		{"metadata_host", "http://metadata.google.internal:80"},
+		{"embedded_creds", "http://user:pass@1.1.1.1:8080"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, detail := svc.sendTelegramChannel(ctx, map[string]any{
+				"bot_token": "123456:ABCDEF_secret_token",
+				"chat_id":   "99999",
+				"proxy_url": tc.proxyURL,
+			}, "测试", "正文")
+			if ok {
+				t.Fatalf("expected proxy %q to be rejected", tc.proxyURL)
+			}
+			if strings.Contains(detail, "123456:ABCDEF_secret_token") {
+				t.Fatalf("bot token leaked in error: %s", detail)
+			}
+		})
+	}
+
+	// Verify proxy transport uses safe DialContext that blocks loopback.
+	parsedProxy, err := url.Parse("http://1.1.1.1:8080")
+	if err != nil {
+		t.Fatalf("parse proxy url: %v", err)
+	}
+	client := svc.httpClient(parsedProxy)
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatalf("expected proxy client Transport with safe DialContext")
+	}
+	if _, dialErr := tr.DialContext(ctx, "tcp", "127.0.0.1:80"); dialErr == nil {
+		t.Fatal("expected proxy safe DialContext to block 127.0.0.1:80")
+	}
+}
+
+func TestChannelRedaction_MasksSensitiveFieldsAndPreservesOnUpdate(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	svc := NewService(store)
+	enTrue := true
+	enFalse := false
+
+	// 1. Bark URL masking & placeholder preservation
+	barkRaw := "https://api.day.app/MySuperSecretBarkKey/"
+	barkView, _, err := svc.UpdateChannel(ctx, "bark", &enTrue, map[string]any{
+		"device_key_or_url": barkRaw,
+	}, false)
+	if err != nil {
+		t.Fatalf("update bark: %v", err)
+	}
+	barkMasked, _ := barkView.Config["device_key_or_url"].(string)
+	if strings.Contains(barkMasked, "MySuperSecretBarkKey") || !strings.Contains(barkMasked, "***") {
+		t.Fatalf("expected masked bark url, got: %q", barkMasked)
+	}
+	if barkView.Config["device_key_or_url_set"] != true {
+		t.Fatalf("expected device_key_or_url_set=true, got: %+v", barkView.Config)
+	}
+
+	// Re-submit masked placeholder while toggling enabled -> raw stored value must be preserved.
+	if _, _, err := svc.UpdateChannel(ctx, "bark", &enFalse, map[string]any{
+		"device_key_or_url": barkMasked,
+	}, false); err != nil {
+		t.Fatalf("update bark with masked placeholder: %v", err)
+	}
+	if got := cfgString(svc.LoadChannels(ctx)["bark"].Config, "device_key_or_url"); got != barkRaw {
+		t.Fatalf("expected raw bark url preserved, got %q", got)
+	}
+
+	// Overwrite with bare key -> GET must mask bare key.
+	barkView2, _, err := svc.UpdateChannel(ctx, "bark", &enTrue, map[string]any{
+		"device_key_or_url": "NewBarkKey987654",
+	}, false)
+	if err != nil {
+		t.Fatalf("update bark bare key: %v", err)
+	}
+	if got, _ := barkView2.Config["device_key_or_url"].(string); strings.Contains(got, "NewBarkKey987654") || !strings.Contains(got, "***") {
+		t.Fatalf("expected masked bare bark key, got: %q", got)
+	}
+
+	// 2. DingTalk webhook_url (?access_token=...) + secret
+	dingRawURL := "https://oapi.dingtalk.com/robot/send?access_token=ding_secret_token_9999"
+	dingSecret := "SEC_ding_secret_12345"
+	dingView, _, err := svc.UpdateChannel(ctx, "dingtalk", &enTrue, map[string]any{
+		"webhook_url": dingRawURL,
+		"secret":      dingSecret,
+	}, false)
+	if err != nil {
+		t.Fatalf("update dingtalk: %v", err)
+	}
+	dingMaskedURL, _ := dingView.Config["webhook_url"].(string)
+	if strings.Contains(dingMaskedURL, "ding_secret_token_9999") || !strings.Contains(dingMaskedURL, "access_token=") || !strings.Contains(dingMaskedURL, "***") {
+		t.Fatalf("expected masked dingtalk webhook_url, got: %q", dingMaskedURL)
+	}
+	if _, leaked := dingView.Config["secret"]; leaked {
+		t.Fatalf("dingtalk secret leaked in view: %+v", dingView.Config)
+	}
+	if dingView.Config["secret_set"] != true || dingView.Config["webhook_url_set"] != true {
+		t.Fatalf("expected secret_set and webhook_url_set true, got: %+v", dingView.Config)
+	}
+
+	// Re-submit masked webhook_url + "***" secret -> both raw values preserved.
+	if _, _, err := svc.UpdateChannel(ctx, "dingtalk", &enTrue, map[string]any{
+		"webhook_url": dingMaskedURL,
+		"secret":      "***",
+	}, false); err != nil {
+		t.Fatalf("update dingtalk with masked values: %v", err)
+	}
+	dingStored := svc.LoadChannels(ctx)["dingtalk"].Config
+	if cfgString(dingStored, "webhook_url") != dingRawURL || cfgString(dingStored, "secret") != dingSecret {
+		t.Fatalf("expected dingtalk raw config preserved, got: %+v", dingStored)
+	}
+
+	// 3. WeCom webhook (?key=...), Feishu (/hook/<uuid>), Custom webhook (ServerChan)
+	wecomRaw := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=693a91f6-7xxx-4bc4-97a0-0ec2sifa5aaa"
+	wecomView, _, err := svc.UpdateChannel(ctx, "wecom_webhook", &enTrue, map[string]any{"webhook_url": wecomRaw}, false)
+	if err != nil {
+		t.Fatalf("update wecom_webhook: %v", err)
+	}
+	if got, _ := wecomView.Config["webhook_url"].(string); strings.Contains(got, "693a91f6-7xxx") || !strings.Contains(got, "***") {
+		t.Fatalf("expected masked wecom_webhook url, got: %q", got)
+	}
+
+	feishuRaw := "https://open.feishu.cn/open-apis/bot/v2/hook/a1b2c3d4-e5f6-7890-abcd"
+	feishuView, _, err := svc.UpdateChannel(ctx, "feishu", &enTrue, map[string]any{"webhook_url": feishuRaw}, false)
+	if err != nil {
+		t.Fatalf("update feishu: %v", err)
+	}
+	if got, _ := feishuView.Config["webhook_url"].(string); strings.Contains(got, "a1b2c3d4-e5f6") || !strings.Contains(got, "***") {
+		t.Fatalf("expected masked feishu webhook url, got: %q", got)
+	}
+
+	scRaw := "https://sctapi.ftqq.com/SCT1234567890abcdef.send"
+	scView, _, err := svc.UpdateChannel(ctx, "custom_webhook", &enTrue, map[string]any{"webhook_url": scRaw}, false)
+	if err != nil {
+		t.Fatalf("update custom_webhook: %v", err)
+	}
+	if got, _ := scView.Config["webhook_url"].(string); strings.Contains(got, "SCT1234567890abcdef") || !strings.HasSuffix(got, ".send") || !strings.Contains(got, "***") {
+		t.Fatalf("expected masked ServerChan url, got: %q", got)
+	}
+
+	// 4. TestSingleChannel with masked webhook_url must dispatch to the real stored URL.
+	var gotHit bool
+	testSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("key") == "real-wecom-secret-key-888" {
+			gotHit = true
+		}
+		_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+	}))
+	defer testSrv.Close()
+
+	svc.HTTPClient = testSrv.Client()
+	svc.AllowPrivate = true
+	realTestURL := testSrv.URL + "/cgi-bin/webhook/send?key=real-wecom-secret-key-888"
+	vTest, _, err := svc.UpdateChannel(ctx, "wecom_webhook", &enTrue, map[string]any{"webhook_url": realTestURL}, false)
+	if err != nil {
+		t.Fatalf("update wecom_webhook for test: %v", err)
+	}
+	maskedTestURL, _ := vTest.Config["webhook_url"].(string)
+	ok, detail, _ := svc.TestSingleChannel(ctx, "wecom_webhook", map[string]any{
+		"webhook_url": maskedTestURL,
+	}, "测试脱敏占位值复用")
+	if !ok || !gotHit {
+		t.Fatalf("expected TestSingleChannel with masked url to hit real stored url, ok=%v gotHit=%v detail=%s", ok, gotHit, detail)
 	}
 }

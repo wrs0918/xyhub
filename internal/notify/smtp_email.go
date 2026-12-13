@@ -9,8 +9,10 @@ import (
 	"html"
 	"mime"
 	"net"
+	"net/netip"
 	"net/smtp"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,11 +23,95 @@ const defaultSMTPTimeout = 12 * time.Second
 
 // EmailSMTPConfig holds connection and recipient parameters for SMTP email push.
 type EmailSMTPConfig struct {
-	SMTPHost string
-	SMTPPort int
-	Username string
-	Password string
-	ToEmail  string
+	SMTPHost     string
+	SMTPPort     int
+	Username     string
+	Password     string
+	ToEmail      string
+	AllowPrivate bool
+}
+
+var blockedMetadataHosts = map[string]struct{}{
+	"metadata.google.internal": {},
+	"metadata":                 {},
+	"instance-data":            {},
+}
+
+// resolveAndValidateHostIPs resolves host (or parses an IP literal) and validates
+// every resulting IP against security.CheckIP, blocking cloud metadata and private/loopback
+// addresses unless allowPrivate is true.
+func resolveAndValidateHostIPs(ctx context.Context, host string, allowPrivate bool) ([]netip.Addr, error) {
+	normHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if normHost == "" {
+		return nil, fmt.Errorf("%w: 地址缺少主机名", security.ErrConfigInvalid)
+	}
+	if _, blocked := blockedMetadataHosts[normHost]; blocked {
+		return nil, fmt.Errorf("%w: 禁止访问云元数据地址 %s", security.ErrSSRFBlocked, host)
+	}
+	if normHost == "localhost" || strings.HasSuffix(normHost, ".localhost") {
+		if !allowPrivate {
+			return nil, fmt.Errorf("%w: 禁止访问本机地址 %s", security.ErrSSRFBlocked, host)
+		}
+	}
+	if ip, err := netip.ParseAddr(normHost); err == nil {
+		if err := security.CheckIP(ip, allowPrivate, host); err != nil {
+			return nil, err
+		}
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+
+	dnsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupNetIP(dnsCtx, "ip", normHost)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("无法解析主机 %s", host)
+	}
+	validated := make([]netip.Addr, 0, len(addrs))
+	for _, addr := range addrs {
+		if err := security.CheckIP(addr, allowPrivate, host); err != nil {
+			return nil, err
+		}
+		validated = append(validated, addr.Unmap())
+	}
+	return validated, nil
+}
+
+// newSafeDialContext returns a net.Dialer DialContext that resolves and validates
+// every IP via security.CheckIP and dials only validated IPs with no fallback.
+func newSafeDialContext(timeout time.Duration, allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialTimeout := timeout
+	if dialTimeout <= 0 || dialTimeout > 10*time.Second {
+		dialTimeout = 10 * time.Second
+	}
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := resolveAndValidateHostIPs(ctx, host, allowPrivate)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("无法连接 %s", addr)
+	}
 }
 
 var (
@@ -42,6 +128,9 @@ func SendEmailSMTP(ctx context.Context, cfg EmailSMTPConfig, title, markdown str
 	port := cfg.SMTPPort
 	if port <= 0 {
 		port = 465
+	}
+	if port > 65535 {
+		return false, "SMTP 端口无效"
 	}
 	toRaw := strings.TrimSpace(cfg.ToEmail)
 	if toRaw == "" {
@@ -73,33 +162,45 @@ func SendEmailSMTP(ctx context.Context, cfg EmailSMTPConfig, title, markdown str
 	sendCtx, cancel := context.WithTimeout(ctx, defaultSMTPTimeout)
 	defer cancel()
 
-	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	validatedIPs, err := resolveAndValidateHostIPs(sendCtx, host, cfg.AllowPrivate)
+	if err != nil {
+		return false, security.Redact(fmt.Sprintf("SMTP 地址被拒绝 (%s): %v", host, err), password)
+	}
+
 	deadline, hasDeadline := sendCtx.Deadline()
 	if !hasDeadline {
 		deadline = time.Now().Add(defaultSMTPTimeout)
 	}
 
 	var (
-		conn net.Conn
-		err  error
+		conn    net.Conn
+		lastErr error
 	)
 	tlsCfg := &tls.Config{
 		ServerName: host,
 		MinVersion: tls.VersionTLS12,
 	}
 
-	if port == 465 {
-		d := &tls.Dialer{
-			NetDialer: &net.Dialer{Timeout: defaultSMTPTimeout},
-			Config:    tlsCfg,
+	portStr := strconv.Itoa(port)
+	for _, ip := range validatedIPs {
+		targetAddr := net.JoinHostPort(ip.String(), portStr)
+		if port == 465 {
+			d := &tls.Dialer{
+				NetDialer: &net.Dialer{Timeout: defaultSMTPTimeout},
+				Config:    tlsCfg,
+			}
+			conn, lastErr = d.DialContext(sendCtx, "tcp", targetAddr)
+		} else {
+			d := &net.Dialer{Timeout: defaultSMTPTimeout}
+			conn, lastErr = d.DialContext(sendCtx, "tcp", targetAddr)
 		}
-		conn, err = d.DialContext(sendCtx, "tcp", addr)
-	} else {
-		d := &net.Dialer{Timeout: defaultSMTPTimeout}
-		conn, err = d.DialContext(sendCtx, "tcp", addr)
+		if lastErr == nil {
+			break
+		}
 	}
-	if err != nil {
-		return false, security.Redact(fmt.Sprintf("SMTP 连接失败 (%s): %v", addr, err), password)
+	if conn == nil {
+		return false, security.Redact(fmt.Sprintf("SMTP 连接失败 (%s): %v", addr, lastErr), password)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(deadline)
