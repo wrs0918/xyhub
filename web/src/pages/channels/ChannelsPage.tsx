@@ -99,7 +99,7 @@ const CHANNEL_PRESETS: ChannelPreset[] = [
   {
     kind: 'inbound',
     code: 'custom-card',
-    name: '通用发卡网 / 自建站 Webhook',
+    name: '通用发卡网 / 自建站对接',
     method: 'POST',
     endpoint: '/api/webhooks/inbound/{code}',
     feeRate: 0.006,
@@ -314,15 +314,20 @@ export function ChannelsPage() {
     if (testingCode === code || isLocked(`channel:test:${code}`)) return
     await runLocked(`channel:test:${code}`, async () => {
       setTestingCode(code)
+      const controller = new AbortController()
+      const timer = window.setTimeout(() => {
+        controller.abort(new DOMException('请求超时', 'TimeoutError'))
+      }, 10_000)
       try {
         const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({ dry_run: true, test: true, order_no: `TEST-${Date.now()}` }),
         })
         const text = await res.text()
         if (res.ok) {
-          toast.success(`Webhook 连通正常（HTTP ${res.status}）`)
+          toast.success(`回调地址连通正常（HTTP ${res.status}）`)
         } else if (res.status === 401 || res.status === 403) {
           toast.info(
             `接口可正常访问，已启用签名鉴权保护（HTTP ${res.status}），配置密钥后即可正式收单`
@@ -331,8 +336,13 @@ export function ChannelsPage() {
           toast.warning(`接口响应 HTTP ${res.status}：${text.slice(0, 120)}`)
         }
       } catch (err) {
-        toast.error(errorMessage(err, 'Webhook 连通测试失败'))
+        if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+          toast.error('连通测试超时（超过 10 秒未响应），请检查回调地址或网络连通性')
+        } else {
+          toast.error(errorMessage(err, '回调地址连通测试失败'))
+        }
       } finally {
+        window.clearTimeout(timer)
         setTestingCode(null)
       }
     })
@@ -368,7 +378,7 @@ export function ChannelsPage() {
       },
       {
         to: '/hub?tab=integrations',
-        label: '渠道 Webhook',
+        label: '渠道对接',
         active: activeTab === 'integrations',
         badge: enabledChannelCount > 0 ? enabledChannelCount : undefined,
       },
@@ -863,7 +873,7 @@ export function ChannelsPage() {
 
                     <div className="space-y-1">
                       <div className="text-[11px] font-medium text-muted-foreground">
-                        Webhook 回调地址
+                        自动发货回调地址
                       </div>
                       <div className="flex min-w-0 items-center gap-1.5">
                         <code className="min-w-0 flex-1 truncate rounded-md border border-border bg-muted/40 px-2.5 py-1.5 font-mono text-[11px]">
@@ -874,7 +884,7 @@ export function ChannelsPage() {
                           variant="outline"
                           size="icon-sm"
                           className="size-8 shrink-0"
-                          onClick={() => void copyText(fullUrl, 'Webhook 地址已复制')}
+                          onClick={() => void copyText(fullUrl, '回调地址已复制')}
                           title="复制地址"
                           aria-label={`复制 ${preset.name} 的回调地址`}
                         >
@@ -956,7 +966,7 @@ export function ChannelsPage() {
                     <TableRow>
                       <TableHead>渠道名称 / 标识</TableHead>
                       <TableHead>协议类型</TableHead>
-                      <TableHead>Webhook 地址</TableHead>
+                      <TableHead>回调地址</TableHead>
                       <TableHead className="text-right">手续费率</TableHead>
                       <TableHead className="text-center">启用</TableHead>
                       <TableHead className="text-right">操作</TableHead>
@@ -994,8 +1004,8 @@ export function ChannelsPage() {
                                 type="button"
                                 variant="ghost"
                                 size="icon-sm"
-                                aria-label={`复制 ${ch.name} Webhook 地址`}
-                                onClick={() => void copyText(url, 'Webhook 地址已复制')}
+                                aria-label={`复制 ${ch.name} 回调地址`}
+                                onClick={() => void copyText(url, '回调地址已复制')}
                               >
                                 <Copy className="size-3" />
                               </Button>
