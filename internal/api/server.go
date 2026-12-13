@@ -224,6 +224,19 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 			}
 			return nil
 		},
+		ShelveFn: func(ctx context.Context, item *db.PlatformItem) error {
+			cookie, err := s.getAccountCookie(ctx, item.AccountID)
+			if err != nil {
+				return err
+			}
+			res := xianyu.ShelveItem(ctx, cookie, item.ItemID, &xianyu.MTOPOptions{
+				OnCookieUpdate: xianyu.MakeCookieUpdater(store, item.AccountID),
+			})
+			if !res.Success {
+				return fmt.Errorf("%s", res.Message)
+			}
+			return nil
+		},
 		RepriceFn: func(ctx context.Context, item *db.PlatformItem, newPriceCNY float64) error {
 			cookie, err := s.getAccountCookie(ctx, item.AccountID)
 			if err != nil {

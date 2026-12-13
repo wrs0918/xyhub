@@ -5,6 +5,7 @@ import { ArrowRight, Plus, RefreshCw, Search, Truck } from 'lucide-react'
 import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
 import { EmptyState } from '@/components/common/EmptyState'
+import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
 import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
 import { cn, errorMessage } from '@/lib/utils'
@@ -48,6 +49,11 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
   const suppliersQuery = useQuery({
     queryKey: ['suppliers'],
     queryFn: apiClient.listSuppliers,
+  })
+
+  const watchdogStatusQuery = useQuery({
+    queryKey: ['watchdog-status'],
+    queryFn: apiClient.getWatchdogStatus,
   })
 
   const products = productsQuery.data ?? []
@@ -117,6 +123,23 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
   const handleToggleRuleActive = (id: number, active: boolean) => {
     if (isLocked(`rule:toggle:${id}`)) return
     void runLocked(`rule:toggle:${id}`, () => toggleActiveMutation.mutateAsync({ id, active }))
+  }
+
+  const syncUpstreamMutation = useMutation({
+    mutationFn: () => apiClient.runWatchdog(),
+    onSuccess: (res) => {
+      void qc.invalidateQueries({ queryKey: ['products'] })
+      void qc.invalidateQueries({ queryKey: ['watchdog-status'] })
+      toast.success(
+        `已同步上游：检查 ${res.checked_count} 个，缺货 ${res.oos_count} 个，成本异常 ${res.inversion_count} 个`
+      )
+    },
+    onError: (err) => toast.error(errorMessage(err, '同步上游状态失败')),
+  })
+
+  const handleSyncUpstream = () => {
+    if (isLocked('rules:sync-upstream')) return
+    void runLocked('rules:sync-upstream', () => syncUpstreamMutation.mutateAsync())
   }
 
   const modeCounts = React.useMemo(() => {
@@ -225,6 +248,22 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
             variant="outline"
             size="sm"
             className="h-8 px-3 text-xs"
+            onClick={handleSyncUpstream}
+            disabled={isLocked('rules:sync-upstream') || syncUpstreamMutation.isPending}
+          >
+            <RefreshCw
+              className={cn(
+                'size-3.5',
+                (isLocked('rules:sync-upstream') || syncUpstreamMutation.isPending) && 'animate-spin'
+              )}
+            />
+            立即同步上游
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 px-3 text-xs"
             onClick={() => void productsQuery.refetch()}
             disabled={productsQuery.isFetching}
           >
@@ -241,6 +280,21 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
             新建规则
           </Button>
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+        <span>
+          系统每 {Math.max(1, Math.round((watchdogStatusQuery.data?.interval_sec ?? 300) / 60))} 分钟自动同步上游库存与成本
+        </span>
+        {watchdogStatusQuery.data?.last_run_at && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span>
+              最近同步：
+              <RelativeTimeTicker value={watchdogStatusQuery.data.last_run_at} />
+            </span>
+          </>
+        )}
       </div>
 
       {products.length === 0 ? (

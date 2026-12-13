@@ -1485,6 +1485,7 @@ export interface WatchdogProductCheck {
   oos_strategy?: string
   price_protected_count: number
   price_restored_count: number
+  relisted_count?: number
   affected_items?: string[]
   error?: string | null
   checked_at?: string
@@ -1499,6 +1500,7 @@ export interface WatchdogStatus {
   checked_count: number
   oos_count: number
   downshelf_count: number
+  relisted?: number
   inversion_count: number
   oos_strategy?: string
   price_protected: number

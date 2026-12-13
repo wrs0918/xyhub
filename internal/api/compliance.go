@@ -35,6 +35,7 @@ type WatchdogProductCheckResp struct {
 	OOSStrategy         string   `json:"oos_strategy,omitempty"`
 	PriceProtectedCount int      `json:"price_protected_count"`
 	PriceRestoredCount  int      `json:"price_restored_count"`
+	RelistedCount       int      `json:"relisted_count,omitempty"`
 	Error               *string  `json:"error,omitempty"`
 	CheckedAt           string   `json:"checked_at,omitempty"`
 }
@@ -50,6 +51,7 @@ type WatchdogStatusResp struct {
 	CheckedCount   int                        `json:"checked_count"`
 	OOSCount       int                        `json:"oos_count"`
 	DownshelfCount int                        `json:"downshelf_count"`
+	Relisted       int                        `json:"relisted,omitempty"`
 	PriceProtected int                        `json:"price_protected"`
 	PriceRestored  int                        `json:"price_restored"`
 	InversionCount int                        `json:"inversion_count"`
@@ -385,8 +387,8 @@ func (s *Server) recordWatchdogReport(report *watchdog.RunReport, duration time.
 	durMS := duration.Milliseconds()
 	nowStr := db.FormatUTCTime(db.NowUTC())
 
+	var snapshot WatchdogStatusResp
 	s.watchdogMu.Lock()
-	defer s.watchdogMu.Unlock()
 	s.watchdogActive = false
 	s.watchdogState.LastRunAt = &nowStr
 	s.watchdogState.LastDurationMS = &durMS
@@ -394,10 +396,21 @@ func (s *Server) recordWatchdogReport(report *watchdog.RunReport, duration time.
 	if err != nil {
 		eStr := err.Error()
 		s.watchdogState.LastError = &eStr
-		return s.watchdogState
+		snapshot = s.watchdogState
+		s.watchdogMu.Unlock()
+		s.EmitEvent("watchdog.updated", map[string]any{
+			"checked":   snapshot.CheckedCount,
+			"oos":       snapshot.OOSCount,
+			"inversion": snapshot.InversionCount,
+			"relisted":  snapshot.Relisted,
+			"error":     eStr,
+		})
+		return snapshot
 	}
 	if report == nil {
-		return s.watchdogState
+		snapshot = s.watchdogState
+		s.watchdogMu.Unlock()
+		return snapshot
 	}
 
 	oosCnt := 0
@@ -427,6 +440,8 @@ func (s *Server) recordWatchdogReport(report *watchdog.RunReport, duration time.
 			action = "price_hike"
 		case r.PriceRestoredCount > 0:
 			action = "price_restored"
+		case r.RelistedCount > 0:
+			action = "reshelf"
 		case r.DownshelfCount > 0:
 			action = "downshelf"
 		case !r.OK:
@@ -468,6 +483,7 @@ func (s *Server) recordWatchdogReport(report *watchdog.RunReport, duration time.
 			OOSStrategy:         r.OOSStrategy,
 			PriceProtectedCount: r.PriceProtectedCount,
 			PriceRestoredCount:  r.PriceRestoredCount,
+			RelistedCount:       r.RelistedCount,
 			Error:               errPtr,
 			CheckedAt:           nowStr,
 		})
@@ -476,12 +492,22 @@ func (s *Server) recordWatchdogReport(report *watchdog.RunReport, duration time.
 	s.watchdogState.CheckedCount = report.Checked
 	s.watchdogState.OOSCount = oosCnt
 	s.watchdogState.DownshelfCount = report.Downshelved
+	s.watchdogState.Relisted = report.Relisted
 	s.watchdogState.PriceProtected = report.PriceProtected
 	s.watchdogState.PriceRestored = report.PriceRestored
 	s.watchdogState.InversionCount = invCnt
 	s.watchdogState.LastError = nil
 	s.watchdogState.Results = results
-	return s.watchdogState
+	snapshot = s.watchdogState
+	s.watchdogMu.Unlock()
+
+	s.EmitEvent("watchdog.updated", map[string]any{
+		"checked":   snapshot.CheckedCount,
+		"oos":       snapshot.OOSCount,
+		"inversion": snapshot.InversionCount,
+		"relisted":  snapshot.Relisted,
+	})
+	return snapshot
 }
 
 func (s *Server) handleWatchdogRun(w http.ResponseWriter, r *http.Request) {

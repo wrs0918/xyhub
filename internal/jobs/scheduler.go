@@ -941,10 +941,10 @@ func (s *Scheduler) watchdogTick(ctx context.Context) {
 		slog.Warn("scheduler watchdogTick read automation_enabled failed (fail-closed)", "error", aErr)
 		return
 	}
-	if !autoEnabled || s.Watchdog == nil {
+	if s.Watchdog == nil {
 		return
 	}
-	intervalSec := 600
+	intervalSec := 300
 	if raw, found, gErr := s.Store.GetSetting(ctx, "watchdog_interval_sec", ""); gErr != nil {
 		slog.Warn("scheduler read watchdog_interval_sec failed", "error", gErr)
 	} else if found {
@@ -961,8 +961,14 @@ func (s *Scheduler) watchdogTick(ctx context.Context) {
 	s.mu.Unlock()
 
 	wdStart := time.Now()
-	if _, err := s.Watchdog.RunOnce(ctx); err != nil {
-		slog.Warn("scheduler watchdog run failed", "duration_ms", time.Since(wdStart).Milliseconds(), "error", err)
+	var err error
+	if !autoEnabled {
+		_, err = s.Watchdog.RunOnceWithOptions(ctx, watchdog.RunOptions{ProbeOnly: true})
+	} else {
+		_, err = s.Watchdog.RunOnce(ctx)
+	}
+	if err != nil {
+		slog.Warn("scheduler watchdog run failed", "duration_ms", time.Since(wdStart).Milliseconds(), "probe_only", !autoEnabled, "error", err)
 	}
 }
 

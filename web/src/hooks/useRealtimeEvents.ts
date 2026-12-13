@@ -249,6 +249,14 @@ export function useRealtimeEvents(enabled: boolean): RealtimeState {
         void qc.invalidateQueries({ queryKey: ['exposure-insights'] })
         void qc.invalidateQueries({ queryKey: ['dashboard'] })
       })
+
+      source.addEventListener('watchdog.updated', () => {
+        markEvent('watchdog.updated')
+        void qc.invalidateQueries({ queryKey: ['products'] })
+        void qc.invalidateQueries({ queryKey: ['watchdog-status'] })
+        void qc.invalidateQueries({ queryKey: ['dashboard'] })
+        void qc.invalidateQueries({ queryKey: ['items'] })
+      })
     }
 
     const scheduleReconnect = () => {

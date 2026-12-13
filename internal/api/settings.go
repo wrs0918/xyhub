@@ -124,7 +124,7 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		}
 	}
 
-	watchdogIntervalSec := 600
+	watchdogIntervalSec := 300
 	if raw, found, _ := s.Store.GetSetting(ctx, "watchdog_interval_sec", ""); found {
 		if n, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && n >= 60 && n <= 86400 {
 			watchdogIntervalSec = n

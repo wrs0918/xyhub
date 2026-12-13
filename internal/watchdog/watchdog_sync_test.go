@@ -1,0 +1,217 @@
+package watchdog
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/suppliers"
+)
+
+func TestWatchdog_ProbeOnlySkipsSideEffects(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	// Verify EnsurePhase2Migrations idempotency
+	if err := db.EnsurePhase2Migrations(ctx, store.DB); err != nil {
+		t.Fatalf("EnsurePhase2Migrations #1: %v", err)
+	}
+	if err := db.EnsurePhase2Migrations(ctx, store.DB); err != nil {
+		t.Fatalf("EnsurePhase2Migrations #2: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"sku-oos","name":"OOS Item","price":2.0,"stock":0,"inStock":false}`))
+	}))
+	defer srv.Close()
+
+	nowStr := db.FormatUTCTime(time.Now().UTC())
+	res, _ := store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, created_at, updated_at) VALUES ('acc1', 'Shop', ?, ?)`, nowStr, nowStr)
+	accID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO suppliers (name, adapter, base_url, api_key, config_json, enabled, created_at, updated_at)
+		VALUES ('HTTP-Upstream', 'generic_http', ?, 'sk_probe_only', '{"fx":7.0,"currency":"USD","product":{"path":"/products/{upstream_sku}"}}', 1, ?, ?)
+	`, srv.URL+"/v1", nowStr, nowStr)
+	supID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, supplier_id, upstream_sku, margin_guard, min_profit_cny, active, auto_downshelf_on_oos, oos_strategy, created_at, updated_at)
+		VALUES ('P-OOS', 'OOS Item', 50, 'supplier', ?, 'sku-oos', 1, 5, 1, 1, 'downshelf', ?, ?)
+	`, supID, nowStr, nowStr)
+	prodID, _ := res.LastInsertId()
+
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, created_at, updated_at)
+		VALUES (?, ?, 'item-online-1', 'OOS Item', 50, 1, 'online', ?, ?)
+	`, accID, prodID, nowStr, nowStr)
+
+	var downshelfCalls, shelveCalls, repriceCalls, notifyCalls, onReportCalls int
+	wd := &Watchdog{
+		Store:        store,
+		SupplierOpts: []suppliers.BuildOption{suppliers.WithHTTPClient(srv.Client()), suppliers.WithAllowPrivate(true)},
+		DownshelfFn: func(ctx context.Context, item *db.PlatformItem) error {
+			downshelfCalls++
+			return nil
+		},
+		ShelveFn: func(ctx context.Context, item *db.PlatformItem) error {
+			shelveCalls++
+			return nil
+		},
+		RepriceFn: func(ctx context.Context, item *db.PlatformItem, newPriceCNY float64) error {
+			repriceCalls++
+			return nil
+		},
+		NotifyFn: func(ctx context.Context, event, title, markdown string) error {
+			notifyCalls++
+			return nil
+		},
+		OnReport: func(report *RunReport, duration time.Duration, err error) {
+			onReportCalls++
+		},
+	}
+
+	report, err := wd.RunOnceWithOptions(ctx, RunOptions{ProbeOnly: true})
+	if err != nil {
+		t.Fatalf("RunOnceWithOptions(ProbeOnly): %v", err)
+	}
+	if report.Checked != 1 || report.Alerted != 1 {
+		t.Fatalf("unexpected report: checked=%d alerted=%d", report.Checked, report.Alerted)
+	}
+	if downshelfCalls != 0 || shelveCalls != 0 || repriceCalls != 0 || notifyCalls != 0 {
+		t.Fatalf("ProbeOnly must not call side-effect callbacks: down=%d shelve=%d reprice=%d notify=%d",
+			downshelfCalls, shelveCalls, repriceCalls, notifyCalls)
+	}
+	if onReportCalls != 1 {
+		t.Fatalf("OnReport calls = %d, want 1", onReportCalls)
+	}
+
+	var upStock int
+	var upCost float64
+	var checkedAt string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT upstream_stock, upstream_cost_cny, upstream_checked_at FROM products WHERE id = ?`, prodID).Scan(&upStock, &upCost, &checkedAt); err != nil {
+		t.Fatalf("read product upstream cols: %v", err)
+	}
+	if upStock != 0 || upCost != 14.0 || checkedAt == "" {
+		t.Fatalf("unexpected upstream cols: stock=%d cost=%v checked_at=%q", upStock, upCost, checkedAt)
+	}
+}
+
+func TestWatchdog_DownshelfMarkerAndAutoRelistOnlyMarkedItems(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	var stock atomic.Int64
+	stock.Store(0)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if stock.Load() <= 0 {
+			_, _ = w.Write([]byte(`{"id":"sku-1","name":"Figma","price":2.0,"stock":0,"inStock":false}`))
+		} else {
+			_, _ = w.Write([]byte(`{"id":"sku-1","name":"Figma","price":2.0,"stock":15,"inStock":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	nowStr := db.FormatUTCTime(time.Now().UTC())
+	res, _ := store.DB.ExecContext(ctx, `INSERT INTO accounts (account_id, nickname, created_at, updated_at) VALUES ('acc1', 'Shop', ?, ?)`, nowStr, nowStr)
+	accID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO suppliers (name, adapter, base_url, api_key, config_json, enabled, created_at, updated_at)
+		VALUES ('HTTP-Upstream', 'generic_http', ?, 'sk_relist', '{"fx":7.0,"currency":"USD","product":{"path":"/products/{upstream_sku}"}}', 1, ?, ?)
+	`, srv.URL+"/v1", nowStr, nowStr)
+	supID, _ := res.LastInsertId()
+
+	res, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, supplier_id, upstream_sku, margin_guard, min_profit_cny, active, auto_downshelf_on_oos, oos_strategy, created_at, updated_at)
+		VALUES ('P-FIGMA', 'Figma', 39.9, 'supplier', ?, 'sku-1', 1, 5, 1, 1, 'downshelf', ?, ?)
+	`, supID, nowStr, nowStr)
+	prodID, _ := res.LastInsertId()
+
+	// Item 1: online -> watchdog downshelves and marks oos_downshelved=1
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, created_at, updated_at)
+		VALUES (?, ?, 'item-auto', 'Figma Auto', 39.9, 1, 'online', ?, ?)
+	`, accID, prodID, nowStr, nowStr)
+
+	// Item 2: manually offline (oos_downshelved=0) -> must NEVER be auto-relisted
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, created_at, updated_at)
+		VALUES (?, ?, 'item-manual-offline', 'Figma Manual', 39.9, 1, 'offline', ?, ?)
+	`, accID, prodID, nowStr, nowStr)
+
+	var downshelvedIDs []string
+	var shelvedIDs []string
+	var notifyEvents []string
+	wd := &Watchdog{
+		Store:        store,
+		SupplierOpts: []suppliers.BuildOption{suppliers.WithHTTPClient(srv.Client()), suppliers.WithAllowPrivate(true)},
+		DownshelfFn: func(ctx context.Context, item *db.PlatformItem) error {
+			downshelvedIDs = append(downshelvedIDs, item.ItemID)
+			return nil
+		},
+		ShelveFn: func(ctx context.Context, item *db.PlatformItem) error {
+			shelvedIDs = append(shelvedIDs, item.ItemID)
+			return nil
+		},
+		NotifyFn: func(ctx context.Context, event, title, markdown string) error {
+			notifyEvents = append(notifyEvents, event+":"+title)
+			return nil
+		},
+	}
+
+	// Pass 1: OOS -> downshelf item-auto and set oos_downshelved=1
+	rep1, err := wd.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce #1: %v", err)
+	}
+	if rep1.Downshelved != 1 || len(downshelvedIDs) != 1 || downshelvedIDs[0] != "item-auto" {
+		t.Fatalf("pass 1 downshelf mismatch: rep=%+v ids=%v", rep1, downshelvedIDs)
+	}
+
+	var status1 string
+	var marked1 int
+	_ = store.Reader().QueryRowContext(ctx, `SELECT status, oos_downshelved FROM platform_items WHERE item_id = 'item-auto'`).Scan(&status1, &marked1)
+	if status1 != "offline" || marked1 != 1 {
+		t.Fatalf("item-auto after downshelf: status=%q oos_downshelved=%d", status1, marked1)
+	}
+
+	// Pass 2: Restocked -> auto re-shelve ONLY item-auto, leave item-manual-offline untouched
+	stock.Store(15)
+	rep2, err := wd.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce #2: %v", err)
+	}
+	if rep2.Relisted != 1 || len(shelvedIDs) != 1 || shelvedIDs[0] != "item-auto" {
+		t.Fatalf("pass 2 relist mismatch: rep=%+v shelvedIDs=%v", rep2, shelvedIDs)
+	}
+	if len(rep2.Results) != 1 || rep2.Results[0].RelistedCount != 1 {
+		t.Fatalf("pass 2 result RelistedCount mismatch: %+v", rep2.Results)
+	}
+
+	_ = store.Reader().QueryRowContext(ctx, `SELECT status, oos_downshelved FROM platform_items WHERE item_id = 'item-auto'`).Scan(&status1, &marked1)
+	if status1 != "online" || marked1 != 0 {
+		t.Fatalf("item-auto after relist: status=%q oos_downshelved=%d", status1, marked1)
+	}
+	var status2 string
+	var marked2 int
+	_ = store.Reader().QueryRowContext(ctx, `SELECT status, oos_downshelved FROM platform_items WHERE item_id = 'item-manual-offline'`).Scan(&status2, &marked2)
+	if status2 != "offline" || marked2 != 0 {
+		t.Fatalf("item-manual-offline must remain untouched: status=%q oos_downshelved=%d", status2, marked2)
+	}
+}
