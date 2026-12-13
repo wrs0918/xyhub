@@ -1,10 +1,11 @@
+import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Database, Loader2, Pencil, Trash2 } from 'lucide-react'
 import { CopyableText } from '@/components/common/CopyableText'
 import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
 import { StatusBadge } from '@/components/common/StatusBadge'
 import { apiClient } from '@/lib/api'
-import { computeProfitFloor, effectiveSellPrice } from '@/lib/pricing'
+import { computeProfitFloor } from '@/lib/pricing'
 import { getStockStatusToneMeta } from '@/lib/status-tokens'
 import { cn, formatPrice } from '@/lib/utils'
 import type { DeliveryProduct } from '@/types/index'
@@ -47,14 +48,51 @@ function aiBargainBadge(
   if (floor === null) {
     return { label: 'AI不议价（无进价）', tone: 'neutral' }
   }
-  const effPrice = effectiveSellPrice(p)
-  if (effPrice > 0 && floor >= effPrice - 1e-6) {
-    return { label: 'AI不让价（保底≥售价）', tone: 'warning' }
+  if (
+    (p.listing_online_count ?? 0) > 0 &&
+    p.listing_min_price_cny &&
+    floor >= p.listing_min_price_cny - 1e-6
+  ) {
+    return { label: 'AI不让价（保底≥在售价）', tone: 'warning' }
   }
   if (bargainOn) {
     return { label: `AI议价最低 ${formatPrice(floor)}`, tone: 'success' }
   }
   return { label: `AI议价最低 ${formatPrice(floor)}（未开启）`, tone: 'neutral' }
+}
+
+function getLinkedListingsMeta(p: DeliveryProduct): {
+  label: string
+  to: string
+  variant: 'online' | 'bound_offline' | 'unbound'
+} {
+  if ((p.listing_online_count ?? 0) > 0) {
+    const priceText = p.listing_min_price_cny
+      ? p.listing_max_price_cny &&
+        Math.abs(p.listing_max_price_cny - p.listing_min_price_cny) > 1e-6
+        ? `${formatPrice(p.listing_min_price_cny)}–${formatPrice(p.listing_max_price_cny)}`
+        : formatPrice(p.listing_min_price_cny)
+      : null
+    return {
+      label: priceText
+        ? `在售 ${p.listing_online_count} 件 · ${priceText} →`
+        : `在售 ${p.listing_online_count} 件 →`,
+      to: `/items?productId=${p.id}`,
+      variant: 'online',
+    }
+  }
+  if ((p.listing_total_count ?? 0) > 0) {
+    return {
+      label: `已绑 ${p.listing_total_count} 件（未在售）→`,
+      to: `/items?productId=${p.id}`,
+      variant: 'bound_offline',
+    }
+  }
+  return {
+    label: '未绑定商品 · 去绑定 →',
+    to: '/items?unbound=1',
+    variant: 'unbound',
+  }
 }
 
 export function RulesListView({
@@ -66,6 +104,7 @@ export function RulesListView({
   onDelete,
   onOpenStock,
 }: RulesListViewProps) {
+  const navigate = useNavigate()
   const aiCfg = useQuery({
     queryKey: ['ai-cs-config'],
     queryFn: () => apiClient.getAiCsConfig(),
@@ -94,21 +133,6 @@ export function RulesListView({
                         label={p.active ? '已启用' : '已暂停'}
                         dot={Boolean(p.active)}
                       />
-                      {(p.listing_online_count ?? 0) > 0 && p.listing_min_price_cny ? (
-                        <span className="text-sm font-semibold text-foreground tabular-nums">
-                          {p.listing_max_price_cny &&
-                          Math.abs(p.listing_max_price_cny - p.listing_min_price_cny) > 1e-6
-                            ? `${formatPrice(p.listing_min_price_cny)}–${formatPrice(p.listing_max_price_cny)}`
-                            : formatPrice(p.listing_min_price_cny)}
-                          <span className="ml-1 text-[11px] font-normal text-muted-foreground">
-                            ({p.listing_online_count}个在售)
-                          </span>
-                        </span>
-                      ) : (
-                        <span className="text-xs text-muted-foreground tabular-nums">
-                          未上架 · 默认 {formatPrice(p.default_price_cny)}
-                        </span>
-                      )}
                     </div>
                     <div className="font-medium text-sm leading-snug break-words">{p.name}</div>
                     <div>
@@ -119,6 +143,25 @@ export function RulesListView({
                         truncateMaxWidth="max-w-[200px]"
                       />
                     </div>
+                    {(() => {
+                      const linked = getLinkedListingsMeta(p)
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => navigate(linked.to)}
+                          className={cn(
+                            'inline-flex min-h-8 items-center rounded-md px-2 py-1 text-xs font-medium tabular-nums transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                            linked.variant === 'online'
+                              ? 'bg-primary/[0.08] text-primary hover:bg-primary/15 dark:bg-primary/20 dark:text-blue-200'
+                              : linked.variant === 'bound_offline'
+                                ? 'bg-muted text-foreground hover:bg-muted/80'
+                                : 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300'
+                          )}
+                        >
+                          {linked.label}
+                        </button>
+                      )
+                    })()}
                   </div>
                   <Switch
                     checked={Boolean(p.active)}
@@ -278,7 +321,7 @@ export function RulesListView({
             <TableRow>
               <TableHead>规则名称</TableHead>
               <TableHead>发货模式</TableHead>
-              <TableHead className="text-right">闲鱼标价</TableHead>
+              <TableHead className="text-right">关联商品</TableHead>
               <TableHead>风控与保护</TableHead>
               <TableHead className="text-center">库存状态</TableHead>
               <TableHead className="text-center">状态</TableHead>
@@ -325,26 +368,25 @@ export function RulesListView({
                     <StatusBadge tone="neutral" label={modeMeta.shortLabel} />
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {(p.listing_online_count ?? 0) > 0 && p.listing_min_price_cny ? (
-                      <div className="space-y-0.5">
-                        <div className="font-medium text-foreground">
-                          {p.listing_max_price_cny &&
-                          Math.abs(p.listing_max_price_cny - p.listing_min_price_cny) > 1e-6
-                            ? `${formatPrice(p.listing_min_price_cny)}–${formatPrice(p.listing_max_price_cny)}`
-                            : formatPrice(p.listing_min_price_cny)}
-                        </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {p.listing_online_count} 个在售宝贝
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-0.5">
-                        <div className="text-xs text-muted-foreground">未上架</div>
-                        <div className="text-[11px] text-muted-foreground">
-                          默认 {formatPrice(p.default_price_cny)}
-                        </div>
-                      </div>
-                    )}
+                    {(() => {
+                      const linked = getLinkedListingsMeta(p)
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => navigate(linked.to)}
+                          className={cn(
+                            'inline-flex min-h-8 items-center rounded-md px-2 py-1 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                            linked.variant === 'online'
+                              ? 'text-primary hover:bg-primary/[0.08] dark:text-blue-300'
+                              : linked.variant === 'bound_offline'
+                                ? 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                                : 'text-amber-700 hover:bg-amber-500/12 dark:text-amber-300'
+                          )}
+                        >
+                          {linked.label}
+                        </button>
+                      )
+                    })()}
                   </TableCell>
                   <TableCell>
                     <div className="flex flex-wrap items-center gap-1">

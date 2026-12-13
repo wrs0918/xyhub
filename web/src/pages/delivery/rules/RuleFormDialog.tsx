@@ -25,7 +25,6 @@ import type {
 } from '@/types/index'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -56,7 +55,6 @@ import {
   WARRANTY_OPTIONS,
   type RuleFormState,
 } from './ruleHelpers'
-import { PriceSuggestPanel } from './PriceSuggestPanel'
 
 export interface RuleFormDialogProps {
   open: boolean
@@ -86,7 +84,6 @@ export function RuleFormDialog({
   const [showWebhookChoice, setShowWebhookChoice] = React.useState(initialShowWebhook)
   const [missingSlotConfirmOpen, setMissingSlotConfirmOpen] = React.useState(false)
   const [debouncedSku, setDebouncedSku] = React.useState(initialForm.upstream_sku)
-  const [syncListings, setSyncListings] = React.useState(false)
 
   React.useEffect(() => {
     if (open) {
@@ -95,7 +92,6 @@ export function RuleFormDialog({
       setShowAdvancedInModal(false)
       setShowWebhookChoice(initialShowWebhook)
       setMissingSlotConfirmOpen(false)
-      setSyncListings(false)
     }
   }, [open, initialForm, initialShowWebhook])
 
@@ -145,31 +141,9 @@ export function RuleFormDialog({
           : null
       : null
 
-  const numericPrice = Number(form.default_price_cny) || 0
   const numericMinProfit = Math.max(0, Number(form.min_profit_cny) || 0)
   const profitFloor = computeProfitFloor(effectiveCost, numericMinProfit)
-  const estimatedMargin =
-    effectiveCost !== null && numericPrice > 0
-      ? Math.round((numericPrice - effectiveCost) * 100) / 100
-      : null
-  const isMarginBelowMinProfit =
-    estimatedMargin !== null && numericMinProfit > 0 && estimatedMargin < numericMinProfit - 1e-6
-
-  const defaultMarketKeyword = React.useMemo(() => {
-    const firstKw = form.title_keywords
-      .split(/[,，\n]+/)
-      .map((s) => s.trim())
-      .find(Boolean)
-    return firstKw || form.name.trim()
-  }, [form.title_keywords, form.name])
-
-  const maxCostPlaceholder = React.useMemo(() => {
-    const derived = numericPrice - numericMinProfit
-    if (numericPrice > 0 && derived > 0) {
-      return `留空 = 售价 − 净利 = ¥${derived.toFixed(2)}`
-    }
-    return '留空按售价减净利计算'
-  }, [numericPrice, numericMinProfit])
+  const maxCostPlaceholder = '留空则按 买家实付 − 最低净利 自动核算'
 
   const handleModeCardSelect = (nextMode: DeliveryMode) => {
     setForm((prev) => {
@@ -218,7 +192,6 @@ export function RuleFormDialog({
       const payload: DeliveryProductInput = {
         sku_code: resolvedSkuCode,
         name: form.name.trim(),
-        default_price_cny: Number(form.default_price_cny) || 0,
         delivery_mode: form.delivery_mode,
         delivery_template: resolvedTemplate,
         title_keywords: keywords,
@@ -256,44 +229,14 @@ export function RuleFormDialog({
       }
       return apiClient.createProduct(payload)
     },
-    onSuccess: async () => {
+    onSuccess: () => {
       toast.success(
         editing
           ? '发货规则已保存，可点击「测试发货」验证输出内容'
           : '发货规则已创建，可前往「商品管理」绑定到在售商品'
       )
-      const shouldSync =
-        Boolean(editing) &&
-        syncListings &&
-        (editing?.listing_online_count ?? 0) > 0 &&
-        numericPrice > 0
-      const editId = editing?.id
-      const targetPrice = numericPrice
       onOpenChange(false)
       void qc.invalidateQueries({ queryKey: ['products'] })
-
-      if (shouldSync && editId) {
-        try {
-          const syncRes = await apiClient.syncProductPrice(editId, targetPrice)
-          const parts: string[] = [`已同步 ${syncRes.updated} 个宝贝改价`]
-          if (syncRes.skipped > 0) {
-            parts.push(`${syncRes.skipped} 个缺货保护中补货后生效`)
-          }
-          if (syncRes.failed > 0) {
-            const firstErr = syncRes.results.find((r) => r.status === 'failed')?.message
-            parts.push(`${syncRes.failed} 个失败${firstErr ? `：${firstErr}` : ''}`)
-          }
-          if (syncRes.failed > 0) {
-            toast.warning(parts.join('，'))
-          } else {
-            toast.success(parts.join('，'))
-          }
-          void qc.invalidateQueries({ queryKey: ['products'] })
-          void qc.invalidateQueries({ queryKey: ['items'] })
-        } catch (err) {
-          toast.error(errorMessage(err, '同步闲鱼在售宝贝改价失败'))
-        }
-      }
     },
     onError: (err) => toast.error(errorMessage(err, '保存发货规则失败')),
   })
@@ -330,15 +273,6 @@ export function RuleFormDialog({
     if (form.delivery_mode !== 'text' && !hasContentPlaceholder(form.delivery_template)) {
       setMissingSlotConfirmOpen(true)
       return
-    }
-    if (
-      form.delivery_mode === 'supplier' &&
-      effectiveCost !== null &&
-      profitFloor !== null &&
-      numericPrice > 0 &&
-      numericPrice < profitFloor - 1e-6
-    ) {
-      toast.warning(`售价低于保底价 ¥${profitFloor.toFixed(2)}，买家下单会被防亏本拦截`)
     }
     void runLocked('rule:save', () => saveMutation.mutateAsync(undefined))
   }
@@ -468,105 +402,34 @@ export function RuleFormDialog({
               )}
             </div>
 
-            {/* Clean 2-Col Row for Rule Name + Price */}
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div className="min-w-0 space-y-1.5 sm:col-span-2">
-                <Label htmlFor="rule-name" className="text-xs font-medium">
-                  规则名称 *
-                </Label>
-                <Input
-                  id="rule-name"
-                  className="h-9"
-                  placeholder="例如：PS教程百度网盘 / 影视会员月卡激活码"
-                  value={form.name}
-                  onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-                />
-              </div>
-              <div className="min-w-0 space-y-1.5">
-                <Label htmlFor="rule-price" className="text-xs font-medium">
-                  默认售价 (¥)
-                </Label>
-                <Input
-                  id="rule-price"
-                  type="number"
-                  step="0.01"
-                  className="h-9 tabular-nums"
-                  value={form.default_price_cny}
-                  onChange={(e) => setForm((f) => ({ ...f, default_price_cny: e.target.value }))}
-                />
-                {effectiveCost !== null && estimatedMargin !== null ? (
-                  <p
-                    className={cn(
-                      'text-[11px] leading-snug tabular-nums',
-                      isMarginBelowMinProfit
-                        ? 'font-medium text-amber-700 dark:text-amber-300'
-                        : 'text-muted-foreground'
-                    )}
-                  >
-                    每单约赚 {formatPrice(estimatedMargin)}
-                    {isMarginBelowMinProfit &&
-                      ` · 低于最低净利 ¥${numericMinProfit}，买家下单会被防亏本拦截`}
-                    {profitFloor !== null &&
-                      (profitFloor >= numericPrice - 1e-6
-                        ? ' · 保底≥售价，AI 不让价'
-                        : ` · AI 议价最低 ${formatPrice(profitFloor)}`)}
-                  </p>
-                ) : (
-                  <p className="text-[11px] leading-snug text-muted-foreground">
-                    新发布宝贝和其他渠道的默认价；闲鱼标价以「商品管理」为准
-                  </p>
-                )}
-              </div>
+            {/* Full-Width Rule Name */}
+            <div className="min-w-0 space-y-1.5">
+              <Label htmlFor="rule-name" className="text-xs font-medium">
+                规则名称 *
+              </Label>
+              <Input
+                id="rule-name"
+                className="h-9"
+                placeholder="例如：PS教程百度网盘 / 影视会员月卡激活码"
+                value={form.name}
+                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+              />
+              {editing && (editing.listing_online_count ?? 0) > 0 && (
+                <p className="rounded-lg border bg-muted/20 px-3 py-2 text-xs text-muted-foreground tabular-nums">
+                  已关联 {editing.listing_online_count} 件闲鱼在售宝贝
+                  {editing.listing_min_price_cny
+                    ? `（当前闲鱼标价 ${
+                        editing.listing_max_price_cny &&
+                        Math.abs(editing.listing_max_price_cny - editing.listing_min_price_cny) >
+                          1e-6
+                          ? `${formatPrice(editing.listing_min_price_cny)}–${formatPrice(editing.listing_max_price_cny)}`
+                          : formatPrice(editing.listing_min_price_cny)
+                      }）`
+                    : ''}
+                  · 售价统一在「商品管理」修改
+                </p>
+              )}
             </div>
-
-            {editing && (editing.listing_online_count ?? 0) > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-xs">
-                <div className="text-muted-foreground tabular-nums">
-                  闲鱼在售：
-                  <strong className="font-semibold text-foreground">
-                    {editing.listing_min_price_cny
-                      ? editing.listing_max_price_cny &&
-                        Math.abs(editing.listing_max_price_cny - editing.listing_min_price_cny) > 1e-6
-                        ? `${formatPrice(editing.listing_min_price_cny)}–${formatPrice(editing.listing_max_price_cny)}`
-                        : formatPrice(editing.listing_min_price_cny)
-                      : '—'}
-                  </strong>
-                  {' · '}
-                  {editing.listing_online_count} 个宝贝
-                </div>
-                <div className="flex items-center gap-2">
-                  <Checkbox
-                    id="rule-sync-listings"
-                    checked={syncListings}
-                    onCheckedChange={(checked) => setSyncListings(Boolean(checked))}
-                  />
-                  <Label
-                    htmlFor="rule-sync-listings"
-                    className="cursor-pointer text-xs font-normal text-foreground tabular-nums"
-                  >
-                    保存时把这 {editing.listing_online_count} 个在售宝贝也改成{' '}
-                    {numericPrice > 0 ? formatPrice(numericPrice) : '新售价'}
-                  </Label>
-                </div>
-              </div>
-            )}
-
-            {/* Xianyu Peer Price Suggestion Panel */}
-            <PriceSuggestPanel
-              key={editing ? `edit-${editing.id}` : 'new-rule'}
-              defaultKeyword={defaultMarketKeyword}
-              productName={form.name}
-              productId={editing?.id}
-              costCny={effectiveCost}
-              minProfitCny={numericMinProfit}
-              currentPrice={numericPrice}
-              onApply={(price) => {
-                setForm((f) => ({ ...f, default_price_cny: String(price) }))
-                if (editing && (editing.listing_online_count ?? 0) > 0) {
-                  toast.info('勾选「同步到在售宝贝」后保存，闲鱼标价才会改')
-                }
-              }}
-            />
 
             {/* Stock Mode Hint right below when selected */}
             {form.delivery_mode === 'stock' && (
@@ -699,6 +562,34 @@ export function RuleFormDialog({
                         </Button>
                       </div>
                     )}
+                  </div>
+                </div>
+
+                {/* Supplier Mode Min Profit & Real-time Profit Floor Card */}
+                <div className="grid gap-3 border-t pt-3 sm:grid-cols-2">
+                  <div className="min-w-0 space-y-1.5">
+                    <Label htmlFor="rule-min-profit" className="text-xs">
+                      单笔最低净利 (¥)
+                    </Label>
+                    <Input
+                      id="rule-min-profit"
+                      type="number"
+                      step="0.5"
+                      className="h-9 bg-background text-xs tabular-nums"
+                      value={form.min_profit_cny}
+                      onChange={(e) => setForm((f) => ({ ...f, min_profit_cny: e.target.value }))}
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      AI 议价保底和防亏本熔断共用
+                    </p>
+                  </div>
+                  <div className="min-w-0 space-y-1 rounded-md border bg-background px-3 py-2">
+                    <div className="text-xs font-medium text-foreground">防亏保底价 / AI 议价底线</div>
+                    <p className="text-[11px] leading-relaxed text-muted-foreground tabular-nums">
+                      {effectiveCost !== null && profitFloor !== null
+                        ? `防亏保底价 ${formatPrice(profitFloor)}（进价 ${formatPrice(effectiveCost)} + 最低净利 ¥${numericMinProfit}，低于此价自动拦截采购 / AI 议价最低价）`
+                        : '请输入上游商品编号查询进价，获取进价后将实时计算防亏保底价'}
+                    </p>
                   </div>
                 </div>
               </div>
@@ -894,36 +785,41 @@ export function RuleFormDialog({
 
                   {/* Margin Guard & OOS protection */}
                   <div className="space-y-3 rounded-lg border bg-background p-3">
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <div className="min-w-0 space-y-1">
-                        <Label htmlFor="rule-min-profit" className="text-xs">
-                          单笔最低净利 (¥)
-                        </Label>
-                        <Input
-                          id="rule-min-profit"
-                          type="number"
-                          step="0.5"
-                          className="h-8 text-xs"
-                          value={form.min_profit_cny}
-                          onChange={(e) =>
-                            setForm((f) => ({ ...f, min_profit_cny: e.target.value }))
-                          }
-                        />
-                        <p className="text-[11px] text-muted-foreground">
-                          AI 议价保底和防亏本熔断共用
-                        </p>
+                    {form.delivery_mode !== 'supplier' && (
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div className="min-w-0 space-y-1">
+                          <Label htmlFor="rule-min-profit" className="text-xs">
+                            单笔最低净利 (¥)
+                          </Label>
+                          <Input
+                            id="rule-min-profit"
+                            type="number"
+                            step="0.5"
+                            className="h-8 text-xs tabular-nums"
+                            value={form.min_profit_cny}
+                            onChange={(e) =>
+                              setForm((f) => ({ ...f, min_profit_cny: e.target.value }))
+                            }
+                          />
+                          <p className="text-[11px] text-muted-foreground">
+                            AI 议价保底和防亏本熔断共用
+                          </p>
+                        </div>
+                        <div className="min-w-0 space-y-1 rounded-md border bg-muted/25 px-2.5 py-2">
+                          <div className="text-xs font-medium text-foreground">AI 议价最低价</div>
+                          <p className="text-[11px] leading-relaxed text-muted-foreground tabular-nums">
+                            该发货模式没有进价，AI 不议价，一律按在售标价。
+                          </p>
+                        </div>
                       </div>
-                      <div className="min-w-0 space-y-1 rounded-md border bg-muted/25 px-2.5 py-2">
-                        <div className="text-xs font-medium text-foreground">AI 议价最低价</div>
-                        <p className="text-[11px] leading-relaxed text-muted-foreground tabular-nums">
-                          {effectiveCost !== null && profitFloor !== null
-                            ? `AI 议价最低价 ${formatPrice(profitFloor)}（进价 ${formatPrice(effectiveCost)} + 净利 ¥${numericMinProfit}，自动计算）。需在「智能秒回」开启「允许 AI 议价」才会让价，关闭时一律按售价。${numericPrice > 0 && profitFloor >= numericPrice - 1e-6 ? '当前保底 ≥ 售价，AI 不会让价。' : ''}`
-                            : '该发货模式没有进价，AI 不议价，一律按售价。'}
-                        </p>
-                      </div>
-                    </div>
+                    )}
 
-                    <div className="space-y-2 border-t pt-3">
+                    <div
+                      className={cn(
+                        'space-y-2',
+                        form.delivery_mode !== 'supplier' && 'border-t pt-3'
+                      )}
+                    >
                       <div className="flex items-center justify-between gap-2">
                         <div>
                           <div className="text-xs font-medium">防亏本自动熔断</div>

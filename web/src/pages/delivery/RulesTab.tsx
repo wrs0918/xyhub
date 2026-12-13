@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, Plus, RefreshCw, Search, Truck } from 'lucide-react'
+import { ArrowRight, Info, Plus, RefreshCw, Search, Truck } from 'lucide-react'
 import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
 import { EmptyState } from '@/components/common/EmptyState'
@@ -29,6 +29,16 @@ import { RuleFormDialog } from './rules/RuleFormDialog'
 import { RuleDryRunDialog } from './rules/RuleDryRunDialog'
 
 export type { RulePrefill }
+
+const PRICING_GUIDE_DISMISSED_KEY = 'xyhub_delivery_pricing_guide_dismissed'
+
+function readPricingGuideDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(PRICING_GUIDE_DISMISSED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
 
 export interface RulesTabProps {
   prefill?: RulePrefill | null
@@ -62,6 +72,18 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
   // Toolbar search & mode filter
   const [searchText, setSearchText] = React.useState('')
   const [modeFilter, setModeFilter] = React.useState<ModeFilterKey>('all')
+  const [pricingGuideDismissed, setPricingGuideDismissed] = React.useState<boolean>(
+    readPricingGuideDismissed
+  )
+
+  const handleDismissPricingGuide = () => {
+    setPricingGuideDismissed(true)
+    try {
+      window.localStorage.setItem(PRICING_GUIDE_DISMISSED_KEY, '1')
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   // Create / Edit modal state
   const [modalOpen, setModalOpen] = React.useState(false)
@@ -185,6 +207,31 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
 
   return (
     <div className="space-y-4">
+      {!pricingGuideDismissed && (
+        <div
+          role="region"
+          aria-label="自动发货与商品管理分工说明"
+          className="flex flex-col gap-2 rounded-lg border border-primary/25 bg-primary/[0.04] px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-2 leading-relaxed text-foreground">
+            <Info className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+            <span>
+              ① 自动发货：配置「拍下发什么、上游进价与单笔最低净利」 ➔ ②
+              商品管理：绑定闲鱼宝贝并统一管理「闲鱼售价与改价」
+            </span>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 shrink-0 self-end px-3 text-xs sm:self-center"
+            onClick={handleDismissPricingGuide}
+          >
+            知道了
+          </Button>
+        </div>
+      )}
+
       {/* Clean Single-Row Toolbar: Search + Mode Filter + Right Actions */}
       <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex flex-wrap items-center gap-2">
@@ -284,7 +331,7 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
 
       <div className="space-y-1 text-xs text-muted-foreground">
         <div>
-          发货规则管「拍下后发什么、进价多少、最低赚多少」；闲鱼标价在「商品管理」修改，或编辑规则时勾选同步。
+          发货规则管「拍下后发什么、进价多少、最低赚多少」；闲鱼标价统一在「商品管理」修改。
         </div>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span>

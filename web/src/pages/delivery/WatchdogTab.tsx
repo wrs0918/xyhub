@@ -20,6 +20,7 @@ import { StatCard } from '@/components/common/StatCard'
 import { StatusBadge } from '@/components/common/StatusBadge'
 import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
+import { computeProfitFloor } from '@/lib/pricing'
 import { cn, errorMessage, formatDateTime, formatPrice } from '@/lib/utils'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -155,13 +156,23 @@ export function WatchdogTab() {
       const check = resultMap.get(p.id)
       const upstreamStock = check?.upstream_stock ?? p.upstream_stock ?? null
       const upstreamCost = check?.upstream_cost_cny ?? p.upstream_cost_cny ?? null
-      const price = check?.default_price_cny ?? p.default_price_cny ?? 0
+      const hasOnlineListing =
+        (p.listing_online_count ?? 0) > 0 &&
+        p.listing_min_price_cny !== null &&
+        p.listing_min_price_cny !== undefined &&
+        p.listing_min_price_cny > 0
+      const onlineMinPrice = hasOnlineListing ? (p.listing_min_price_cny as number) : null
+      const onlineMaxPrice =
+        hasOnlineListing &&
+        p.listing_max_price_cny &&
+        Math.abs(p.listing_max_price_cny - (p.listing_min_price_cny as number)) > 1e-6
+          ? p.listing_max_price_cny
+          : null
+      const profitFloor = computeProfitFloor(upstreamCost, p.min_profit_cny)
       const margin =
-        check?.margin_cny !== undefined && check?.margin_cny !== null
-          ? check.margin_cny
-          : upstreamCost !== null
-            ? price - upstreamCost
-            : null
+        hasOnlineListing && onlineMinPrice !== null && upstreamCost !== null
+          ? Math.round((onlineMinPrice - upstreamCost) * 100) / 100
+          : null
       const inStock =
         check?.in_stock !== undefined && check?.in_stock !== null
           ? check.in_stock
@@ -180,7 +191,10 @@ export function WatchdogTab() {
         in_stock: inStock,
         upstream_stock: upstreamStock,
         upstream_cost_cny: upstreamCost,
-        default_price_cny: price,
+        has_online_listing: hasOnlineListing,
+        online_min_price_cny: onlineMinPrice,
+        online_max_price_cny: onlineMaxPrice,
+        profit_floor_cny: profitFloor,
         min_profit_cny: p.min_profit_cny ?? 0,
         margin_cny: margin,
         action_taken: check?.action_taken || 'none',
@@ -421,25 +435,45 @@ export function WatchdogTab() {
                         </div>
                       </div>
                       <div>
-                        <div className="text-muted-foreground">默认售价</div>
+                        <div className="text-muted-foreground">在售标价</div>
                         <div className="mt-0.5 font-semibold tabular-nums">
-                          {formatPrice(row.default_price_cny)}
+                          {row.has_online_listing && row.online_min_price_cny !== null ? (
+                            row.online_max_price_cny ? (
+                              `${formatPrice(row.online_min_price_cny)}–${formatPrice(row.online_max_price_cny)}`
+                            ) : (
+                              formatPrice(row.online_min_price_cny)
+                            )
+                          ) : (
+                            <span className="font-normal text-muted-foreground">未上架</span>
+                          )}
                         </div>
                       </div>
                       <div>
                         <div className="text-muted-foreground">单笔毛利</div>
-                        <div
-                          className={cn(
-                            'mt-0.5 font-semibold tabular-nums',
-                            isNegative
-                              ? 'text-destructive'
-                              : isInverted
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : 'text-emerald-700 dark:text-emerald-400'
-                          )}
-                        >
-                          {row.margin_cny !== null ? formatPrice(row.margin_cny) : '—'}
-                        </div>
+                        {row.has_online_listing ? (
+                          <div
+                            className={cn(
+                              'mt-0.5 font-semibold tabular-nums',
+                              isNegative
+                                ? 'text-destructive'
+                                : isInverted
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-emerald-700 dark:text-emerald-400'
+                            )}
+                          >
+                            {row.margin_cny !== null ? formatPrice(row.margin_cny) : '—'}
+                          </div>
+                        ) : row.profit_floor_cny !== null ? (
+                          <div className="mt-0.5">
+                            <StatusBadge
+                              tone="neutral"
+                              label={`保底线 ${formatPrice(row.profit_floor_cny)}`}
+                              className="text-[11px] tabular-nums"
+                            />
+                          </div>
+                        ) : (
+                          <div className="mt-0.5 text-muted-foreground">—</div>
+                        )}
                       </div>
                     </div>
 
@@ -476,7 +510,7 @@ export function WatchdogTab() {
                   <TableHead>上游供货商 / SKU</TableHead>
                   <TableHead className="text-center">库存状态</TableHead>
                   <TableHead className="text-right">最新进价</TableHead>
-                  <TableHead className="text-right">默认售价</TableHead>
+                  <TableHead className="text-right">在售标价</TableHead>
                   <TableHead>单笔毛利与保护状态</TableHead>
                   <TableHead>最近巡检</TableHead>
                 </TableRow>
@@ -538,7 +572,15 @@ export function WatchdogTab() {
                         {formatPrice(row.upstream_cost_cny)}
                       </TableCell>
                       <TableCell className="text-right tabular-nums font-medium">
-                        {formatPrice(row.default_price_cny)}
+                        {row.has_online_listing && row.online_min_price_cny !== null ? (
+                          row.online_max_price_cny ? (
+                            `${formatPrice(row.online_min_price_cny)}–${formatPrice(row.online_max_price_cny)}`
+                          ) : (
+                            formatPrice(row.online_min_price_cny)
+                          )
+                        ) : (
+                          <span className="text-xs font-normal text-muted-foreground">未上架</span>
+                        )}
                       </TableCell>
                       <TableCell className="max-w-[240px]">
                         {row.error &&
@@ -552,6 +594,16 @@ export function WatchdogTab() {
                             title={row.error}
                             className="text-[11px]"
                           />
+                        ) : !row.has_online_listing ? (
+                          row.profit_floor_cny !== null ? (
+                            <StatusBadge
+                              tone="neutral"
+                              label={`保底线 ${formatPrice(row.profit_floor_cny)}`}
+                              className="text-[11px] tabular-nums"
+                            />
+                          ) : (
+                            <StatusBadge tone="neutral" label="待巡检" className="text-[11px]" />
+                          )
                         ) : isNegative ? (
                           <StatusBadge
                             tone="danger"
