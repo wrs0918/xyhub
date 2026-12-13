@@ -1078,3 +1078,89 @@ func TestWeComBotDaemon_DisablingChannelDisconnectsWebSocket(t *testing.T) {
 	case <-time.After(400 * time.Millisecond):
 	}
 }
+
+func TestSendEmailSMTP_SSRFBlocked(t *testing.T) {
+	ctx := context.Background()
+	secretPwd := "smtp-secret-pass-9876"
+	blockedHosts := []string{
+		"127.0.0.1",
+		"10.0.0.1",
+		"192.168.1.10",
+		"169.254.169.254",
+		"100.100.100.200",
+		"localhost",
+		"metadata.google.internal",
+		"metadata.google.internal.",
+	}
+	for _, host := range blockedHosts {
+		ok, msg := SendEmailSMTP(ctx, EmailSMTPConfig{
+			SMTPHost: host,
+			SMTPPort: 465,
+			Username: "bot@example.com",
+			Password: secretPwd,
+			ToEmail:  "boss@example.com",
+		}, "测试", "正文")
+		if ok {
+			t.Fatalf("expected SSRF block for SMTP host %q, got ok", host)
+		}
+		if !strings.Contains(msg, "被拒绝") {
+			t.Fatalf("expected SSRF rejection message for %q, got: %s", host, msg)
+		}
+		if strings.Contains(msg, secretPwd) {
+			t.Fatalf("SMTP password leaked in error for %q: %s", host, msg)
+		}
+	}
+}
+
+func TestSendTelegramChannel_ProxySSRFBlocked(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	svc := NewService(store)
+	svc.AllowPrivate = false
+
+	cases := []struct {
+		name     string
+		proxyURL string
+	}{
+		{"loopback_http", "http://127.0.0.1:7890"},
+		{"loopback_socks5", "socks5://127.0.0.1:1080"},
+		{"private_http", "http://10.0.0.5:8080"},
+		{"metadata_ip", "http://169.254.169.254:80"},
+		{"metadata_host", "http://metadata.google.internal:80"},
+		{"embedded_creds", "http://user:pass@1.1.1.1:8080"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, detail := svc.sendTelegramChannel(ctx, map[string]any{
+				"bot_token": "123456:ABCDEF_secret_token",
+				"chat_id":   "99999",
+				"proxy_url": tc.proxyURL,
+			}, "测试", "正文")
+			if ok {
+				t.Fatalf("expected proxy %q to be rejected", tc.proxyURL)
+			}
+			if strings.Contains(detail, "123456:ABCDEF_secret_token") {
+				t.Fatalf("bot token leaked in error: %s", detail)
+			}
+		})
+	}
+
+	// Verify proxy transport uses safe DialContext that blocks loopback.
+	parsedProxy, err := url.Parse("http://1.1.1.1:8080")
+	if err != nil {
+		t.Fatalf("parse proxy url: %v", err)
+	}
+	client := svc.httpClient(parsedProxy)
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatalf("expected proxy client Transport with safe DialContext")
+	}
+	if _, dialErr := tr.DialContext(ctx, "tcp", "127.0.0.1:80"); dialErr == nil {
+		t.Fatal("expected proxy safe DialContext to block 127.0.0.1:80")
+	}
+}

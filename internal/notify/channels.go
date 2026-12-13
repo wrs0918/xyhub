@@ -392,11 +392,12 @@ func (s *Service) dispatchChannel(
 	switch channelID {
 	case "email_smtp":
 		return SendEmailSMTP(ctx, EmailSMTPConfig{
-			SMTPHost: cfgString(cfg, "smtp_host"),
-			SMTPPort: cfgInt(cfg, "smtp_port", 465),
-			Username: cfgString(cfg, "username"),
-			Password: cfgString(cfg, "password"),
-			ToEmail:  cfgString(cfg, "to_email"),
+			SMTPHost:     cfgString(cfg, "smtp_host"),
+			SMTPPort:     cfgInt(cfg, "smtp_port", 465),
+			Username:     cfgString(cfg, "username"),
+			Password:     cfgString(cfg, "password"),
+			ToEmail:      cfgString(cfg, "to_email"),
+			AllowPrivate: s.AllowPrivate,
 		}, title, markdown)
 
 	case "bark":
@@ -736,6 +737,20 @@ func (s *Service) sendTelegramChannel(ctx context.Context, cfg map[string]any, t
 		if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
 			return false, "Telegram 代理地址仅支持 http/https/socks5"
 		}
+		if u.User != nil {
+			return false, "Telegram 代理地址不允许内嵌账号密码"
+		}
+		validateTarget := proxyURLStr
+		if scheme == "socks5" || scheme == "socks5h" {
+			validateTarget = "http://" + u.Host
+		}
+		if _, err := security.ValidateURL(ctx, validateTarget, security.SSRFOptions{
+			AllowPrivate: s.AllowPrivate,
+			ResolveDNS:   s.HTTPClient == nil,
+			DNSTimeout:   5 * time.Second,
+		}); err != nil {
+			return false, security.Redact(fmt.Sprintf("Telegram 代理地址被拒绝: %v", err), botToken, proxyURLStr)
+		}
 		parsedProxy = u
 	}
 
@@ -782,7 +797,8 @@ func (s *Service) httpClient(proxyURL *url.URL) *http.Client {
 		return &http.Client{
 			Timeout: defaultWebhookTimeout,
 			Transport: &http.Transport{
-				Proxy: http.ProxyURL(proxyURL),
+				Proxy:       http.ProxyURL(proxyURL),
+				DialContext: newSafeDialContext(defaultWebhookTimeout, s.AllowPrivate),
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
