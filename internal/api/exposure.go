@@ -253,10 +253,23 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func shouldSkipRecentlyPolished(polishedAt string, nowUTC time.Time, force bool, hasExplicitItems bool) bool {
+	if force && hasExplicitItems {
+		return false
+	}
+	trimmed := strings.TrimSpace(polishedAt)
+	if trimmed == "" {
+		return false
+	}
+	pt, err := db.ParseUTCTime(trimmed)
+	return err == nil && nowUTC.Sub(pt) < 20*time.Hour
+}
+
 func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ItemIDs []string `json:"item_ids"`
 		Limit   int      `json:"limit"`
+		Force   bool     `json:"force"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
@@ -321,10 +334,8 @@ func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Reques
 				continue
 			}
 		}
-		if polishedAt.Valid && strings.TrimSpace(polishedAt.String) != "" {
-			if pt, pErr := db.ParseUTCTime(polishedAt.String); pErr == nil && nowUTC.Sub(pt) < 20*time.Hour {
-				continue
-			}
+		if polishedAt.Valid && shouldSkipRecentlyPolished(polishedAt.String, nowUTC, body.Force, len(wantedSet) > 0) {
+			continue
 		}
 		candidates = append(candidates, candidate{
 			ItemID:    itemID,
@@ -338,9 +349,11 @@ func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Reques
 	_ = rows.Close()
 
 	type polishResult struct {
-		ItemID  string `json:"item_id"`
-		Success bool   `json:"success"`
-		Message string `json:"message"`
+		ItemID  string         `json:"item_id"`
+		Success bool           `json:"success"`
+		Message string         `json:"message"`
+		Ret     []string       `json:"ret,omitempty"`
+		Data    map[string]any `json:"data,omitempty"`
 	}
 
 	results := make([]polishResult, 0, len(candidates))
@@ -370,6 +383,12 @@ func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Reques
 				"raw":     res.Raw,
 			})
 		}
+		var rawRet []string
+		var rawData map[string]any
+		if res.Raw != nil {
+			rawRet = res.Raw.Ret
+			rawData = res.Raw.Data
+		}
 		if res.Success {
 			polished++
 			nowStr := db.FormatUTCTime(db.NowUTC())
@@ -384,6 +403,8 @@ func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Reques
 				ItemID:  c.ItemID,
 				Success: true,
 				Message: msg,
+				Ret:     rawRet,
+				Data:    rawData,
 			})
 		} else {
 			failed++
@@ -395,6 +416,8 @@ func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Reques
 				ItemID:  c.ItemID,
 				Success: false,
 				Message: msg,
+				Ret:     rawRet,
+				Data:    rawData,
 			})
 		}
 	}

@@ -2,12 +2,16 @@ package xianyu
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wrs0918/xyhub/internal/security"
 )
 
 const (
@@ -572,13 +576,122 @@ func UnshelveItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions)
 	}
 }
 
+var polishFailureKeywords = []string{
+	"失败", "不能", "无法", "限制", "已擦亮", "上限", "频繁", "不支持", "请到", "升级",
+}
+
+func polishBusinessOutcome(data map[string]any) (bool, string) {
+	return polishBusinessOutcomeDepth(data, 0)
+}
+
+func polishBusinessOutcomeDepth(data map[string]any, depth int) (bool, string) {
+	if len(data) == 0 {
+		return true, ""
+	}
+
+	pickMsg := func(m map[string]any) string {
+		for _, k := range []string{"errorMsg", "errMsg", "msg", "message", "errorCode", "errCode", "error_code"} {
+			if v, ok := m[k]; ok && v != nil {
+				if s := strings.TrimSpace(fmt.Sprint(v)); s != "" && s != "<nil>" {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+
+	for _, k := range []string{"success", "isSuccess", "succeed"} {
+		if v, ok := data[k]; ok && v != nil {
+			switch tv := v.(type) {
+			case bool:
+				if !tv {
+					return false, firstNonEmpty(pickMsg(data), "业务返回未成功")
+				}
+			case string:
+				if strings.EqualFold(strings.TrimSpace(tv), "false") {
+					return false, firstNonEmpty(pickMsg(data), "业务返回未成功")
+				}
+			}
+		}
+	}
+
+	if v, ok := data["result"]; ok && v != nil {
+		if b, isBool := v.(bool); isBool && !b {
+			return false, firstNonEmpty(pickMsg(data), "业务返回未成功")
+		}
+	}
+
+	for _, k := range []string{"errorCode", "errCode", "error_code"} {
+		if v, ok := data[k]; ok && v != nil {
+			if s := strings.TrimSpace(fmt.Sprint(v)); s != "" && s != "<nil>" && s != "0" {
+				return false, firstNonEmpty(pickMsg(data), s)
+			}
+		}
+	}
+
+	if v, ok := data["code"]; ok && v != nil {
+		codeStr := strings.TrimSpace(fmt.Sprint(v))
+		switch strings.ToUpper(codeStr) {
+		case "", "0", "200", "SUCCESS":
+		default:
+			return false, firstNonEmpty(pickMsg(data), codeStr)
+		}
+	}
+
+	for _, k := range []string{"errorMsg", "errMsg", "message", "msg"} {
+		if v, ok := data[k]; ok && v != nil {
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if s == "" || s == "<nil>" {
+				continue
+			}
+			for _, kw := range polishFailureKeywords {
+				if strings.Contains(s, kw) {
+					return false, s
+				}
+			}
+		}
+	}
+
+	if depth < 1 {
+		for _, k := range []string{"result", "model"} {
+			if sub, ok := data[k].(map[string]any); ok && len(sub) > 0 {
+				if subOK, subMsg := polishBusinessOutcomeDepth(sub, depth+1); !subOK {
+					return false, firstNonEmpty(subMsg, pickMsg(data), "业务返回未成功")
+				}
+			}
+		}
+	}
+
+	return true, ""
+}
+
 // PolishItem polishes ("擦亮") an online item via mtop.taobao.idle.item.polish.
 func PolishItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions) *ItemMutationResult {
+	cleanID := strings.TrimSpace(itemID)
 	o := cloneMTOPOptions(opts, nil)
 	o.Version = "1.0"
 	o.IsWrite = true
-	res := MTOPCall(ctx, cookie, PolishAPI, map[string]any{"itemId": strings.TrimSpace(itemID)}, o)
+	res := MTOPCall(ctx, cookie, PolishAPI, map[string]any{"itemId": cleanID}, o)
+
+	dataJSON := "{}"
+	if len(res.Data) > 0 {
+		if rawBytes, err := json.Marshal(res.Data); err == nil {
+			dataJSON = security.Redact(string(rawBytes))
+			if len(dataJSON) > 1500 {
+				dataJSON = dataJSON[:1500] + "...(truncated)"
+			}
+		}
+	}
+	slog.Info("xianyu polish result", "item_id", cleanID, "ret", res.Ret, "data", dataJSON)
+
 	if res.Success {
+		if ok, bizMsg := polishBusinessOutcome(res.Data); !ok {
+			return &ItemMutationResult{
+				Success: false,
+				Message: "商品擦亮失败：" + firstNonEmpty(bizMsg, "业务返回未成功"),
+				Raw:     res,
+			}
+		}
 		return &ItemMutationResult{Success: true, Message: "商品擦亮成功", Raw: res}
 	}
 	return &ItemMutationResult{

@@ -1,5 +1,6 @@
 import { Database, Loader2, Pencil, Trash2 } from 'lucide-react'
 import { CopyableText } from '@/components/common/CopyableText'
+import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
 import { StatusBadge } from '@/components/common/StatusBadge'
 import { getStockStatusToneMeta } from '@/lib/status-tokens'
 import { cn, formatPrice } from '@/lib/utils'
@@ -106,7 +107,7 @@ export function RulesListView({
                       </Button>
                     </>
                   ) : p.delivery_mode === 'supplier' ? (
-                    <div className="flex flex-wrap items-center gap-1 text-muted-foreground min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground min-w-0">
                       <span className="truncate">
                         货源：{p.supplier_name || `货源#${p.supplier_id}`}
                       </span>
@@ -119,6 +120,40 @@ export function RulesListView({
                         />
                       ) : (
                         <span>(未填编号)</span>
+                      )}
+                      {p.upstream_stock !== null && p.upstream_stock !== undefined && (
+                        <StatusBadge
+                          tone={p.upstream_stock === 0 ? 'danger' : 'success'}
+                          dot
+                          label={`上游 ${p.upstream_stock}`}
+                          className="text-[11px]"
+                        />
+                      )}
+                      {p.upstream_cost_cny !== null && p.upstream_cost_cny !== undefined && (
+                        <StatusBadge
+                          tone="neutral"
+                          label={`成本 ¥${Number(p.upstream_cost_cny).toFixed(2)}`}
+                          className="text-[11px]"
+                        />
+                      )}
+                      {Boolean(p.margin_guard) &&
+                        Number(p.max_cost_cny ?? 0) > 0 &&
+                        p.upstream_cost_cny !== null &&
+                        p.upstream_cost_cny !== undefined &&
+                        Number(p.upstream_cost_cny) > Number(p.max_cost_cny) && (
+                          <StatusBadge
+                            tone="danger"
+                            dot
+                            label={`成本超上限 ¥${Number(p.upstream_cost_cny).toFixed(2)} > ¥${Number(p.max_cost_cny).toFixed(2)}`}
+                            className="text-[11px]"
+                          />
+                        )}
+                      {p.upstream_checked_at && (
+                        <RelativeTimeTicker
+                          value={p.upstream_checked_at}
+                          suffix="更新"
+                          className="text-[11px] text-muted-foreground"
+                        />
                       )}
                     </div>
                   ) : (
@@ -281,21 +316,35 @@ export function RulesListView({
                         )
                       })()
                     ) : p.delivery_mode === 'supplier' ? (
-                      <StatusBadge
-                        tone={
-                          p.upstream_stock === 0
-                            ? 'danger'
-                            : p.upstream_stock !== null && p.upstream_stock !== undefined
-                              ? 'success'
-                              : 'neutral'
-                        }
-                        dot={p.upstream_stock !== null && p.upstream_stock !== undefined}
-                        label={
-                          p.upstream_stock !== null && p.upstream_stock !== undefined
-                            ? `上游 ${p.upstream_stock}`
-                            : '实时查价'
-                        }
-                      />
+                      <div className="inline-flex flex-col items-center gap-1">
+                        <StatusBadge
+                          tone={
+                            p.upstream_stock === 0
+                              ? 'danger'
+                              : p.upstream_stock !== null && p.upstream_stock !== undefined
+                                ? 'success'
+                                : 'neutral'
+                          }
+                          dot={p.upstream_stock !== null && p.upstream_stock !== undefined}
+                          label={
+                            p.upstream_stock !== null && p.upstream_stock !== undefined
+                              ? `上游 ${p.upstream_stock}`
+                              : '实时查价'
+                          }
+                        />
+                        {Boolean(p.margin_guard) &&
+                          Number(p.max_cost_cny ?? 0) > 0 &&
+                          p.upstream_cost_cny !== null &&
+                          p.upstream_cost_cny !== undefined &&
+                          Number(p.upstream_cost_cny) > Number(p.max_cost_cny) && (
+                            <StatusBadge
+                              tone="danger"
+                              label="成本超上限"
+                              title={`上游成本 ¥${Number(p.upstream_cost_cny).toFixed(2)} > 成本上限 ¥${Number(p.max_cost_cny).toFixed(2)}`}
+                              className="text-[10px]"
+                            />
+                          )}
+                      </div>
                     ) : (
                       <StatusBadge tone="success" label="无限发" dot />
                     )}
