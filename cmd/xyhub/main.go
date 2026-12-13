@@ -41,10 +41,16 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "decrypt-secrets":
+			if err := cli.RunDecryptSecrets(args[1:]); err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				os.Exit(1)
+			}
+			return
 		case "serve":
 			// fall through to serve
 		case "-h", "--help", "help":
-			fmt.Println("Usage: xyhub [serve | healthcheck | ctl <cmd>]")
+			fmt.Println("Usage: xyhub [serve | healthcheck | ctl <cmd> | decrypt-secrets [--db PATH] [--env PATH]]")
 			return
 		}
 	}
