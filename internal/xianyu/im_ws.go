@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"runtime/debug"
 	"strconv"
@@ -37,6 +38,9 @@ var (
 	lwpReconnectPollStep    = 150 * time.Millisecond
 	lwpInitialReconnectWait = 1 * time.Second
 	lastSeenPersistCooldown = 5 * time.Second
+	lwpProbeEveryTicks      = 12
+	lwpProbeTimeout         = 8 * time.Second
+	lwpMinHealthyLifetime   = 30 * time.Second
 )
 
 // XianyuLive is a per-account Goofish DingTalk LWP WebSocket client.
@@ -517,6 +521,15 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 		defer ticker.Stop()
 		tickCount := 0
 		consecutiveAuthFails := 0
+		consecutiveProbeFails := 0
+		probeEvery := lwpProbeEveryTicks
+		if probeEvery <= 0 {
+			probeEvery = 12
+		}
+		probeTimeout := lwpProbeTimeout
+		if probeTimeout <= 0 {
+			probeTimeout = 8 * time.Second
+		}
 		for {
 			select {
 			case <-runCtx.Done():
@@ -525,19 +538,29 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 				if !c.Connected() {
 					return
 				}
-				_ = c.writeJSON(runCtx, conn, map[string]any{
+				if err := c.writeJSON(runCtx, conn, map[string]any{
 					"lwp":     "/!",
 					"headers": map[string]any{"mid": GenerateMID()},
-				})
+				}); err != nil {
+					hbErr := fmt.Errorf("LWP 心跳写错，强制断开重连：%w", err)
+					select {
+					case hbErrCh <- hbErr:
+					default:
+					}
+					cancel()
+					_ = conn.Close(websocket.StatusNormalClosure, "lwp heartbeat write failed")
+					return
+				}
 				tickCount++
 				// Every 3 minutes (every 12th 15s tick), actively probe LWP session auth state
-				// so zombie connections (TCP alive but LWP session expired) are torn down cleanly.
-				if tickCount%12 == 0 {
-					probeCtx, probeCancel := context.WithTimeout(runCtx, 8*time.Second)
+				// so zombie connections (TCP alive but LWP session expired or half-open) are torn down cleanly.
+				if tickCount%probeEvery == 0 {
+					probeCtx, probeCancel := context.WithTimeout(runCtx, probeTimeout)
 					probeResp, probeErr := c.CallLWP(probeCtx, "/r/SyncStatus/getState", nil, []any{map[string]any{"topic": "sync"}})
 					probeCancel()
 					if probeErr == nil {
 						consecutiveAuthFails = 0
+						consecutiveProbeFails = 0
 					} else if isLWPAuthProbeError(probeResp, probeErr) {
 						consecutiveAuthFails++
 						if consecutiveAuthFails >= 2 {
@@ -548,6 +571,18 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 							}
 							cancel()
 							_ = conn.Close(websocket.StatusNormalClosure, "lwp auth expired")
+							return
+						}
+					} else {
+						consecutiveProbeFails++
+						if consecutiveProbeFails >= 2 {
+							netErr := fmt.Errorf("LWP 探活连续超时/网络失败，强制断开重连：%w", probeErr)
+							select {
+							case hbErrCh <- netErr:
+							default:
+							}
+							cancel()
+							_ = conn.Close(websocket.StatusNormalClosure, "lwp probe timeout")
 							return
 						}
 					}
@@ -1434,10 +1469,12 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 			return
 		}
 
+		lived := time.Since(started)
 		if runErr != nil {
 			errStr := runErr.Error()
 			m.setStatus(ctx, accountDBID, false, errStr)
-			if containsAny(errStr, []string{"登录已失效", "SESSION_EXPIRED", "风控", "RGV587"}) {
+			isRiskOrExpired := containsAny(errStr, []string{"登录已失效", "SESSION_EXPIRED", "风控", "RGV587"})
+			if isRiskOrExpired {
 				if m.guard != nil {
 					m.guard.InspectPlatformResultForRisk(ctx, m.store, accountDBID, map[string]any{
 						"success":         false,
@@ -1446,24 +1483,51 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 						"risk_control":    strings.Contains(errStr, "风控") || strings.Contains(errStr, "RGV587"),
 					})
 				}
-				if delay < 60*time.Second {
-					delay = 60 * time.Second
-				}
-			} else if time.Since(started) >= 30*time.Second {
-				delay = initDelay
 			}
-			sleepWithCtx(ctx, delay)
-			delay *= 2
-			if delay > 300*time.Second {
-				delay = 300 * time.Second
-			}
+			var sleepFor time.Duration
+			sleepFor, delay = nextReconnectBackoff(delay, initDelay, lived, true, isRiskOrExpired)
+			sleepWithCtx(ctx, sleepFor)
 		} else {
-			if time.Since(started) >= 30*time.Second {
-				delay = initDelay
-			}
-			sleepWithCtx(ctx, initDelay)
+			var sleepFor time.Duration
+			sleepFor, delay = nextReconnectBackoff(delay, initDelay, lived, false, false)
+			sleepWithCtx(ctx, sleepFor)
 		}
 	}
+}
+
+func jitterReconnectDelay(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	factor := 0.8 + rand.Float64()*0.4 // ±20% jitter
+	d := time.Duration(float64(base) * factor)
+	if d <= 0 {
+		return time.Millisecond
+	}
+	return d
+}
+
+func nextReconnectBackoff(curDelay, initDelay, lived time.Duration, hasErr, isRiskOrExpired bool) (sleepFor, nextDelay time.Duration) {
+	if curDelay <= 0 {
+		curDelay = initDelay
+	}
+	if hasErr && isRiskOrExpired {
+		if curDelay < 60*time.Second {
+			curDelay = 60 * time.Second
+		}
+	} else if lived >= lwpMinHealthyLifetime {
+		curDelay = initDelay
+	}
+	sleepFor = jitterReconnectDelay(curDelay)
+	if hasErr || lived < lwpMinHealthyLifetime {
+		nextDelay = curDelay * 2
+		if nextDelay > 300*time.Second {
+			nextDelay = 300 * time.Second
+		}
+	} else {
+		nextDelay = initDelay
+	}
+	return sleepFor, nextDelay
 }
 
 func (m *ConnectionManager) setStatus(ctx context.Context, accountDBID int64, connected bool, errMsg string) {
