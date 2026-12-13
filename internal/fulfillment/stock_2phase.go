@@ -457,6 +457,28 @@ func (s *Service) RollbackStockBatch(
 	orderID int64,
 	orderNo, skuKey, actor, reason string,
 ) (int, error) {
+	return s.rollbackStockBatch(ctx, orderID, orderNo, skuKey, actor, reason, false)
+}
+
+// RollbackExpiredStockBatch is the sweeper-safe variant of RollbackStockBatch.
+// Inside the BEGIN IMMEDIATE write transaction it re-verifies that the fulfillment
+// is not actively processing/delivery_pending/webhook_pending/delivered and (unless
+// the order is in a terminal cancelled/refunded state) that each locked inventory
+// item's lease has actually expired (`lock_expires_at < now`).
+func (s *Service) RollbackExpiredStockBatch(
+	ctx context.Context,
+	orderID int64,
+	orderNo, skuKey, actor, reason string,
+) (int, error) {
+	return s.rollbackStockBatch(ctx, orderID, orderNo, skuKey, actor, reason, true)
+}
+
+func (s *Service) rollbackStockBatch(
+	ctx context.Context,
+	orderID int64,
+	orderNo, skuKey, actor, reason string,
+	sweepMode bool,
+) (int, error) {
 	start := time.Now()
 	if s == nil || s.Store == nil || s.Store.DB == nil {
 		return 0, fmt.Errorf("fulfillment store is nil")
@@ -483,17 +505,19 @@ func (s *Service) RollbackStockBatch(
 	)
 
 	txErr := withImmediateTx(ctx, s.Store.DB, func(conn *sql.Conn) error {
-		nowStr := db.FormatUTCTime(db.NowUTC())
+		nowUTC := db.NowUTC()
+		nowStr := db.FormatUTCTime(nowUTC)
 
 		var (
 			accountID int64
 			channel   sql.NullString
 			rawOrdNo  string
+			ordStatus string
 		)
 		if resolvedOrderID > 0 {
 			err := conn.QueryRowContext(ctx, `
-				SELECT account_id, order_no, channel FROM orders WHERE id = ?
-			`, resolvedOrderID).Scan(&accountID, &rawOrdNo, &channel)
+				SELECT account_id, order_no, channel, COALESCE(status, '') FROM orders WHERE id = ?
+			`, resolvedOrderID).Scan(&accountID, &rawOrdNo, &channel, &ordStatus)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("load order for stock rollback: %w", err)
 			}
@@ -502,38 +526,55 @@ func (s *Service) RollbackStockBatch(
 			}
 		} else if resolvedOrderNo != "" {
 			err := conn.QueryRowContext(ctx, `
-				SELECT id, account_id, order_no, channel FROM orders WHERE order_no = ? LIMIT 1
-			`, resolvedOrderNo).Scan(&resolvedOrderID, &accountID, &rawOrdNo, &channel)
+				SELECT id, account_id, order_no, channel, COALESCE(status, '') FROM orders WHERE order_no = ? LIMIT 1
+			`, resolvedOrderNo).Scan(&resolvedOrderID, &accountID, &rawOrdNo, &channel, &ordStatus)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("lookup order by order_no for stock rollback: %w", err)
 			}
 		}
 
-		// Re-read fulfillment msg_sent & status directly on the writer connection!
+		// Re-read fulfillment msg_sent, status, mode & updated_at directly on the writer connection!
 		var (
 			fulID      int64
 			fulOrderNo string
 			fulSKUKey  string
 			fulStatus  string
 			msgSentDB  bool
+			fulMode    string
+			fulExtID   string
+			fulUpdated string
 		)
 		if resolvedOrderID > 0 {
 			err := conn.QueryRowContext(ctx, `
 				SELECT id, COALESCE(order_no, ''), COALESCE(NULLIF(TRIM(sku_key), ''), 'default'),
-				       COALESCE(status, ''), COALESCE(msg_sent, 0)
+				       COALESCE(status, ''), COALESCE(msg_sent, 0),
+				       COALESCE(mode, ''), COALESCE(external_order_id, ''), COALESCE(updated_at, '')
 				FROM fulfillments WHERE order_id = ?
-			`, resolvedOrderID).Scan(&fulID, &fulOrderNo, &fulSKUKey, &fulStatus, &msgSentDB)
+			`, resolvedOrderID).Scan(&fulID, &fulOrderNo, &fulSKUKey, &fulStatus, &msgSentDB, &fulMode, &fulExtID, &fulUpdated)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("load fulfillment on writer for rollback: %w", err)
+			}
+		}
+		if fulID == 0 && resolvedOrderNo != "" && resolvedSKUKey != "" {
+			err := conn.QueryRowContext(ctx, `
+				SELECT id, order_id, COALESCE(order_no, ''), COALESCE(NULLIF(TRIM(sku_key), ''), 'default'),
+				       COALESCE(status, ''), COALESCE(msg_sent, 0),
+				       COALESCE(mode, ''), COALESCE(external_order_id, ''), COALESCE(updated_at, '')
+				FROM fulfillments WHERE order_no = ? AND sku_key = ?
+				ORDER BY id DESC LIMIT 1
+			`, resolvedOrderNo, resolvedSKUKey).Scan(&fulID, &resolvedOrderID, &fulOrderNo, &fulSKUKey, &fulStatus, &msgSentDB, &fulMode, &fulExtID, &fulUpdated)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("lookup fulfillment by order_no+sku on writer: %w", err)
 			}
 		}
 		if fulID == 0 && resolvedOrderNo != "" {
 			err := conn.QueryRowContext(ctx, `
 				SELECT id, order_id, COALESCE(order_no, ''), COALESCE(NULLIF(TRIM(sku_key), ''), 'default'),
-				       COALESCE(status, ''), COALESCE(msg_sent, 0)
+				       COALESCE(status, ''), COALESCE(msg_sent, 0),
+				       COALESCE(mode, ''), COALESCE(external_order_id, ''), COALESCE(updated_at, '')
 				FROM fulfillments WHERE order_no = ?
 				ORDER BY id DESC LIMIT 1
-			`, resolvedOrderNo).Scan(&fulID, &resolvedOrderID, &fulOrderNo, &fulSKUKey, &fulStatus, &msgSentDB)
+			`, resolvedOrderNo).Scan(&fulID, &resolvedOrderID, &fulOrderNo, &fulSKUKey, &fulStatus, &msgSentDB, &fulMode, &fulExtID, &fulUpdated)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("lookup fulfillment by order_no on writer: %w", err)
 			}
@@ -616,8 +657,23 @@ func (s *Service) RollbackStockBatch(
 			return nil
 		}
 
+		// TOCTOU guard for lease sweeper: re-verify inside BEGIN IMMEDIATE that the
+		// fulfillment did not transition to an active state and that the lease is genuinely
+		// expired (unless the order is in a terminal cancelled/refunded state).
+		terminalOrder := isTerminalOrderCancelOrRefund(ordStatus)
+		if sweepMode {
+			fSt := strings.ToLower(strings.TrimSpace(fulStatus))
+			staleProcCutoff := db.FormatUTCTime(nowUTC.Add(-DefaultStockLockLeaseTTL))
+			if fSt == "processing" && (fulUpdated == "" || fulUpdated > staleProcCutoff) {
+				return nil
+			}
+			if !terminalOrder && (fSt == "delivery_pending" || fSt == "webhook_pending") {
+				return nil
+			}
+		}
+
 		// Verified msg_sent == 0: locate locked items eligible for rollback to available.
-		rows, qErr := conn.QueryContext(ctx, `
+		lockQuery := `
 			SELECT id, product_id
 			FROM inventory_items
 			WHERE status = 'locked'
@@ -627,8 +683,19 @@ func (s *Service) RollbackStockBatch(
 			      OR (locked_order_no = ? AND ? != '')
 			  )
 			  AND (? = '' OR locked_sku_key = ? OR TRIM(COALESCE(locked_sku_key, '')) = '')
-			ORDER BY id ASC
-		`, resolvedOrderID, resolvedOrderID, resolvedOrderNo, resolvedOrderNo, resolvedSKUKey, resolvedSKUKey)
+		`
+		lockArgs := []any{
+			resolvedOrderID, resolvedOrderID,
+			resolvedOrderNo, resolvedOrderNo,
+			resolvedSKUKey, resolvedSKUKey,
+		}
+		if sweepMode && !terminalOrder {
+			lockQuery += ` AND (lock_expires_at IS NULL OR TRIM(lock_expires_at) = '' OR julianday(lock_expires_at) < julianday(?))`
+			lockArgs = append(lockArgs, nowStr)
+		}
+		lockQuery += ` ORDER BY id ASC`
+
+		rows, qErr := conn.QueryContext(ctx, lockQuery, lockArgs...)
 		if qErr != nil {
 			return fmt.Errorf("query locked stock for rollback: %w", qErr)
 		}
@@ -677,7 +744,12 @@ func (s *Service) RollbackStockBatch(
 			}
 		}
 
-		// Mark corresponding fulfillment_slots as rolled_back and clear stale delivered_content!
+		if sweepMode && releasedCount == 0 {
+			return nil
+		}
+
+		// Mark corresponding stock fulfillment_slots as rolled_back and clear stale delivered_content
+		// ONLY for stock-backed slots (never wipe supplier/webhook paid deliverables).
 		if resolvedOrderNo != "" {
 			if _, sErr := conn.ExecContext(ctx, `
 				UPDATE fulfillment_slots
@@ -687,6 +759,8 @@ func (s *Service) RollbackStockBatch(
 				WHERE order_no = ?
 				  AND (? = '' OR sku_key = ?)
 				  AND state IN ('claimed', 'locked')
+				  AND inventory_item_id IS NOT NULL
+				  AND TRIM(COALESCE(upstream_order_id, '')) = ''
 			`, nowStr, resolvedOrderNo, resolvedSKUKey, resolvedSKUKey); sErr != nil {
 				return fmt.Errorf("mark fulfillment_slots rolled_back: %w", sErr)
 			}
@@ -699,18 +773,23 @@ func (s *Service) RollbackStockBatch(
 				WHERE fulfillment_id = ?
 				  AND (? = '' OR sku_key = ?)
 				  AND state IN ('claimed', 'locked')
+				  AND inventory_item_id IS NOT NULL
+				  AND TRIM(COALESCE(upstream_order_id, '')) = ''
 			`, nowStr, fulID, resolvedSKUKey, resolvedSKUKey); sErr != nil {
 				return fmt.Errorf("mark fulfillment_slots rolled_back by id: %w", sErr)
 			}
 		}
 
-		if fulID > 0 {
+		if fulID > 0 && strings.EqualFold(strings.TrimSpace(fulMode), "stock") && strings.TrimSpace(fulExtID) == "" {
 			if _, fErr := conn.ExecContext(ctx, `
 				UPDATE fulfillments
 				SET delivered_content = '',
-				    sub_deliveries_json = CASE WHEN mode = 'stock' THEN '' ELSE sub_deliveries_json END,
+				    sub_deliveries_json = '',
 				    updated_at = ?
-				WHERE id = ? AND COALESCE(msg_sent, 0) = 0
+				WHERE id = ?
+				  AND COALESCE(msg_sent, 0) = 0
+				  AND mode = 'stock'
+				  AND TRIM(COALESCE(external_order_id, '')) = ''
 			`, nowStr, fulID); fErr != nil {
 				return fmt.Errorf("clear stale delivered_content on rollback: %w", fErr)
 			}
@@ -821,7 +900,7 @@ func (s *Service) SweepExpiredStockLocks(ctx context.Context) (released int, for
 		       COALESCE(f.status, ''),
 		       COALESCE(f.msg_sent, 0),
 		       COALESCE(f.updated_at, ''),
-		       COALESCE(i.lock_expires_at, '')
+		       MIN(COALESCE(i.lock_expires_at, ''))
 		FROM inventory_items i
 		LEFT JOIN orders o ON (o.id = i.locked_order_id OR (i.locked_order_id IS NULL AND i.locked_order_no != '' AND o.order_no = i.locked_order_no))
 		LEFT JOIN fulfillments f ON (f.order_id = o.id OR (o.id IS NULL AND i.locked_order_no != '' AND f.order_no = i.locked_order_no))
@@ -916,10 +995,12 @@ func (s *Service) SweepExpiredStockLocks(ctx context.Context) (released int, for
 		if ctx.Err() != nil {
 			break
 		}
-		// Serialize with per-order/SKU idempotency lock when orderNo is present so we never race an in-flight Fulfill!
-		var unlock func()
-		if strings.TrimSpace(t.orderNo) != "" {
-			unlock = s.acquireIdempotencyLock(ComposeIdempotencyKey(t.orderNo, t.skuKey))
+		// Serialize with Tier-1 order lock then Tier-2 order/SKU idempotency lock when orderNo is present
+		// so we never race an in-flight Fulfill (even if skuKey changes mid-flight)!
+		var unlockOrder, unlockSKU func()
+		if cleanOrdNo := strings.TrimSpace(t.orderNo); cleanOrdNo != "" {
+			unlockOrder = s.acquireIdempotencyLock(orderTier1LockKey(cleanOrdNo))
+			unlockSKU = s.acquireIdempotencyLock(ComposeIdempotencyKey(cleanOrdNo, t.skuKey))
 		}
 		if t.forceCommit {
 			n, cErr := s.CommitStockBatch(ctx, 0, t.orderID, t.orderNo, t.skuKey)
@@ -927,7 +1008,7 @@ func (s *Service) SweepExpiredStockLocks(ctx context.Context) (released int, for
 				forceCommitted += n
 			}
 		} else {
-			n, rErr := s.RollbackStockBatch(ctx, t.orderID, t.orderNo, t.skuKey, "scheduler", t.reason)
+			n, rErr := s.RollbackExpiredStockBatch(ctx, t.orderID, t.orderNo, t.skuKey, "scheduler", t.reason)
 			if rErr != nil {
 				if errors.Is(rErr, ErrPlaintextAlreadySent) {
 					forceCommitted++
@@ -938,8 +1019,11 @@ func (s *Service) SweepExpiredStockLocks(ctx context.Context) (released int, for
 				released += n
 			}
 		}
-		if unlock != nil {
-			unlock()
+		if unlockSKU != nil {
+			unlockSKU()
+		}
+		if unlockOrder != nil {
+			unlockOrder()
 		}
 	}
 
