@@ -13,7 +13,8 @@ import {
 import { toast } from 'sonner'
 import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
-import { cn, errorMessage, resolveMediaUrl } from '@/lib/utils'
+import { computeProfitFloor } from '@/lib/pricing'
+import { cn, errorMessage, formatPrice, resolveMediaUrl } from '@/lib/utils'
 import type {
   Account,
   ListingPublishResponse,
@@ -130,6 +131,11 @@ export function PublishFormCard({
   const [addrOptions, setAddrOptions] = useState<XianyuAddress[]>([])
 
   const titleRunes = runeLength(title)
+
+  const selectedProduct = useMemo(
+    () => (productId !== 'none' ? products.find((p) => String(p.id) === productId) : undefined),
+    [productId, products]
+  )
 
   const addressSummary = useMemo(() => {
     const name = String(selectedAddress.name ?? '')
@@ -469,6 +475,34 @@ export function PublishFormCard({
                 placeholder="9.90"
                 className="h-9 font-semibold tabular-nums"
               />
+              {(() => {
+                const cost = selectedProduct?.upstream_cost_cny
+                if (!selectedProduct || !cost || cost <= 0) return null
+                const floor = computeProfitFloor(cost, selectedProduct.min_profit_cny)
+                const parsedPrice = Number(priceCny)
+                const hasPrice =
+                  priceCny.trim() !== '' && Number.isFinite(parsedPrice) && parsedPrice > 0
+                const profit = hasPrice
+                  ? Math.round((parsedPrice - cost) * 100) / 100
+                  : null
+                const belowFloor =
+                  floor !== null && hasPrice && parsedPrice < floor - 1e-6
+                return (
+                  <p
+                    className={cn(
+                      'text-[11px] leading-snug tabular-nums',
+                      belowFloor
+                        ? 'font-medium text-amber-700 dark:text-amber-300'
+                        : 'text-muted-foreground'
+                    )}
+                  >
+                    进价 {formatPrice(cost)}
+                    {floor !== null ? ` · 防亏保底价 ${formatPrice(floor)}` : ''}
+                    {profit !== null ? ` · 预计每单赚 ${formatPrice(profit)}` : ''}
+                    {belowFloor && '（低于防亏保底价，买家拍下会被防亏本拦截）'}
+                  </p>
+                )
+              })()}
             </div>
 
             <div className="min-w-0 space-y-1.5">
