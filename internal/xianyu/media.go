@@ -3,7 +3,6 @@ package xianyu
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -22,11 +21,22 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/wrs0918/xyhub/internal/security"
 )
 
 const (
-	ImageUploadURL = "https://stream-upload.goofish.com/api/upload.api?floderId=0&appkey=fleamarket&_input_charset=utf-8"
+	ImageUploadURL      = "https://stream-upload.goofish.com/api/upload.api?floderId=0&appkey=fleamarket&_input_charset=utf-8"
+	maxRemoteImageBytes = 20 * 1024 * 1024
+	maxRemoteVideoBytes = 200 * 1024 * 1024
 )
+
+var sharedSafeMediaClient = func() *http.Client {
+	c := security.NewSafeHTTPClient(90*time.Second, false)
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return c
+}()
 
 var allowedImageExts = map[string]bool{
 	".jpg":  true,
@@ -146,7 +156,7 @@ func UploadPublishImageContent(ctx context.Context, content []byte, name, cookie
 	if opts != nil && opts.HTTPClient != nil {
 		client = opts.HTTPClient
 	} else {
-		client = &http.Client{Timeout: 90 * time.Second}
+		client = newPooledHTTPClient(90 * time.Second)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, &bodyBuf)
@@ -175,7 +185,7 @@ func UploadPublishImageContent(ctx context.Context, content []byte, name, cookie
 	}
 
 	var res map[string]any
-	if err := json.Unmarshal(raw, &res); err != nil {
+	if err := UnmarshalJSONPreserveInts(raw, &res); err != nil {
 		return nil, fmt.Errorf("闲鱼图片上传返回不是有效JSON")
 	}
 	uploaded := asMap(res["object"])
@@ -216,9 +226,18 @@ func readImageBytes(ctx context.Context, value, staticRoot string, opts *MTOPOpt
 	norm := strings.TrimSpace(value)
 	low := strings.ToLower(norm)
 	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
-		client := &http.Client{Timeout: 90 * time.Second}
+		var client *http.Client
 		if opts != nil && opts.HTTPClient != nil {
-			client = opts.HTTPClient
+			cp := *opts.HTTPClient
+			cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+			client = &cp
+		} else {
+			if _, err := security.ValidateURL(ctx, norm, security.SSRFOptions{AllowPrivate: false, ResolveDNS: true}); err != nil {
+				return nil, "", "", fmt.Errorf("远程图片地址不安全：%w", err)
+			}
+			client = sharedSafeMediaClient
 		}
 		var lastStatus int
 		delays := []time.Duration{time.Second, 3 * time.Second}
@@ -236,8 +255,14 @@ func readImageBytes(ctx context.Context, value, staticRoot string, opts *MTOPOpt
 			if err != nil {
 				return nil, "", "", fmt.Errorf("远程图片下载失败：%w", err)
 			}
-			data, _ := io.ReadAll(resp.Body)
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRemoteImageBytes+1))
 			_ = resp.Body.Close()
+			if readErr != nil {
+				return nil, "", "", fmt.Errorf("远程图片读取失败：%w", readErr)
+			}
+			if len(data) > maxRemoteImageBytes {
+				return nil, "", "", fmt.Errorf("远程图片过大（超过 %dMB 上限）", maxRemoteImageBytes/(1024*1024))
+			}
 			lastStatus = resp.StatusCode
 			if resp.StatusCode == http.StatusOK && len(data) > 0 {
 				ct := strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0])

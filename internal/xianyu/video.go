@@ -10,7 +10,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"image"
@@ -27,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/wrs0918/xyhub/internal/security"
 )
 
 const (
@@ -444,9 +445,18 @@ func readVideoBytes(ctx context.Context, input VideoUploadInput, staticRoot stri
 	}
 	low := strings.ToLower(source)
 	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
-		client := &http.Client{Timeout: 90 * time.Second}
+		var client *http.Client
 		if opts != nil && opts.HTTPClient != nil {
-			client = opts.HTTPClient
+			cp := *opts.HTTPClient
+			cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+			client = &cp
+		} else {
+			if _, err := security.ValidateURL(ctx, source, security.SSRFOptions{AllowPrivate: false, ResolveDNS: true}); err != nil {
+				return nil, "", "", fmt.Errorf("远程视频地址不安全：%w", err)
+			}
+			client = sharedSafeMediaClient
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 		if err != nil {
@@ -457,7 +467,13 @@ func readVideoBytes(ctx context.Context, input VideoUploadInput, staticRoot stri
 			return nil, "", "", fmt.Errorf("远程视频下载失败：%w", err)
 		}
 		defer resp.Body.Close()
-		data, _ := io.ReadAll(resp.Body)
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRemoteVideoBytes+1))
+		if readErr != nil {
+			return nil, "", "", fmt.Errorf("远程视频读取失败：%w", readErr)
+		}
+		if len(data) > maxRemoteVideoBytes {
+			return nil, "", "", fmt.Errorf("远程视频过大（超过 %dMB 上限）", maxRemoteVideoBytes/(1024*1024))
+		}
 		if resp.StatusCode != http.StatusOK || len(data) == 0 {
 			return nil, "", "", fmt.Errorf("远程视频下载失败：HTTP %d", resp.StatusCode)
 		}
@@ -480,7 +496,7 @@ func readVideoBytes(ctx context.Context, input VideoUploadInput, staticRoot stri
 }
 
 func fetchVideoBizConfig(ctx context.Context, cookie string, opts *MTOPOptions) (map[string]any, error) {
-	client := &http.Client{Timeout: 90 * time.Second}
+	client := newPooledHTTPClient(90 * time.Second)
 	if opts != nil && opts.HTTPClient != nil {
 		client = opts.HTTPClient
 	}
@@ -500,12 +516,15 @@ func fetchVideoBizConfig(ctx context.Context, cookie string, opts *MTOPOptions) 
 		return nil, fmt.Errorf("获取视频上传配置失败：%w", err)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if readErr != nil {
+		return nil, fmt.Errorf("读取视频上传配置失败：%w", readErr)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("获取视频上传配置失败：HTTP %d", resp.StatusCode)
 	}
 	var body map[string]any
-	if err := json.Unmarshal(raw, &body); err != nil {
+	if err := UnmarshalJSONPreserveInts(raw, &body); err != nil {
 		return nil, fmt.Errorf("获取视频上传配置失败：%w", err)
 	}
 	cfg := asMap(body["data"])
@@ -518,7 +537,7 @@ func fetchVideoBizConfig(ctx context.Context, cookie string, opts *MTOPOptions) 
 func putVideoPart(ctx context.Context, putURL string, content []byte, partNumber int, opts *MTOPOptions) (string, error) {
 	sum := md5.Sum(content)
 	localMD5 := strings.ToUpper(hex.EncodeToString(sum[:]))
-	client := &http.Client{Timeout: 90 * time.Second}
+	client := newPooledHTTPClient(90 * time.Second)
 	if opts != nil && opts.HTTPClient != nil {
 		client = opts.HTTPClient
 	}
