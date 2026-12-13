@@ -128,7 +128,7 @@ const REPLY_PRESETS: ReplyPreset[] = [
 ]
 
 const DEFAULT_AI_CS_PROMPT =
-  '你是闲鱼数字商品店铺的礼貌、专业售前客服。回答简洁自然（不超过80字），引导买家直接拍下自动秒发；严格遵守议价底线，绝不承诺低于底价的价格或额外赠品，绝不发送站外联系方式。'
+  '你是闲鱼数字商品店铺的智能客服助手。请用礼貌、自然、简洁的中文在闲鱼站内回复买家（一般 1~3 句话）。严格遵守：1）仅基于提供的商品公开信息与库存状态如实作答，不编造权益或承诺；2）严禁引导站外交易或提供微信、QQ、手机号、外部网址等联系方式；3）严禁泄露内部成本、货源信息或卡密内容；4）本店默认实价不议价：买家砍价时先礼貌婉拒，用“拍下自动秒发、站内交易有保障、售后有保障”等价值说服，绝不主动提出降价、抹零或赠品；如系统允许让价，也只能在买家坚持后小幅让利，且绝不低于系统给定的底线价格。'
 
 const SANDBOX_PRESETS = [
   { label: '砍价拦截', text: '老板便宜点，25块卖不卖？诚心要' },
@@ -195,7 +195,8 @@ export function AutoReplyPage() {
   const [sandboxProductPick, setSandboxProductPick] = useState<string>('custom')
   const [sandboxTitle, setSandboxTitle] = useState('影视会员月卡独享 自动秒发')
   const [sandboxPrice, setSandboxPrice] = useState('39.9')
-  const [sandboxMinPrice, setSandboxMinPrice] = useState('35')
+  const [sandboxCost, setSandboxCost] = useState('15')
+  const [sandboxMinProfit, setSandboxMinProfit] = useState('5')
   const [sandboxMessage, setSandboxMessage] = useState('老板便宜点，25块卖不卖？诚心要')
   const [sandboxResult, setSandboxResult] = useState<AiCsTestResponse | null>(null)
 
@@ -400,7 +401,8 @@ export function AutoReplyPage() {
         message: sandboxMessage.trim(),
         item_title: sandboxTitle.trim() || undefined,
         item_price: Number(sandboxPrice) > 0 ? Number(sandboxPrice) : undefined,
-        min_price_cny: Number(sandboxMinPrice) >= 0 ? Number(sandboxMinPrice) : undefined,
+        upstream_cost_cny: Number(sandboxCost) > 0 ? Number(sandboxCost) : undefined,
+        min_profit_cny: Number(sandboxMinProfit) >= 0 ? Number(sandboxMinProfit) : undefined,
         max_discount_pct: Math.min(90, Math.max(0, Number(maxDiscountPct) || 0)),
       }),
     onSuccess: (res) => {
@@ -450,7 +452,8 @@ export function AutoReplyPage() {
     if (!prod) return
     setSandboxTitle(prod.name)
     setSandboxPrice(String(prod.default_price_cny ?? 0))
-    setSandboxMinPrice(String(prod.min_price_cny ?? 0))
+    setSandboxCost(String(prod.upstream_cost_cny ?? 0))
+    setSandboxMinProfit(String(prod.min_profit_cny ?? 0))
   }
 
   const openCreateDialog = () => {
@@ -793,7 +796,7 @@ export function AutoReplyPage() {
                           最大让利比例 (%)
                         </Label>
                         <span className="text-[11px] text-muted-foreground tabular-nums">
-                          {discountNum === 0 ? '一口价不降价' : `上限 ${discountNum}%`}
+                          {discountNum === 0 ? '一口价不降价（推荐）' : `上限 ${discountNum}%`}
                         </span>
                       </div>
                       <Input
@@ -807,7 +810,7 @@ export function AutoReplyPage() {
                         className="h-8 text-xs"
                       />
                       <p className="text-[11px] text-muted-foreground">
-                        填 0 表示一口价；任何情况下均不会低于商品进货成本价。
+                        填 0 = 一口价（推荐），AI 一律婉拒砍价；大于 0 时 AI 也会先坚持原价，买家坚持才小幅让利，且永远不低于「进价 + 单笔最低净利」。
                       </p>
                     </div>
 
@@ -864,7 +867,7 @@ export function AutoReplyPage() {
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                     <span className="text-[11px] text-muted-foreground">
-                      单品底价可在发货规则高级设置中单独配置。
+                      单品保底 = 进价 + 发货规则里的「单笔最低净利」，自动计算无需手填。
                     </span>
                     <Button
                       type="button"
@@ -918,8 +921,8 @@ export function AutoReplyPage() {
                           {products.map((p) => (
                             <SelectItem key={p.id} value={String(p.id)}>
                               {p.name}（{formatPrice(p.default_price_cny)}
-                              {p.min_price_cny
-                                ? ` / 底价 ${formatPrice(p.min_price_cny)}`
+                              {p.upstream_cost_cny
+                                ? ` / 进价 ${formatPrice(p.upstream_cost_cny)}`
                                 : ''}
                               ）
                             </SelectItem>
@@ -929,7 +932,7 @@ export function AutoReplyPage() {
                     )}
 
                     <div className="grid grid-cols-12 gap-2">
-                      <div className="col-span-6 space-y-1">
+                      <div className="col-span-12 space-y-1 sm:col-span-6">
                         <Label
                           htmlFor="sandbox-title"
                           className="text-[11px] text-muted-foreground"
@@ -944,7 +947,7 @@ export function AutoReplyPage() {
                           placeholder="商品名称"
                         />
                       </div>
-                      <div className="col-span-3 space-y-1">
+                      <div className="col-span-4 space-y-1 sm:col-span-2">
                         <Label
                           htmlFor="sandbox-price"
                           className="text-[11px] text-muted-foreground"
@@ -961,20 +964,37 @@ export function AutoReplyPage() {
                           className="h-8 bg-background font-mono text-xs"
                         />
                       </div>
-                      <div className="col-span-3 space-y-1">
+                      <div className="col-span-4 space-y-1 sm:col-span-2">
                         <Label
-                          htmlFor="sandbox-min-price"
+                          htmlFor="sandbox-cost"
                           className="text-[11px] text-muted-foreground"
                         >
-                          底价 ¥
+                          进价 ¥
                         </Label>
                         <Input
-                          id="sandbox-min-price"
+                          id="sandbox-cost"
                           type="number"
                           step="0.1"
                           min="0"
-                          value={sandboxMinPrice}
-                          onChange={(e) => setSandboxMinPrice(e.target.value)}
+                          value={sandboxCost}
+                          onChange={(e) => setSandboxCost(e.target.value)}
+                          className="h-8 bg-background font-mono text-xs"
+                        />
+                      </div>
+                      <div className="col-span-4 space-y-1 sm:col-span-2">
+                        <Label
+                          htmlFor="sandbox-min-profit"
+                          className="text-[11px] text-muted-foreground"
+                        >
+                          最低净利 ¥
+                        </Label>
+                        <Input
+                          id="sandbox-min-profit"
+                          type="number"
+                          step="0.5"
+                          min="0"
+                          value={sandboxMinProfit}
+                          onChange={(e) => setSandboxMinProfit(e.target.value)}
                           className="h-8 bg-background font-mono text-xs"
                         />
                       </div>
@@ -1062,6 +1082,13 @@ export function AutoReplyPage() {
                           拦截原因：{sandboxResult.guardrail_reason}
                         </div>
                       )}
+                      {sandboxResult.intent === 'bargain' &&
+                        sandboxResult.bargaining_allowed === false &&
+                        discountNum > 0 && (
+                          <div className="text-[11px] text-muted-foreground">
+                            首次砍价 AI 默认婉拒，买家再次坚持才会让价
+                          </div>
+                        )}
                       {sandboxResult.notice && (
                         <div className="text-[11px] text-muted-foreground">
                           {sandboxResult.notice}

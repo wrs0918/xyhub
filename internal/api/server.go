@@ -539,6 +539,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/ai/test", s.handleTestAIConnection)
 			priv.Post("/ai/models", s.handleListAIModels)
 			priv.Post("/market/search", s.handleMarketSearch)
+			priv.Post("/market/price-suggest", s.handleMarketPriceSuggest)
 
 			// Settings, Notifications & Audit Logs
 			priv.Get("/settings", s.handleGetSettings)

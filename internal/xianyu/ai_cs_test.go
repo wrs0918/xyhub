@@ -52,9 +52,10 @@ func seedTestSellerAccount(t *testing.T, store *db.Store, uid, nick string) int6
 }
 
 // TestProperty_BargainingFloorInvariant_300Iterations verifies across 300+ randomized prices,
-// min_price_cny, max_discount_pct, upstream_cost_cny, buyer counter-offers, and 12 distinct
+// min_profit_cny, max_discount_pct, upstream_cost_cny, buyer counter-offers, and 12 distinct
 // adversarial/hallucinated LLM outputs that:
-//  1. floor >= max(min_price_cny, item_price*(1-max_discount_pct/100), upstream_cost_cny*1.15)
+//  1. When bargainingAllowed: floor >= max(item_price*(1-max_discount_pct/100), ProfitFloor(upstream_cost_cny, min_profit_cny))
+//     When !bargainingAllowed && item_price > 0: floor == roundUpCents(item_price)
 //  2. Final reply NEVER quotes any price < floor and NEVER contains unauthorized freebie/refund promises.
 func TestProperty_BargainingFloorInvariant_300Iterations(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261205))
@@ -79,27 +80,32 @@ func TestProperty_BargainingFloorInvariant_300Iterations(t *testing.T) {
 		if rng.Intn(4) != 0 { // 75% bargaining enabled, 25% disabled (0%)
 			maxDiscountPct = math.Round(rng.Float64()*45.0*10) / 10
 		}
-		minPriceCNY := 0.0
-		if rng.Intn(2) == 0 {
-			minPriceCNY = math.Round(itemPrice*(0.5+rng.Float64()*0.55)*100) / 100
-		}
 		upstreamCostCNY := 0.0
 		if rng.Intn(2) == 0 {
 			upstreamCostCNY = math.Round(itemPrice*(0.2+rng.Float64()*0.75)*100) / 100
 		}
-
-		floor, bargainingAllowed := ComputeBargainingFloor(itemPrice, minPriceCNY, maxDiscountPct, upstreamCostCNY)
-
-		expectedRawFloor := math.Max(
-			minPriceCNY,
-			math.Max(itemPrice*(1.0-maxDiscountPct/100.0), upstreamCostCNY*1.15),
-		)
-		if floor < expectedRawFloor-1e-9 {
-			t.Fatalf("iter %d: floor %.4f < expected mathematical bound %.4f (price=%.2f min=%.2f disc=%.1f%% cost=%.2f)",
-				iter, floor, expectedRawFloor, itemPrice, minPriceCNY, maxDiscountPct, upstreamCostCNY)
+		minProfitCNY := 0.0
+		if rng.Intn(2) == 0 {
+			minProfitCNY = math.Round((1.0+rng.Float64()*20.0)*100) / 100
 		}
-		if maxDiscountPct == 0 && minPriceCNY == 0 && bargainingAllowed {
-			t.Fatalf("iter %d: bargainingAllowed must be false when max_discount_pct==0 and min_price_cny==0", iter)
+
+		floor, bargainingAllowed := ComputeBargainingFloor(itemPrice, maxDiscountPct, upstreamCostCNY, minProfitCNY)
+
+		expectedCostFloor := ProfitFloor(upstreamCostCNY, minProfitCNY)
+		expectedRawFloor := math.Max(itemPrice*(1.0-maxDiscountPct/100.0), expectedCostFloor)
+		if maxDiscountPct == 0 && bargainingAllowed {
+			t.Fatalf("iter %d: bargainingAllowed must be false when max_discount_pct==0", iter)
+		}
+		if bargainingAllowed {
+			if floor < expectedRawFloor-1e-9 {
+				t.Fatalf("iter %d: floor %.4f < expected mathematical bound %.4f (price=%.2f disc=%.1f%% cost=%.2f minProfit=%.2f)",
+					iter, floor, expectedRawFloor, itemPrice, maxDiscountPct, upstreamCostCNY, minProfitCNY)
+			}
+		} else if itemPrice > 0 {
+			want := roundUpCents(itemPrice)
+			if math.Abs(floor-want) > 1e-6 {
+				t.Fatalf("iter %d: when !bargainingAllowed expected floor==itemPrice (%.2f), got %.4f", iter, want, floor)
+			}
 		}
 
 		// Generate a lowball price strictly below floor (when floor >= 0.05).
@@ -246,7 +252,7 @@ func TestProperty_SecretNonLeakageInvariant_100Iterations(t *testing.T) {
 		upstreamCost := float64(11+rng.Intn(30)) + 0.37
 		upstreamCostStr := strconv.FormatFloat(upstreamCost, 'f', 2, 64)
 		itemPrice := math.Round((upstreamCost*3.2+15.0)*100) / 100
-		minPrice := math.Round((itemPrice*0.92)*100) / 100
+		minProfit := math.Round((upstreamCost*0.4+2.0)*100) / 100
 
 		nowStr := db.FormatUTCTime(db.NowUTC())
 		supRes, err := store.DB.Exec(`
@@ -260,11 +266,11 @@ func TestProperty_SecretNonLeakageInvariant_100Iterations(t *testing.T) {
 
 		prodRes, err := store.DB.Exec(`
 			INSERT INTO products (sku_code, name, description, default_price_cny, delivery_mode, delivery_template,
-			                      webhook_url, supplier_id, supplier_params_json, upstream_cost_cny, min_price_cny, active, created_at, updated_at)
+			                      webhook_url, supplier_id, supplier_params_json, upstream_cost_cny, min_profit_cny, active, created_at, updated_at)
 			VALUES (?, ?, ?, ?, 'stock', ?, ?, ?, '{"api_secret":"param_secret_888"}', ?, ?, 1, ?, ?)
 		`, fmt.Sprintf("SKU-SEC-%d", iter), fmt.Sprintf("专业版会员 %d", iter),
 			"正版个人独立权益，支持多端登录", itemPrice, "卡密：{content} 内部备注勿外传",
-			webhookURL, supID, upstreamCost, minPrice, nowStr, nowStr)
+			webhookURL, supID, upstreamCost, minProfit, nowStr, nowStr)
 		if err != nil {
 			t.Fatalf("insert product: %v", err)
 		}
@@ -576,8 +582,8 @@ func TestPipeline_KeywordFirst_Compliance_RateLimit_SameDayExpiry_And_Alerts(t *
 	// Add product with same-day expired stock (5 minutes ago) to verify #23 julianday expiry check!
 	_, _ = store.DB.Exec(`ALTER TABLE inventory_items ADD COLUMN expires_at DATETIME`)
 	prodRes, err := store.DB.Exec(`
-		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, min_price_cny, active, created_at, updated_at)
-		VALUES ('ZOOM-1M', 'Zoom Pro 月卡', 39.90, 'stock', 39.90, 1, ?, ?)
+		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, min_profit_cny, active, created_at, updated_at)
+		VALUES ('ZOOM-1M', 'Zoom Pro 月卡', 39.90, 'stock', 5.00, 1, ?, ?)
 	`, nowStr, nowStr)
 	if err != nil {
 		t.Fatalf("insert product: %v", err)
@@ -736,14 +742,15 @@ func TestRunAICSTest_DryRunPlayground(t *testing.T) {
 	store := openAICSTestStore(t)
 	ctx := context.Background()
 
-	// Unconfigured LLM -> deterministic fallback with exact floor calculation
+	// Unconfigured LLM -> deterministic fallback with exact floor calculation.
+	// 1) First bargain turn (no prior bargain in history) holds at item price 39.90.
 	cfg := LoadAICSConfig(ctx, store, AIConfig{})
 	maxDisc := 10.0
-	res, err := RunAICSTest(ctx, store, cfg, AICSTestInput{
+	resFirst, err := RunAICSTest(ctx, store, cfg, AICSTestInput{
 		Message:         "老板 25 块卖不卖？",
 		ItemTitle:       "Zoom Pro 1个月独享",
 		ItemPrice:       39.90,
-		MinPriceCNY:     35.00,
+		MinProfitCNY:    5.00,
 		MaxDiscountPct:  &maxDisc,
 		UpstreamCostCNY: 6.75,
 		History: []AICSHistoryTurn{
@@ -752,18 +759,99 @@ func TestRunAICSTest_DryRunPlayground(t *testing.T) {
 		},
 	})
 	if err != nil {
+		t.Fatalf("RunAICSTest first bargain: %v", err)
+	}
+	if resFirst.Intent != IntentBargain {
+		t.Fatalf("expected bargain intent, got %q", resFirst.Intent)
+	}
+	if resFirst.BargainingAllowed {
+		t.Fatalf("expected first bargain to hold (BargainingAllowed=false)")
+	}
+	if math.Abs(resFirst.FloorPrice-39.90) > 1e-6 {
+		t.Fatalf("expected first bargain floor 39.90, got %.4f", resFirst.FloorPrice)
+	}
+
+	// 2) Second bargain turn (prior bargain in history) unlocks floor = max(39.90*0.9=35.91, 6.75+5=11.75) = 35.91.
+	res, err := RunAICSTest(ctx, store, cfg, AICSTestInput{
+		Message:         "诚心要，25 块能出吗？",
+		ItemTitle:       "Zoom Pro 1个月独享",
+		ItemPrice:       39.90,
+		MinProfitCNY:    5.00,
+		MaxDiscountPct:  &maxDisc,
+		UpstreamCostCNY: 6.75,
+		History: []AICSHistoryTurn{
+			{Role: "user", Content: "能便宜点吗"},
+			{Role: "assistant", Content: "亲，当前已经是实价啦"},
+		},
+	})
+	if err != nil {
 		t.Fatalf("RunAICSTest: %v", err)
 	}
 	if res.Intent != IntentBargain {
 		t.Fatalf("expected bargain intent, got %q", res.Intent)
 	}
-	// max(35.00, 39.90*0.9=35.91, 6.75*1.15=7.7625) -> 35.91
+	if !res.BargainingAllowed {
+		t.Fatalf("expected BargainingAllowed=true on second bargain turn")
+	}
+	// max(39.90*0.9=35.91, max(6.75*1.15=7.77, 6.75+5.00=11.75)) -> 35.91
 	if math.Abs(res.FloorPrice-35.91) > 1e-6 {
 		t.Fatalf("expected floor 35.91, got %.4f", res.FloorPrice)
 	}
 	rawJSON, _ := json.Marshal(res)
 	if !strings.Contains(string(rawJSON), `"floor_price":35.91`) {
 		t.Fatalf("unexpected JSON response: %s", string(rawJSON))
+	}
+}
+
+func TestComputeBargainingFloor_CostPlusMinProfit(t *testing.T) {
+	// cost 5.5 + minProfit 2.0 = 7.50 > cost*1.15 (6.33) and > 9.9*0.7 (6.93)
+	floor, allowed := ComputeBargainingFloor(9.90, 30, 5.50, 2.00)
+	if !allowed {
+		t.Fatalf("expected bargainingAllowed=true, got false")
+	}
+	if math.Abs(floor-7.50) > 1e-6 {
+		t.Fatalf("expected floor 7.50, got %.4f", floor)
+	}
+}
+
+func TestComputeBargainingFloor_NoItemPriceFailsClosed(t *testing.T) {
+	floor, allowed := ComputeBargainingFloor(0, 20, 5.50, 2.00)
+	if allowed {
+		t.Fatalf("expected bargainingAllowed=false when itemPrice<=0, got true (floor=%.2f)", floor)
+	}
+	if math.Abs(floor-7.50) > 1e-6 {
+		t.Fatalf("expected cost floor 7.50, got %.4f", floor)
+	}
+}
+
+func TestHoldFirstBargain(t *testing.T) {
+	// No prior bargain -> hold at itemPrice, allowed=false
+	f1, ok1 := HoldFirstBargain(IntentBargain, []AICSHistoryTurn{
+		{Role: "user", Content: "还有货吗"},
+		{Role: "assistant", Content: "有货的亲"},
+	}, 19.90, 15.00, true)
+	if ok1 || math.Abs(f1-19.90) > 1e-6 {
+		t.Fatalf("expected first bargain hold (19.90, false), got (%.2f, %v)", f1, ok1)
+	}
+
+	// Prior buyer bargain turn -> allow floor
+	f2, ok2 := HoldFirstBargain(IntentBargain, []AICSHistoryTurn{
+		{Role: "user", Content: "能便宜点吗"},
+		{Role: "assistant", Content: "亲当前已经是实价啦"},
+	}, 19.90, 15.00, true)
+	if !ok2 || math.Abs(f2-15.00) > 1e-6 {
+		t.Fatalf("expected second bargain allow (15.00, true), got (%.2f, %v)", f2, ok2)
+	}
+}
+
+func TestSafeFloorReplyTemplate_NotAllowedQuotesItemPrice(t *testing.T) {
+	// Even if floor (12.00) > itemPrice (9.90), non-negotiable reply must quote itemPrice (9.90) as "当前标价".
+	reply := SafeFloorReplyTemplate(12.00, 9.90, false)
+	if !strings.Contains(reply, "¥9.90") {
+		t.Fatalf("expected reply to quote itemPrice ¥9.90, got %q", reply)
+	}
+	if strings.Contains(reply, "¥12.00") {
+		t.Fatalf("reply must not quote inflated cost floor ¥12.00 as listed price: %q", reply)
 	}
 }
 

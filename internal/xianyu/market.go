@@ -219,7 +219,7 @@ func SearchMarketItems(ctx context.Context, cookie, keyword string, page, pageSi
 		if em := asMap(entry); em != nil {
 			if parsed := ParseMarketItem(em); parsed != nil {
 				items = append(items, *parsed)
-				if parsed.Price > 0 {
+				if parsed.Price >= 0.5 && parsed.Price < 999 {
 					prices = append(prices, parsed.Price)
 				}
 			}

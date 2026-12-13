@@ -98,11 +98,16 @@ func BuildAICSMessages(
 	safeFloor := roundUpCents(floorPrice)
 	if safeFloor > 0 {
 		ctxLines = append(ctxLines, "\n【议价防线指令（必须严格执行）】")
-		if !bargainingAllowed {
-			ctxLines = append(ctxLines, fmt.Sprintf("- 本商品不支持议价，严格执行实价 ¥%.2f，礼貌婉拒任何砍价、抹零或打折请求。", safeFloor))
-		} else {
-			ctxLines = append(ctxLines, fmt.Sprintf("- 本商品绝对最低底价为 ¥%.2f（严禁报出或同意任何低于 ¥%.2f 的价格！）。若买家出价低于 ¥%.2f，请礼貌拒绝并告知最低只能优惠到 ¥%.2f；若买家仅试探能否便宜，可先小幅让价但绝不可低于 ¥%.2f。", safeFloor, safeFloor, safeFloor, safeFloor, safeFloor))
+		displayPrice := safeFloor
+		if pub.ItemPriceCNY > 0 {
+			displayPrice = roundUpCents(pub.ItemPriceCNY)
 		}
+		if !bargainingAllowed {
+			ctxLines = append(ctxLines, fmt.Sprintf("- 本商品实价不议价，标价 ¥%.2f。买家砍价、抹零、要优惠时礼貌婉拒，用“拍下自动秒发、站内交易有保障、售后有保障”等价值说服，绝不报出或答应任何更低价格，也不要说“联系我改价”。", displayPrice))
+		} else {
+			ctxLines = append(ctxLines, fmt.Sprintf("- 议价策略：默认坚持标价 ¥%.2f；先用价值说服婉拒，绝不主动提出降价、抹零或赠品；只有买家坚持诚心购买时才可小幅让利（每次让价尽量小），任何情况下都绝不报出或同意低于 ¥%.2f 的价格。", displayPrice, safeFloor))
+		}
+		ctxLines = append(ctxLines, "- 不要主动提及成本、利润或底价数字。")
 	}
 	if buyerOffer != nil {
 		ctxLines = append(ctxLines, fmt.Sprintf("- 识别到买家当前出价意向：¥%.2f（意图分类：%s）", *buyerOffer, intent))
@@ -171,7 +176,7 @@ func warrantyLabelFor(warrantyType string) string {
 }
 
 // LoadAICSContextFromDB resolves public item/product metadata, computes the strict bargaining floor
-// (using upstream_cost_cny and min_price_cny internally WITHOUT exposing them in AICSPublicItemContext),
+// (using upstream_cost_cny and min_profit_cny internally WITHOUT exposing them in AICSPublicItemContext),
 // and loads recent secret-scrubbed conversation turns.
 func LoadAICSContextFromDB(
 	ctx context.Context,
@@ -186,7 +191,7 @@ func LoadAICSContextFromDB(
 		StockStatus: "有货（拍下后站内快速交付）",
 	}
 	if store == nil || store.DB == nil {
-		floorPrice, bargainingAllowed = ComputeBargainingFloor(0, 0, maxDiscountPct, 0)
+		floorPrice, bargainingAllowed = ComputeBargainingFloor(0, maxDiscountPct, 0, 0)
 		return
 	}
 
@@ -243,7 +248,7 @@ func LoadAICSContextFromDB(
 		boundProductID = MatchProductIDForItem(ctx, store, accountDBID, effItemID, pub.ItemTitle)
 	}
 
-	var minPriceCNY, upstreamCostCNY float64
+	var minProfitCNY, upstreamCostCNY float64
 	if boundProductID != nil && *boundProductID > 0 {
 		pid := *boundProductID
 		var pName, pDesc, pMode, pWarranty, pWebhookURL string
@@ -251,15 +256,15 @@ func LoadAICSContextFromDB(
 		var pActive bool
 		var pUpStock, pSupID sql.NullInt64
 		var pUpCost sql.NullFloat64
-		var pMinPrice float64
+		var pMinProfit float64
 
-		// Query with min_price_cny (falling back cleanly if EnsureAICSMigrations hasn't run on a bare test DB).
+		// Query with min_profit_cny (falling back cleanly on bare legacy test DBs without min_profit_cny).
 		err := store.Reader().QueryRowContext(ctx, `
 			SELECT name, description, default_price_cny, delivery_mode, COALESCE(warranty_type, ''),
-			       active, upstream_stock, upstream_cost_cny, COALESCE(min_price_cny, 0),
+			       active, upstream_stock, upstream_cost_cny, COALESCE(min_profit_cny, 0),
 			       COALESCE(webhook_url, ''), supplier_id
 			FROM products WHERE id = ?
-		`, pid).Scan(&pName, &pDesc, &pPrice, &pMode, &pWarranty, &pActive, &pUpStock, &pUpCost, &pMinPrice, &pWebhookURL, &pSupID)
+		`, pid).Scan(&pName, &pDesc, &pPrice, &pMode, &pWarranty, &pActive, &pUpStock, &pUpCost, &pMinProfit, &pWebhookURL, &pSupID)
 		if err != nil {
 			err = store.Reader().QueryRowContext(ctx, `
 				SELECT name, description, default_price_cny, delivery_mode, COALESCE(warranty_type, ''),
@@ -304,7 +309,7 @@ func LoadAICSContextFromDB(
 				pub.PublicDescription = strings.TrimSpace(pDesc)
 			}
 			pub.WarrantyLabel = warrantyLabelFor(pWarranty)
-			minPriceCNY = math.Max(0, pMinPrice)
+			minProfitCNY = math.Max(0, pMinProfit)
 			if pUpCost.Valid && pUpCost.Float64 > 0 {
 				upstreamCostCNY = pUpCost.Float64
 			}
@@ -331,7 +336,7 @@ func LoadAICSContextFromDB(
 		pub.StockStatus = "暂时缺货（当前库存不足，请稍后再拍）"
 	}
 
-	floorPrice, bargainingAllowed = ComputeBargainingFloor(pub.ItemPriceCNY, minPriceCNY, maxDiscountPct, upstreamCostCNY)
+	floorPrice, bargainingAllowed = ComputeBargainingFloor(pub.ItemPriceCNY, maxDiscountPct, upstreamCostCNY, minProfitCNY)
 
 	// Collect delivered content in this conversation so we never echo raw card-keys from prior orders into LLM history.
 	if cid != "" {

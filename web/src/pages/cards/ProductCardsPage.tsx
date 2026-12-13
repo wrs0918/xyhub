@@ -16,6 +16,7 @@ import {
 import { toast } from 'sonner'
 import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
+import { computeProfitFloor } from '@/lib/pricing'
 import { getAccountStatusToneMeta } from '@/lib/status-tokens'
 import { cn, errorMessage, formatPrice, resolveMediaUrl } from '@/lib/utils'
 import type {
@@ -100,7 +101,6 @@ export function ProductCardsPage() {
   // Per-Product Bargaining Floor & Low-Stock Threshold Quick Dialog
   const [guardCard, setGuardCard] = useState<ListingDraft | null>(null)
   const [guardProductId, setGuardProductId] = useState<string>('')
-  const [guardMinPrice, setGuardMinPrice] = useState<string>('0')
   const [guardLowStock, setGuardLowStock] = useState<string>('5')
 
   const listingsQuery = useQuery({
@@ -181,7 +181,6 @@ export function ProductCardsPage() {
     const prod = initialPid ? productMap.get(initialPid) : undefined
     setGuardCard(card)
     setGuardProductId(initialPid ? String(initialPid) : '')
-    setGuardMinPrice(String(prod?.min_price_cny ?? 0))
     setGuardLowStock(
       String(prod?.low_stock_threshold ?? prod?.low_stock_alert ?? 5)
     )
@@ -191,7 +190,6 @@ export function ProductCardsPage() {
     setGuardProductId(val)
     const prod = productMap.get(Number(val))
     if (prod) {
-      setGuardMinPrice(String(prod.min_price_cny ?? 0))
       setGuardLowStock(
         String(prod.low_stock_threshold ?? prod.low_stock_alert ?? 5)
       )
@@ -204,13 +202,11 @@ export function ProductCardsPage() {
         throw new Error('请先选择关联的自动发货规则')
       }
       const pid = Number(guardProductId)
-      const minPrice = Math.max(0, Number(guardMinPrice) || 0)
       const threshold = Math.max(0, Math.floor(Number(guardLowStock) || 0))
       if (guardCard.product_id !== pid) {
         await apiClient.patchListing(guardCard.id, { product_id: pid })
       }
       return apiClient.patchProduct(pid, {
-        min_price_cny: minPrice,
         low_stock_threshold: threshold,
         low_stock_alert: threshold,
       })
@@ -219,7 +215,7 @@ export function ProductCardsPage() {
       setGuardCard(null)
       void queryClient.invalidateQueries({ queryKey: ['products'] })
       void queryClient.invalidateQueries({ queryKey: ['listings'] })
-      toast.success('已保存最低议价底线与库存预警阈值')
+      toast.success('已保存库存预警阈值')
     },
     onError: (err) => toast.error(errorMessage(err, '保存设置失败')),
   })
@@ -462,7 +458,9 @@ export function ProductCardsPage() {
             const boundProduct = card.product_id
               ? productMap.get(card.product_id) ?? null
               : null
-            const floorPrice = boundProduct?.min_price_cny ?? 0
+            const floorPrice = boundProduct
+              ? computeProfitFloor(boundProduct.upstream_cost_cny, boundProduct.min_profit_cny)
+              : null
 
             return (
               <Card key={card.id} className="flex flex-col overflow-hidden py-0 gap-0">
@@ -586,9 +584,9 @@ export function ProductCardsPage() {
                       />
                     )}
 
-                    {boundProduct && floorPrice > 0 && (
+                    {boundProduct && floorPrice !== null && floorPrice > 0 && (
                       <Badge variant="outline" className="text-[11px] tabular-nums">
-                        底价 {formatPrice(floorPrice)}
+                        AI保底 {formatPrice(floorPrice)}
                       </Badge>
                     )}
                   </div>
@@ -634,7 +632,7 @@ export function ProductCardsPage() {
                         onClick={() => openGuardDialog(card)}
                       >
                         <SlidersHorizontal className="size-4" />
-                        议价底线与库存预警
+                        库存预警阈值
                       </DropdownMenuItem>
                       <DropdownMenuItem
                         disabled={scanningId === card.id || isLocked(`card:scan:${card.id}`)}
@@ -842,10 +840,10 @@ export function ProductCardsPage() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="text-base font-semibold">
-              议价底线与库存预警
+              库存预警阈值
             </DialogTitle>
             <DialogDescription className="text-xs leading-relaxed">
-              为模板「{guardCard?.title}」关联的自动发货规则设置最低成交底价及低库存预警阈值。
+              为模板关联的发货规则设置低库存提醒。AI 议价保底由「进价 + 单笔最低净利」自动计算，在发货规则里修改。
             </DialogDescription>
           </DialogHeader>
 
@@ -870,23 +868,20 @@ export function ProductCardsPage() {
               </Select>
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="min-w-0 space-y-1.5">
-                <Label htmlFor="card-min-price">最低可售底价 (¥)</Label>
-                <Input
-                  id="card-min-price"
-                  type="number"
-                  min="0"
-                  step="0.1"
-                  value={guardMinPrice}
-                  onChange={(e) => setGuardMinPrice(e.target.value)}
-                  placeholder="0 表示按全局策略"
-                  className="min-h-9"
-                />
-                <p className="text-[11px] text-muted-foreground">
-                  买家出价低于该金额时 AI 客服自动婉拒
-                </p>
-              </div>
+            <div className="space-y-3">
+              {(() => {
+                const selectedProd = guardProductId ? productMap.get(Number(guardProductId)) : undefined
+                const derivedFloor = selectedProd
+                  ? computeProfitFloor(selectedProd.upstream_cost_cny, selectedProd.min_profit_cny)
+                  : null
+                return (
+                  <div className="rounded-md border bg-muted/25 px-3 py-2 text-xs text-muted-foreground tabular-nums">
+                    {derivedFloor !== null
+                      ? `AI 议价保底：${formatPrice(derivedFloor)}（进价 ${formatPrice(selectedProd?.upstream_cost_cny)} + 最低净利 ¥${selectedProd?.min_profit_cny ?? 0}）`
+                      : 'AI 议价保底：该规则无进价，按全局让利比例'}
+                  </div>
+                )
+              })()}
 
               <div className="min-w-0 space-y-1.5">
                 <Label htmlFor="card-low-stock">低库存提醒阈值</Label>

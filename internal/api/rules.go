@@ -238,7 +238,7 @@ func (s *Server) handleTestAICS(w http.ResponseWriter, r *http.Request) {
 		Message         string   `json:"message"`
 		ItemTitle       string   `json:"item_title"`
 		ItemPrice       float64  `json:"item_price"`
-		MinPriceCNY     float64  `json:"min_price_cny"`
+		MinProfitCNY    float64  `json:"min_profit_cny"`
 		MaxDiscountPct  *float64 `json:"max_discount_pct"`
 		UpstreamCostCNY float64  `json:"upstream_cost_cny"`
 		ItemDescription string   `json:"item_description"`
@@ -273,7 +273,7 @@ func (s *Server) handleTestAICS(w http.ResponseWriter, r *http.Request) {
 		Message:         body.Message,
 		ItemTitle:       body.ItemTitle,
 		ItemPrice:       body.ItemPrice,
-		MinPriceCNY:     body.MinPriceCNY,
+		MinProfitCNY:    body.MinProfitCNY,
 		MaxDiscountPct:  body.MaxDiscountPct,
 		UpstreamCostCNY: body.UpstreamCostCNY,
 		ItemDescription: body.ItemDescription,

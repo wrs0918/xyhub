@@ -560,6 +560,41 @@ export interface MarketSearchResponse {
   items: MarketPeerItem[]
 }
 
+export interface PriceSuggestRequest {
+  keyword: string
+  product_name?: string
+  product_id?: number
+  cost_cny?: number | null
+  min_profit_cny?: number
+  account_id?: number
+}
+
+export interface PriceSuggestStats {
+  min: number
+  p25: number
+  median: number
+  p75: number
+  max: number
+}
+
+export interface PriceSuggestResponse {
+  keyword: string
+  sample_total: number
+  sample_used: number
+  stats: PriceSuggestStats | null
+  suggested_price_cny: number | null
+  range_low_cny: number | null
+  range_high_cny: number | null
+  floor_cny: number | null
+  cost_cny: number | null
+  profit_at_suggested_cny: number | null
+  source: 'ai' | 'rule' | 'none'
+  reason: string
+  warnings: string[]
+  peers: MarketPeerItem[]
+  ai_notice?: string
+}
+
 export interface PresetStats {
   published_count: number
   online_item_ids: string[]
@@ -650,6 +685,7 @@ export interface DeliveryProduct {
   webhook_timeout_sec: number
   low_stock_alert: number
   low_stock_threshold?: number
+  /** @deprecated 不再使用，AI 底价=进价+最低净利 */
   min_price_cny?: number
   auto_relist: boolean
   active: boolean
@@ -689,7 +725,6 @@ export interface DeliveryProductInput {
   webhook_timeout_sec?: number
   low_stock_alert?: number
   low_stock_threshold?: number
-  min_price_cny?: number
   auto_relist?: boolean
   active?: boolean
   supplier_id?: number | null
@@ -1071,7 +1106,8 @@ export interface AiCsTestPayload {
   message: string
   item_title?: string
   item_price?: number
-  min_price_cny?: number
+  min_profit_cny?: number
+  upstream_cost_cny?: number
   max_discount_pct?: number
   history?: Array<{ role: 'user' | 'assistant'; content: string }>
 }
@@ -1084,6 +1120,7 @@ export interface AiCsTestResponse {
   triggered_guardrail: boolean | string
   guardrail_reason?: string
   buyer_offer?: number | null
+  bargaining_allowed?: boolean
   compliance_sanitized?: boolean
   llm_used?: boolean
   notice?: string

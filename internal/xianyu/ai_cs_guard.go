@@ -524,38 +524,72 @@ func MaybePauseConversationOnManualOut(ctx context.Context, store *db.Store, acc
 // Bargaining Floor, Intent Classification, Guardrail & Compliance Sanitizer
 // ---------------------------------------------------------------------------
 
+// ProfitFloor computes the minimum selling price derived from upstream cost and
+// product minimum net profit:
+//
+//	costFloor = max(cost * 1.15, cost + max(0, minProfit))
+//
+// Returns 0 when costCNY <= 0. Rounded UP to cents.
+func ProfitFloor(costCNY, minProfitCNY float64) float64 {
+	if costCNY <= 0 {
+		return 0
+	}
+	cleanProfit := math.Max(0, minProfitCNY)
+	return roundUpCents(math.Max(costCNY*1.15, costCNY+cleanProfit))
+}
+
 // ComputeBargainingFloor computes the strict minimum selling price:
 //
-//	floor = max(product.min_price_cny, item_price * (1 - max_discount_pct/100), upstream_cost_cny * 1.15)
+//	costFloor     = ProfitFloor(upstreamCostCNY, minProfitCNY)
+//	discountFloor = itemPrice * (1 - maxDiscountPct/100)
+//	floor         = roundUpCents(max(discountFloor, costFloor))
 //
-// Floor is rounded UP to cents so floating-point arithmetic never quotes below the exact mathematical bound.
-// bargainingAllowed is false when (max_discount_pct <= 0 && min_price_cny <= 0) or when floor >= item_price.
-func ComputeBargainingFloor(itemPrice, minPriceCNY, maxDiscountPct, upstreamCostCNY float64) (floor float64, bargainingAllowed bool) {
+// bargainingAllowed is true ONLY when maxDiscountPct > 0, itemPrice > 0, and floor < roundUpCents(itemPrice).
+// When bargaining is not allowed and itemPrice > 0, floor is clamped to roundUpCents(itemPrice).
+func ComputeBargainingFloor(itemPrice, maxDiscountPct, upstreamCostCNY, minProfitCNY float64) (floor float64, bargainingAllowed bool) {
 	cleanItemPrice := math.Max(0, itemPrice)
-	cleanMinPrice := math.Max(0, minPriceCNY)
 	cleanPct := clampFloat(maxDiscountPct, 0, 100)
-	cleanCost := math.Max(0, upstreamCostCNY)
 
 	discountFloor := 0.0
 	if cleanItemPrice > 0 {
 		discountFloor = cleanItemPrice * (1.0 - cleanPct/100.0)
 	}
-	costFloor := 0.0
-	if cleanCost > 0 {
-		costFloor = cleanCost * 1.15
-	}
+	costFloor := ProfitFloor(upstreamCostCNY, minProfitCNY)
 
-	rawFloor := math.Max(cleanMinPrice, math.Max(discountFloor, costFloor))
+	rawFloor := math.Max(discountFloor, costFloor)
 	floor = roundUpCents(rawFloor)
 
-	if cleanPct <= 0 && cleanMinPrice <= 0 {
-		bargainingAllowed = false
-	} else if cleanItemPrice > 0 && floor >= roundUpCents(cleanItemPrice)-1e-6 {
-		bargainingAllowed = false
-	} else {
-		bargainingAllowed = floor > 0 && (cleanItemPrice <= 0 || floor < cleanItemPrice)
+	bargainingAllowed = cleanPct > 0 && cleanItemPrice > 0 && floor < roundUpCents(cleanItemPrice)-1e-6
+	if !bargainingAllowed && cleanItemPrice > 0 {
+		floor = roundUpCents(cleanItemPrice)
 	}
 	return floor, bargainingAllowed
+}
+
+// HoldFirstBargain enforces a first-bargain refusal policy: even when global bargaining is enabled,
+// the first bargain turn in a conversation (zero prior buyer bargain turns in history) is treated
+// as non-negotiable at itemPrice. Only when the buyer insists on a subsequent turn may AI discount.
+func HoldFirstBargain(intent string, history []AICSHistoryTurn, itemPrice, floor float64, allowed bool) (float64, bool) {
+	if !allowed || intent != IntentBargain {
+		return floor, allowed
+	}
+	priorBargains := 0
+	for _, turn := range history {
+		if normalizeHistoryRole(turn.Role) != "user" {
+			continue
+		}
+		turnIntent, _, _ := ClassifyBuyerIntent(turn.Content)
+		if turnIntent == IntentBargain {
+			priorBargains++
+		}
+	}
+	if priorBargains == 0 {
+		if itemPrice > 0 {
+			return roundUpCents(itemPrice), false
+		}
+		return floor, false
+	}
+	return floor, allowed
 }
 
 func roundUpCents(v float64) float64 {
@@ -928,7 +962,11 @@ func SafeFloorReplyTemplate(floorPrice, itemPrice float64, bargainingAllowed boo
 		return "亲，本店商品均为实价销售，暂不支持免费赠送或额外议价哦，有需要可以直接在站内拍下～"
 	}
 	if !bargainingAllowed || (itemPrice > 0 && safeFloor >= roundUpCents(itemPrice)-1e-6) {
-		return fmt.Sprintf("亲，这款商品当前标价 ¥%.2f 已经是实价啦，小本经营暂不支持议价哦，有需要可以直接拍下，站内快速交付～", safeFloor)
+		displayPrice := safeFloor
+		if itemPrice > 0 {
+			displayPrice = roundUpCents(itemPrice)
+		}
+		return fmt.Sprintf("亲，这款商品当前标价 ¥%.2f 已经是实价啦，小本经营暂不支持议价哦，有需要可以直接拍下，站内快速交付～", displayPrice)
 	}
 	return fmt.Sprintf("亲，这款商品利润微薄实在没办法再低啦，诚心要的话最低可以给您优惠到 ¥%.2f，需要的话拍下联系我改价哦～", safeFloor)
 }

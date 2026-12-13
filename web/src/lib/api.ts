@@ -46,6 +46,8 @@ import type {
   ListingInputPayload,
   ListingPublishResponse,
   MarketSearchResponse,
+  PriceSuggestRequest,
+  PriceSuggestResponse,
   MediaUploadResponse,
   NotificationChannelUpdatePayload,
   NotificationChannelUpdateResponse,
@@ -640,6 +642,12 @@ export const apiClient = {
       method: 'POST',
       body: { keyword },
     }),
+  suggestPrice: (body: PriceSuggestRequest) =>
+    api<PriceSuggestResponse>('/market/price-suggest', {
+      method: 'POST',
+      body,
+      timeoutMs: LONG_API_TIMEOUT_MS,
+    }),
   listListings: () => api<ListingDraft[]>('/listings'),
   createListing: (body: ListingInputPayload) =>
     api<ListingDraft>('/listings', { method: 'POST', body }),
@@ -948,6 +956,10 @@ export const apiClient = {
               : undefined,
         buyer_offer:
           typeof r.buyer_offer === 'number' ? r.buyer_offer : null,
+        bargaining_allowed:
+          r.bargaining_allowed !== undefined
+            ? Boolean(r.bargaining_allowed)
+            : undefined,
         compliance_sanitized:
           r.compliance_sanitized !== undefined
             ? Boolean(r.compliance_sanitized)

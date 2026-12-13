@@ -2,6 +2,7 @@ import { Database, Loader2, Pencil, Trash2 } from 'lucide-react'
 import { CopyableText } from '@/components/common/CopyableText'
 import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
 import { StatusBadge } from '@/components/common/StatusBadge'
+import { computeProfitFloor } from '@/lib/pricing'
 import { getStockStatusToneMeta } from '@/lib/status-tokens'
 import { cn, formatPrice } from '@/lib/utils'
 import type { DeliveryProduct } from '@/types/index'
@@ -268,13 +269,31 @@ export function RulesListView({
                   </TableCell>
                   <TableCell>
                     <div className="flex flex-wrap items-center gap-1">
-                      {(p.min_price_cny ?? 0) > 0 && (
-                        <StatusBadge
-                          tone="neutral"
-                          label={`底价 ${formatPrice(p.min_price_cny)}`}
-                          className="font-mono text-[11px]"
-                        />
-                      )}
+                      {p.delivery_mode === 'supplier' &&
+                        p.upstream_cost_cny !== null &&
+                        p.upstream_cost_cny !== undefined &&
+                        p.upstream_cost_cny > 0 && (
+                          <>
+                            <StatusBadge
+                              tone="neutral"
+                              label={`进价 ${formatPrice(p.upstream_cost_cny)}`}
+                              className="font-mono text-[11px]"
+                            />
+                            {(() => {
+                              const floor = computeProfitFloor(
+                                p.upstream_cost_cny,
+                                p.min_profit_cny
+                              )
+                              return floor !== null ? (
+                                <StatusBadge
+                                  tone="neutral"
+                                  label={`AI保底 ${formatPrice(floor)}`}
+                                  className="font-mono text-[11px]"
+                                />
+                              ) : null
+                            })()}
+                          </>
+                        )}
                       {p.margin_guard && p.delivery_mode === 'supplier' && (
                         <StatusBadge
                           tone="success"

@@ -43,7 +43,6 @@ export interface RuleFormState {
   sku_code: string
   name: string
   default_price_cny: string
-  min_price_cny: string
   delivery_mode: DeliveryMode
   delivery_template: string
   title_keywords: string
@@ -159,7 +158,6 @@ export const EMPTY_FORM: RuleFormState = {
   sku_code: '',
   name: '',
   default_price_cny: '19.9',
-  min_price_cny: '0',
   delivery_mode: 'text',
   delivery_template: BEGINNER_TEMPLATES.text,
   title_keywords: '',
@@ -246,7 +244,6 @@ export function buildEditForm(p: DeliveryProduct): RuleFormState {
     sku_code: p.sku_code || '',
     name: p.name || '',
     default_price_cny: String(p.default_price_cny ?? 0),
-    min_price_cny: String(p.min_price_cny ?? 0),
     delivery_mode: p.delivery_mode || 'stock',
     delivery_template: p.delivery_template || '',
     title_keywords: (p.title_keywords || []).join(', '),

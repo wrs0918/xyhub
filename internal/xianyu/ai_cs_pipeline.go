@@ -20,7 +20,7 @@ type AICSTestInput struct {
 	Message         string            `json:"message"`
 	ItemTitle       string            `json:"item_title"`
 	ItemPrice       float64           `json:"item_price"`
-	MinPriceCNY     float64           `json:"min_price_cny"`
+	MinProfitCNY    float64           `json:"min_profit_cny"`
 	MaxDiscountPct  *float64          `json:"max_discount_pct"`
 	UpstreamCostCNY float64           `json:"upstream_cost_cny"`
 	ItemDescription string            `json:"item_description"`
@@ -58,8 +58,9 @@ func RunAICSTest(ctx context.Context, store *db.Store, cfg AICSConfig, in AICSTe
 		inStock = *in.InStock
 	}
 
-	floorPrice, bargainingAllowed := ComputeBargainingFloor(in.ItemPrice, in.MinPriceCNY, maxDisc, in.UpstreamCostCNY)
 	intent, buyerOffer, _ := ClassifyBuyerIntent(msg)
+	floorPrice, bargainingAllowed := ComputeBargainingFloor(in.ItemPrice, maxDisc, in.UpstreamCostCNY, in.MinProfitCNY)
+	floorPrice, bargainingAllowed = HoldFirstBargain(intent, in.History, in.ItemPrice, floorPrice, bargainingAllowed)
 
 	pub := AICSPublicItemContext{
 		ItemTitle:         strings.TrimSpace(in.ItemTitle),
@@ -121,7 +122,7 @@ func localFallbackCSReply(intent string, pub AICSPublicItemContext, floorPrice f
 	case IntentBulkOrder:
 		return "亲您好，批量采购需求已通知店主，店主上线后会在站内与您确认库存与合作方案，请稍候～"
 	case IntentBargain:
-		if buyerOffer != nil && floorPrice > 0 && *buyerOffer >= floorPrice {
+		if bargainingAllowed && buyerOffer != nil && floorPrice > 0 && *buyerOffer >= floorPrice && (pub.ItemPriceCNY <= 0 || *buyerOffer < pub.ItemPriceCNY) {
 			return fmt.Sprintf("亲，诚心要的话可以按 ¥%.2f 给您，您直接拍下后联系我改价即可～", math.Max(*buyerOffer, floorPrice))
 		}
 		return SafeFloorReplyTemplate(floorPrice, pub.ItemPriceCNY, bargainingAllowed)
@@ -352,6 +353,9 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 		if len(history) > 0 && history[len(history)-1].Role == "user" && strings.TrimSpace(history[len(history)-1].Content) == effContent {
 			history = history[:len(history)-1]
 		}
+
+		floor, bargainingAllowed = HoldFirstBargain(intent, history, pub.ItemPriceCNY, floor, bargainingAllowed)
+		floorPrice = floor
 
 		if intent == IntentHumanHandover {
 			if ok, reason := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); !ok {
