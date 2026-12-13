@@ -100,6 +100,8 @@ func isTrustedSSORedirectURL(rawURL string) bool {
 	return false
 }
 
+var ssoURLValidator = isTrustedSSORedirectURL
+
 // fetchSSORedirectCookies performs a GET request to an SSO URL while manually following
 // up to 5 HTTP 3xx redirects so Set-Cookie headers emitted on intermediate redirect hops
 // are preserved rather than silently discarded by Go's default http.Client redirector.
@@ -109,7 +111,7 @@ func fetchSSORedirectCookies(ctx context.Context, baseClient *http.Client, rawUR
 	if strings.HasPrefix(target, "//") {
 		target = "https:" + target
 	}
-	if !isTrustedSSORedirectURL(target) {
+	if !ssoURLValidator(target) {
 		return collected
 	}
 
@@ -164,7 +166,7 @@ func fetchSSORedirectCookies(ctx context.Context, baseClient *http.Client, rawUR
 				break
 			}
 			nextURL := nextRef.String()
-			if !isTrustedSSORedirectURL(nextURL) {
+			if !ssoURLValidator(nextURL) {
 				break
 			}
 			curURL = nextURL

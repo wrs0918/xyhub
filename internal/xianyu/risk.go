@@ -38,29 +38,42 @@ func (e *RiskControlError) Error() string {
 // RiskAlertFunc is an optional callback invoked when risk control or session expiry is detected.
 type RiskAlertFunc func(ctx context.Context, event, title, markdown string)
 
-// RiskGuard manages per-account mutation rate limiting and 15-minute RGV587 circuit breaking.
+// DefaultReadRateInterval is the default minimum interval between MTOP read calls per account.
+const DefaultReadRateInterval = 300 * time.Millisecond
+
+// RiskGuard manages per-account mutation/read rate limiting and 15-minute RGV587 circuit breaking.
 type RiskGuard struct {
 	mu               sync.Mutex
 	accountLocks     map[int64]*sync.Mutex
+	readLocks        map[int64]*sync.Mutex
 	lastMutation     map[int64]time.Time
+	lastRead         map[int64]time.Time
 	circuitOpenUntil map[int64]time.Time
 	defaultInterval  time.Duration
+	readInterval     time.Duration
 	cooldown         time.Duration
 	nowFn            func() time.Time
 	onAlert          RiskAlertFunc
 	OnRecovery       func(ctx context.Context, accountDBID int64, nickname string)
 }
 
-// NewRiskGuard creates a RiskGuard with default 2s mutation interval and 15m circuit breaker.
+// NewRiskGuard creates a RiskGuard with default 2s mutation interval, 300ms read interval, and 15m circuit breaker.
 func NewRiskGuard(defaultInterval time.Duration, onAlert RiskAlertFunc) *RiskGuard {
 	if defaultInterval <= 0 {
 		defaultInterval = 2 * time.Second
 	}
+	readInterval := DefaultReadRateInterval
+	if defaultInterval < readInterval {
+		readInterval = defaultInterval
+	}
 	return &RiskGuard{
 		accountLocks:     make(map[int64]*sync.Mutex),
+		readLocks:        make(map[int64]*sync.Mutex),
 		lastMutation:     make(map[int64]time.Time),
+		lastRead:         make(map[int64]time.Time),
 		circuitOpenUntil: make(map[int64]time.Time),
 		defaultInterval:  defaultInterval,
+		readInterval:     readInterval,
 		cooldown:         DefaultCircuitCooldown,
 		nowFn:            time.Now,
 		onAlert:          onAlert,
@@ -72,6 +85,7 @@ func (g *RiskGuard) Reset() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.lastMutation = make(map[int64]time.Time)
+	g.lastRead = make(map[int64]time.Time)
 	g.circuitOpenUntil = make(map[int64]time.Time)
 }
 
@@ -144,6 +158,76 @@ func (g *RiskGuard) EnforceAccountRateLimit(ctx context.Context, accountDBID int
 	g.lastMutation[accountDBID] = g.nowFn()
 	g.mu.Unlock()
 	return nil
+}
+
+// EnforceAccountReadRateLimit checks the per-account circuit breaker and rate-limits
+// read-only MTOP calls (default ~300ms) so bursts do not trigger RGV587.
+func (g *RiskGuard) EnforceAccountReadRateLimit(ctx context.Context, accountDBID int64, minInterval time.Duration) error {
+	if open, remain := g.IsCircuitOpen(accountDBID); open {
+		return &RiskControlError{
+			AccountDBID: accountDBID,
+			Remaining:   remain,
+		}
+	}
+	interval := minInterval
+	if interval <= 0 {
+		interval = g.readInterval
+		if interval <= 0 {
+			interval = DefaultReadRateInterval
+		}
+	}
+
+	g.mu.Lock()
+	if g.readLocks == nil {
+		g.readLocks = make(map[int64]*sync.Mutex)
+	}
+	if g.lastRead == nil {
+		g.lastRead = make(map[int64]time.Time)
+	}
+	rMu, ok := g.readLocks[accountDBID]
+	if !ok {
+		rMu = &sync.Mutex{}
+		g.readLocks[accountDBID] = rMu
+	}
+	g.mu.Unlock()
+
+	rMu.Lock()
+	defer rMu.Unlock()
+
+	g.mu.Lock()
+	prev := g.lastRead[accountDBID]
+	g.mu.Unlock()
+
+	now := g.nowFn()
+	if !prev.IsZero() {
+		elapsed := now.Sub(prev)
+		if elapsed < interval {
+			wait := interval - elapsed
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+
+	g.mu.Lock()
+	g.lastRead[accountDBID] = g.nowFn()
+	g.mu.Unlock()
+	return nil
+}
+
+// EnforceMTOP enforces circuit breaker + tiered rate limiting (~2s writes, ~300ms reads).
+func (g *RiskGuard) EnforceMTOP(ctx context.Context, accountDBID int64, isWrite bool) error {
+	if g == nil || accountDBID <= 0 {
+		return nil
+	}
+	if isWrite {
+		return g.EnforceAccountRateLimit(ctx, accountDBID, 0)
+	}
+	return g.EnforceAccountReadRateLimit(ctx, accountDBID, 0)
 }
 
 // MakeCookieUpdater returns an MTOP OnCookieUpdate callback that persists cookies to SQLite.

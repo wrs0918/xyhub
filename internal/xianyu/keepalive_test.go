@@ -166,6 +166,12 @@ func TestRenewAccountSession_PassportHasLoginAndMTOP(t *testing.T) {
 	passportHasLoginURL = srv.URL + "/hasLogin.do"
 	defer func() { passportHasLoginURL = origURL }()
 
+	origValidator := ssoURLValidator
+	ssoURLValidator = func(u string) bool {
+		return strings.HasPrefix(u, srv.URL+"/") || origValidator(u)
+	}
+	defer func() { ssoURLValidator = origValidator }()
+
 	guard := NewRiskGuard(time.Millisecond, nil)
 	res := RenewAccountSession(ctx, store, guard, accID, &MTOPOptions{
 		BaseURL:    srv.URL,

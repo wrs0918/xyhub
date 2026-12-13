@@ -1487,6 +1487,7 @@ func ConfirmVirtualShipment(ctx context.Context, cookie, orderNo string, opts *M
 
 	o := *callOpts
 	o.Version = "1.0"
+	o.IsWrite = true
 	res := MTOPCall(ctx, currentCookie, ConsignDummyAPI, map[string]any{
 		"orderId":      clean,
 		"tradeText":    "",
@@ -1518,7 +1519,9 @@ func ConfirmVirtualShipment(ctx context.Context, cookie, orderNo string, opts *M
 		return &OrderActionResult{Success: true, Message: "免物流确认发货成功", Raw: res}
 	}
 	if statusMismatch && !res.SessionExpired && !res.RGV587 && !res.RiskBlocked {
-		det := FetchOrderDetail(ctx, currentCookie, clean, &o)
+		ro := o
+		ro.IsWrite = false
+		det := FetchOrderDetail(ctx, currentCookie, clean, &ro)
 		if det != nil && det.Success {
 			mapped := mapOrderStatusText(det.OrderNode)
 			if det.IsCompleted || mapped == "shipped" || mapped == "completed" {
@@ -1568,6 +1571,11 @@ func SyncAccountSellerOrders(
 	if strings.TrimSpace(cookie) == "" {
 		return 0, 0, nil, fmt.Errorf("account %d has empty cookie", accountDBID)
 	}
+	if guard != nil {
+		if rlErr := guard.EnforceAccountReadRateLimit(ctx, accountDBID, 0); rlErr != nil {
+			return 0, 0, nil, rlErr
+		}
+	}
 
 	currentCookie := cookie
 	dbCookieUpdater := MakeCookieUpdater(store, accountDBID)
@@ -1583,6 +1591,9 @@ func SyncAccountSellerOrders(
 		}
 		return nil
 	})
+	mtopOpts.RiskGuard = guard
+	mtopOpts.AccountDBID = accountDBID
+	mtopOpts.IsWrite = false
 
 	sellerUID := firstNonEmpty(strings.TrimSpace(accountKey), ExtractAccountID(currentCookie))
 	myIDs := make(map[string]bool)
@@ -2027,6 +2038,7 @@ func RateOrder(ctx context.Context, cookie, orderNo, content string, score int, 
 
 	o1 := *callOpts
 	o1.Version = "1.0"
+	o1.IsWrite = true
 	res := MTOPCall(ctx, currentCookie, RatePublishAPI, map[string]any{
 		"bizOrderId": clean,
 		"orderId":    clean,
@@ -2037,6 +2049,7 @@ func RateOrder(ctx context.Context, cookie, orderNo, content string, score int, 
 	if !res.Success && !res.SessionExpired && !res.RGV587 {
 		o4 := *callOpts
 		o4.Version = "4.0"
+		o4.IsWrite = true
 		c2cRes := MTOPCall(ctx, currentCookie, PersonalRateAPI, map[string]any{
 			"tradeId":    clean,
 			"orderId":    clean,

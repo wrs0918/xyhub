@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"log/slog"
 	"math"
 	"net/url"
 	"regexp"
@@ -2950,6 +2951,9 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 	} else {
 		mtopOpts = &MTOPOptions{OnCookieUpdate: MakeCookieUpdater(store, accountDBID)}
 	}
+	mtopOpts.RiskGuard = guard
+	mtopOpts.AccountDBID = accountDBID
+	mtopOpts.IsWrite = false
 
 	// Snapshot existing conversation versions/timestamps/message_counts/nicks/avatars before upserting.
 	type prevConvInfo struct {
@@ -3057,6 +3061,9 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 			msgFetchedConvs := 0
 			upsertFailed := 0
 			var lastUpsertErr error
+			msgAttempted := 0
+			msgUpsertFailed := 0
+			var lastMsgUpsertErr error
 			for idx, sess := range sessions {
 				if uErr := UpsertChatConversation(cctx, store, accountDBID, sess); uErr != nil {
 					log.Printf("[chat_sync] UpsertChatConversation account=%d conv=%s error: %v", accountDBID, sess.ConversationID, uErr)
@@ -3106,7 +3113,12 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 							if discoveredPeerNick == "" && nm.SenderID == sess.PeerID && isValidPeerNick(nm.SenderNick) && (acctNickname == "" || !strings.EqualFold(strings.TrimSpace(nm.SenderNick), strings.TrimSpace(acctNickname))) {
 								discoveredPeerNick = nm.SenderNick
 							}
-							if ins, _ := UpsertChatMessage(cctx, store, accountDBID, *nm, mode); ins {
+							msgAttempted++
+							if ins, mErr := UpsertChatMessage(cctx, store, accountDBID, *nm, mode); mErr != nil {
+								msgUpsertFailed++
+								lastMsgUpsertErr = mErr
+								slog.Warn("UpsertChatMessage (lwp) failed", "account_id", accountDBID, "conv_id", sess.ConversationID, "err", mErr)
+							} else if ins {
 								msgsImported++
 							}
 						}
@@ -3115,14 +3127,16 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 						}
 						mCursor = nextMC
 					}
-					_, _ = store.DB.ExecContext(cctx, `
+					if _, uErr := store.DB.ExecContext(cctx, `
 						UPDATE chat_conversations
 						SET message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
 						    order_no = CASE WHEN ? != '' THEN ? ELSE order_no END,
 						    buyer_nick = CASE WHEN TRIM(COALESCE(buyer_nick, '')) = '' AND ? != '' THEN ? ELSE buyer_nick END,
 						    updated_at = ?
 						WHERE account_id = ? AND conversation_id = ?
-					`, accountDBID, sess.ConversationID, discoveredOrderNo, discoveredOrderNo, discoveredPeerNick, discoveredPeerNick, db.FormatUTCTime(db.NowUTC()), accountDBID, sess.ConversationID)
+					`, accountDBID, sess.ConversationID, discoveredOrderNo, discoveredOrderNo, discoveredPeerNick, discoveredPeerNick, db.FormatUTCTime(db.NowUTC()), accountDBID, sess.ConversationID); uErr != nil {
+						slog.Warn("update chat_conversations metadata (lwp) failed", "account_id", accountDBID, "conv_id", sess.ConversationID, "err", uErr)
+					}
 					if discoveredOrderNo != "" {
 						BackfillOrderConversationID(cctx, store, accountDBID, sess.ConversationID, discoveredOrderNo, sess.PeerID)
 					}
@@ -3131,12 +3145,17 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 					BackfillConversationLastMessage(cctx, store, accountDBID, sess.ConversationID)
 				}
 
-				_, _ = store.DB.ExecContext(cctx, `
+				if _, sErr := store.DB.ExecContext(cctx, `
 					UPDATE chat_sync_states SET conversations_done = ?, messages_imported = ?, updated_at = ? WHERE account_id = ?
-				`, idx+1, msgsImported, db.FormatUTCTime(db.NowUTC()), accountDBID)
+				`, idx+1, msgsImported, db.FormatUTCTime(db.NowUTC()), accountDBID); sErr != nil {
+					slog.Warn("update chat_sync_states progress (lwp) failed", "account_id", accountDBID, "err", sErr)
+				}
 			}
 			if len(sessions) > 0 && upsertFailed == len(sessions) {
 				return fmt.Errorf("所有会话写入失败 (%d/%d): %w", upsertFailed, len(sessions), lastUpsertErr)
+			}
+			if msgAttempted > 0 && msgUpsertFailed == msgAttempted {
+				return fmt.Errorf("所有消息写入失败 (%d/%d): %w", msgUpsertFailed, msgAttempted, lastMsgUpsertErr)
 			}
 			return nil
 		})
@@ -3191,6 +3210,9 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 		convsTotal = len(sessions)
 		upsertFailed := 0
 		var lastUpsertErr error
+		msgAttempted := 0
+		msgUpsertFailed := 0
+		var lastMsgUpsertErr error
 		for idx, sess := range sessions {
 			if uErr := UpsertChatConversation(ctx, store, accountDBID, sess); uErr != nil {
 				log.Printf("[chat_sync] UpsertChatConversation (mtop) account=%d conv=%s error: %v", accountDBID, sess.ConversationID, uErr)
@@ -3204,29 +3226,41 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 				if m.OrderNo != "" && discoveredOrderNo == "" {
 					discoveredOrderNo = m.OrderNo
 				}
-				if ins, _ := UpsertChatMessage(ctx, store, accountDBID, m, mode); ins {
+				msgAttempted++
+				if ins, mErr := UpsertChatMessage(ctx, store, accountDBID, m, mode); mErr != nil {
+					msgUpsertFailed++
+					lastMsgUpsertErr = mErr
+					slog.Warn("UpsertChatMessage (mtop) failed", "account_id", accountDBID, "conv_id", sess.ConversationID, "err", mErr)
+				} else if ins {
 					msgsImported++
 				}
 			}
-			_, _ = store.DB.ExecContext(ctx, `
+			if _, uErr := store.DB.ExecContext(ctx, `
 				UPDATE chat_conversations
 				SET message_count = (SELECT COUNT(*) FROM messages WHERE account_id = ? AND conversation_id = ?),
 				    order_no = CASE WHEN ? != '' THEN ? ELSE order_no END,
 				    updated_at = ?
 				WHERE account_id = ? AND conversation_id = ?
-			`, accountDBID, sess.ConversationID, discoveredOrderNo, discoveredOrderNo, db.FormatUTCTime(db.NowUTC()), accountDBID, sess.ConversationID)
+			`, accountDBID, sess.ConversationID, discoveredOrderNo, discoveredOrderNo, db.FormatUTCTime(db.NowUTC()), accountDBID, sess.ConversationID); uErr != nil {
+				slog.Warn("update chat_conversations metadata (mtop) failed", "account_id", accountDBID, "conv_id", sess.ConversationID, "err", uErr)
+			}
 			if discoveredOrderNo != "" {
 				BackfillOrderConversationID(ctx, store, accountDBID, sess.ConversationID, discoveredOrderNo, sess.PeerID)
 			}
 			if strings.TrimSpace(sess.LastMessage) == "" {
 				BackfillConversationLastMessage(ctx, store, accountDBID, sess.ConversationID)
 			}
-			_, _ = store.DB.ExecContext(ctx, `
+			if _, sErr := store.DB.ExecContext(ctx, `
 				UPDATE chat_sync_states SET conversations_done = ?, messages_imported = ?, updated_at = ? WHERE account_id = ?
-			`, idx+1, msgsImported, db.FormatUTCTime(db.NowUTC()), accountDBID)
+			`, idx+1, msgsImported, db.FormatUTCTime(db.NowUTC()), accountDBID); sErr != nil {
+				slog.Warn("update chat_sync_states progress (mtop) failed", "account_id", accountDBID, "err", sErr)
+			}
 		}
 		if len(sessions) > 0 && upsertFailed == len(sessions) {
 			return markFailed(fmt.Errorf("所有会话写入失败 (%d/%d): %w", upsertFailed, len(sessions), lastUpsertErr))
+		}
+		if msgAttempted > 0 && msgUpsertFailed == msgAttempted {
+			return markFailed(fmt.Errorf("所有消息写入失败 (%d/%d): %w", msgUpsertFailed, msgAttempted, lastMsgUpsertErr))
 		}
 	}
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"regexp"
 	"strconv"
@@ -1030,12 +1031,14 @@ func EditOnlineItem(ctx context.Context, cookie, itemID string, params *ItemEdit
 			bo.Referer = SellerReferer
 			bo.ExtraParams = sellerExtraParams
 			bo.ExtraHeaders = sellerExtraHeaders
+			bo.IsWrite = true
 			return MTOPCall(ctx, currentCookie, BackendEditAPI, map[string]any{"inputJson": string(rawJSON)}, &bo)
 		}
 		po := *callOpts
 		po.Version = "1.0"
 		po.Origin = WebOrigin
 		po.Referer = WebPublishRef
+		po.IsWrite = true
 		return MTOPCall(ctx, currentCookie, PersonalEditAPI, payload, &po)
 	}
 
@@ -1106,6 +1109,7 @@ func UnshelveItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions)
 
 	o := *callOpts
 	o.Version = DownshelfAPIVersion
+	o.IsWrite = true
 	res := MTOPCall(ctx, currentCookie, DownshelfAPI, map[string]any{"itemId": cleanID}, &o)
 	if !res.Success && shouldTryBackendFallback(res) {
 		bo := *callOpts
@@ -1114,6 +1118,7 @@ func UnshelveItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions)
 		bo.Referer = SellerReferer
 		bo.ExtraParams = sellerExtraParams
 		bo.ExtraHeaders = sellerExtraHeaders
+		bo.IsWrite = true
 		bRes := MTOPCall(ctx, currentCookie, BackendDownshelfAPI, map[string]any{
 			"itemId":  cleanID,
 			"itemIds": []string{cleanID},
@@ -1136,6 +1141,7 @@ func UnshelveItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions)
 func PolishItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions) *ItemMutationResult {
 	o := cloneMTOPOptions(opts, nil)
 	o.Version = "1.0"
+	o.IsWrite = true
 	res := MTOPCall(ctx, cookie, PolishAPI, map[string]any{"itemId": strings.TrimSpace(itemID)}, o)
 	if res.Success {
 		return &ItemMutationResult{Success: true, Message: "商品擦亮成功", Raw: res}
@@ -1162,6 +1168,7 @@ func DeleteItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions) *
 
 	o := *callOpts
 	o.Version = DeleteAPIVersion
+	o.IsWrite = true
 	res := MTOPCall(ctx, currentCookie, DeleteAPI, map[string]any{"itemId": cleanID}, &o)
 	if !res.Success && strings.Contains(res.Error, "下架") {
 		downRes := UnshelveItem(ctx, currentCookie, cleanID, callOpts)
@@ -1176,6 +1183,7 @@ func DeleteItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions) *
 		bo.Referer = SellerReferer
 		bo.ExtraParams = sellerExtraParams
 		bo.ExtraHeaders = sellerExtraHeaders
+		bo.IsWrite = true
 		bRes := MTOPCall(ctx, currentCookie, BackendDeleteAPI, map[string]any{
 			"itemId":  cleanID,
 			"draftId": nil,
@@ -1212,12 +1220,15 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 	}
 
 	if guard != nil {
-		if err := guard.EnforceAccountRateLimit(ctx, accountDBID, 50*time.Millisecond); err != nil {
+		if err := guard.EnforceAccountReadRateLimit(ctx, accountDBID, 0); err != nil {
 			return nil, err
 		}
 	}
 
 	callOpts := cloneMTOPOptions(opts, MakeCookieUpdater(store, accountDBID))
+	callOpts.RiskGuard = guard
+	callOpts.AccountDBID = accountDBID
+	callOpts.IsWrite = false
 	normStatus := strings.ToLower(strings.TrimSpace(status))
 	if normStatus == "" {
 		normStatus = "all"
@@ -1311,7 +1322,15 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 				return nil, err
 			}
 			if !existingProdID.Valid {
-				_ = MatchProductIDForItem(ctx, store, accountDBID, iid, title)
+				if matchedPID := MatchProductIDForItem(ctx, store, accountDBID, iid, title); matchedPID != nil {
+					if _, bfErr := store.DB.ExecContext(ctx, `
+						UPDATE platform_items
+						SET product_id = ?, updated_at = ?
+						WHERE id = ? AND product_id IS NULL
+					`, *matchedPID, nowStr, existingID); bfErr != nil {
+						slog.Warn("backfill platform_items.product_id failed", "account_id", accountDBID, "item_id", iid, "product_id", *matchedPID, "err", bfErr)
+					}
+				}
 			}
 			out.Updated++
 		} else {
