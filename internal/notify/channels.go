@@ -910,6 +910,30 @@ func mergeChannelConfig(spec ChannelSpec, existing, incoming map[string]any, cle
 			if spec.SecretSetField != "" && k == spec.SecretSetField {
 				continue
 			}
+			if k == "device_key_or_url_set" || k == "webhook_url_set" {
+				continue
+			}
+			if spec.ID == "bark" && k == "device_key_or_url" {
+				existingVal := cfgString(base, "device_key_or_url")
+				incomingVal := cfgString(incoming, "device_key_or_url")
+				if isMaskedPlaceholder(incomingVal, existingVal, MaskBarkTarget(existingVal)) {
+					continue
+				}
+			}
+			if (spec.ID == "feishu" || spec.ID == "dingtalk" || spec.ID == "wecom_webhook" || spec.ID == "custom_webhook") && k == "webhook_url" {
+				existingVal := cfgString(base, "webhook_url")
+				incomingVal := cfgString(incoming, "webhook_url")
+				if isMaskedPlaceholder(incomingVal, existingVal, MaskWebhookURL(existingVal)) {
+					continue
+				}
+			}
+			if spec.ID == "telegram" && k == "proxy_url" {
+				existingVal := cfgString(base, "proxy_url")
+				incomingVal := cfgString(incoming, "proxy_url")
+				if isMaskedPlaceholder(incomingVal, existingVal, MaskWebhookURL(existingVal)) {
+					continue
+				}
+			}
 			base[k] = v
 		}
 	}
@@ -920,7 +944,7 @@ func mergeChannelConfig(spec ChannelSpec, existing, incoming map[string]any, cle
 		} else if incoming != nil {
 			if rawSec, exists := incoming[spec.SecretField]; exists {
 				secStr := strings.TrimSpace(fmt.Sprintf("%v", rawSec))
-				if rawSec != nil && secStr != "" && secStr != security.Mask {
+				if rawSec != nil && secStr != "" && secStr != security.Mask && !strings.Contains(secStr, security.Mask) {
 					base[spec.SecretField] = secStr
 				}
 			}
@@ -956,7 +980,240 @@ func redactChannelConfig(spec ChannelSpec, cfg map[string]any) map[string]any {
 		delete(norm, spec.SecretField)
 		norm[spec.SecretSetField] = hasSecret
 	}
+	switch spec.ID {
+	case "bark":
+		raw := cfgString(norm, "device_key_or_url")
+		norm["device_key_or_url"] = MaskBarkTarget(raw)
+		norm["device_key_or_url_set"] = raw != ""
+	case "feishu", "dingtalk", "wecom_webhook", "custom_webhook":
+		raw := cfgString(norm, "webhook_url")
+		norm["webhook_url"] = MaskWebhookURL(raw)
+		norm["webhook_url_set"] = raw != ""
+	case "telegram":
+		rawProxy := cfgString(norm, "proxy_url")
+		if rawProxy != "" {
+			norm["proxy_url"] = MaskWebhookURL(rawProxy)
+		}
+	}
 	return norm
+}
+
+func isMaskedPlaceholder(incoming, existing, maskedExisting string) bool {
+	if existing == "" {
+		return false
+	}
+	inc := strings.TrimSpace(incoming)
+	if inc == "" {
+		return false
+	}
+	if inc == security.Mask || strings.Contains(inc, security.Mask) {
+		return true
+	}
+	if maskedExisting != "" && inc == maskedExisting {
+		return true
+	}
+	return false
+}
+
+func maskSecretToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	n := len(runes)
+	if n <= 6 {
+		return security.Mask
+	}
+	if n <= 10 {
+		return string(runes[:2]) + security.Mask + string(runes[n-2:])
+	}
+	return string(runes[:3]) + security.Mask + string(runes[n-3:])
+}
+
+func isSensitiveQueryKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	for _, kw := range []string{"token", "key", "secret", "sign", "pass", "pwd", "auth"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskSensitiveRawQuery(rawQuery string) (string, bool) {
+	if rawQuery == "" {
+		return "", false
+	}
+	parts := strings.Split(rawQuery, "&")
+	maskedAny := false
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		k, v, hasEq := strings.Cut(part, "=")
+		decodedKey, err := url.QueryUnescape(k)
+		if err != nil {
+			decodedKey = k
+		}
+		if hasEq && isSensitiveQueryKey(decodedKey) {
+			decodedVal, vErr := url.QueryUnescape(v)
+			if vErr != nil {
+				decodedVal = v
+			}
+			out = append(out, k+"="+maskSecretToken(decodedVal))
+			maskedAny = true
+		} else {
+			out = append(out, part)
+		}
+	}
+	return strings.Join(out, "&"), maskedAny
+}
+
+func formatMaskedURL(u *url.URL, rawQuery string) string {
+	var b strings.Builder
+	if u.Scheme != "" {
+		b.WriteString(u.Scheme)
+		b.WriteString("://")
+	}
+	if u.User != nil {
+		b.WriteString(security.Mask)
+		b.WriteByte('@')
+	}
+	b.WriteString(u.Host)
+	b.WriteString(u.Path)
+	if rawQuery != "" {
+		b.WriteByte('?')
+		b.WriteString(rawQuery)
+	}
+	if u.Fragment != "" {
+		b.WriteByte('#')
+		b.WriteString(u.Fragment)
+	}
+	return b.String()
+}
+
+// MaskBarkTarget masks the device key inside a Bark device_key_or_url value for API GET responses.
+func MaskBarkTarget(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return maskSecretToken(trimmed)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return maskSecretToken(trimmed)
+	}
+	maskedQuery, _ := maskSensitiveRawQuery(u.RawQuery)
+	if u.Path != "" && u.Path != "/" {
+		segs := strings.Split(u.Path, "/")
+		var nonEmptyIdx []int
+		for i, seg := range segs {
+			if seg != "" {
+				nonEmptyIdx = append(nonEmptyIdx, i)
+			}
+		}
+		start := 0
+		if len(nonEmptyIdx) >= 2 && strings.EqualFold(segs[nonEmptyIdx[0]], "bark") {
+			start = 1
+		}
+		for _, idx := range nonEmptyIdx[start:] {
+			segs[idx] = maskSecretToken(segs[idx])
+		}
+		u.Path = strings.Join(segs, "/")
+	}
+	return formatMaskedURL(u, maskedQuery)
+}
+
+var staticWebhookPathWords = map[string]struct{}{
+	"webhook":     {},
+	"webhooks":    {},
+	"hook":        {},
+	"hooks":       {},
+	"notify":      {},
+	"send":        {},
+	"callback":    {},
+	"message":     {},
+	"sendmessage": {},
+	"events":      {},
+	"alerts":      {},
+	"robot":       {},
+}
+
+var secretPathPrefixes = map[string]struct{}{
+	"hook":     {},
+	"hooks":    {},
+	"webhook":  {},
+	"webhooks": {},
+	"services": {},
+	"push":     {},
+}
+
+// MaskWebhookURL masks credentials, sensitive query parameters (access_token/key/token/secret),
+// and token-bearing path segments (Feishu hook IDs, ServerChan keys, Telegram bot tokens) in a webhook URL.
+func MaskWebhookURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return maskSecretToken(trimmed)
+	}
+
+	maskedAny := u.User != nil
+	maskedQuery, qMasked := maskSensitiveRawQuery(u.RawQuery)
+	if qMasked {
+		maskedAny = true
+	}
+
+	if u.Path != "" && u.Path != "/" {
+		segs := strings.Split(u.Path, "/")
+		lastNonEmpty := -1
+		for i, seg := range segs {
+			if seg == "" {
+				continue
+			}
+			lastNonEmpty = i
+			lowerSeg := strings.ToLower(seg)
+			// Telegram /bot<token>/sendMessage
+			if strings.HasPrefix(lowerSeg, "bot") && len(seg) > 6 {
+				segs[i] = seg[:3] + maskSecretToken(seg[3:])
+				maskedAny = true
+				continue
+			}
+			// ServerChan /SCTxxxxx.send
+			if strings.HasSuffix(lowerSeg, ".send") && strings.HasPrefix(strings.ToUpper(seg), "SCT") {
+				keyPart := seg[:len(seg)-len(".send")]
+				segs[i] = maskSecretToken(keyPart) + ".send"
+				maskedAny = true
+				continue
+			}
+			// Segment immediately following /hook/, /webhooks/, /services/, etc.
+			if i > 0 {
+				if _, isPrefix := secretPathPrefixes[strings.ToLower(segs[i-1])]; isPrefix {
+					if _, isStatic := staticWebhookPathWords[lowerSeg]; !isStatic {
+						segs[i] = maskSecretToken(seg)
+						maskedAny = true
+						continue
+					}
+				}
+			}
+		}
+		if !maskedAny && lastNonEmpty >= 0 {
+			last := segs[lastNonEmpty]
+			if _, isStatic := staticWebhookPathWords[strings.ToLower(last)]; !isStatic && len(last) >= 8 {
+				segs[lastNonEmpty] = maskSecretToken(last)
+			}
+		}
+		u.Path = strings.Join(segs, "/")
+	}
+
+	return formatMaskedURL(u, maskedQuery)
 }
 
 func buildChannelView(spec ChannelSpec, rec ChannelRecord) ChannelView {

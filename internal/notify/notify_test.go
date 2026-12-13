@@ -1164,3 +1164,139 @@ func TestSendTelegramChannel_ProxySSRFBlocked(t *testing.T) {
 		t.Fatal("expected proxy safe DialContext to block 127.0.0.1:80")
 	}
 }
+
+func TestChannelRedaction_MasksSensitiveFieldsAndPreservesOnUpdate(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	svc := NewService(store)
+	enTrue := true
+	enFalse := false
+
+	// 1. Bark URL masking & placeholder preservation
+	barkRaw := "https://api.day.app/MySuperSecretBarkKey/"
+	barkView, _, err := svc.UpdateChannel(ctx, "bark", &enTrue, map[string]any{
+		"device_key_or_url": barkRaw,
+	}, false)
+	if err != nil {
+		t.Fatalf("update bark: %v", err)
+	}
+	barkMasked, _ := barkView.Config["device_key_or_url"].(string)
+	if strings.Contains(barkMasked, "MySuperSecretBarkKey") || !strings.Contains(barkMasked, "***") {
+		t.Fatalf("expected masked bark url, got: %q", barkMasked)
+	}
+	if barkView.Config["device_key_or_url_set"] != true {
+		t.Fatalf("expected device_key_or_url_set=true, got: %+v", barkView.Config)
+	}
+
+	// Re-submit masked placeholder while toggling enabled -> raw stored value must be preserved.
+	if _, _, err := svc.UpdateChannel(ctx, "bark", &enFalse, map[string]any{
+		"device_key_or_url": barkMasked,
+	}, false); err != nil {
+		t.Fatalf("update bark with masked placeholder: %v", err)
+	}
+	if got := cfgString(svc.LoadChannels(ctx)["bark"].Config, "device_key_or_url"); got != barkRaw {
+		t.Fatalf("expected raw bark url preserved, got %q", got)
+	}
+
+	// Overwrite with bare key -> GET must mask bare key.
+	barkView2, _, err := svc.UpdateChannel(ctx, "bark", &enTrue, map[string]any{
+		"device_key_or_url": "NewBarkKey987654",
+	}, false)
+	if err != nil {
+		t.Fatalf("update bark bare key: %v", err)
+	}
+	if got, _ := barkView2.Config["device_key_or_url"].(string); strings.Contains(got, "NewBarkKey987654") || !strings.Contains(got, "***") {
+		t.Fatalf("expected masked bare bark key, got: %q", got)
+	}
+
+	// 2. DingTalk webhook_url (?access_token=...) + secret
+	dingRawURL := "https://oapi.dingtalk.com/robot/send?access_token=ding_secret_token_9999"
+	dingSecret := "SEC_ding_secret_12345"
+	dingView, _, err := svc.UpdateChannel(ctx, "dingtalk", &enTrue, map[string]any{
+		"webhook_url": dingRawURL,
+		"secret":      dingSecret,
+	}, false)
+	if err != nil {
+		t.Fatalf("update dingtalk: %v", err)
+	}
+	dingMaskedURL, _ := dingView.Config["webhook_url"].(string)
+	if strings.Contains(dingMaskedURL, "ding_secret_token_9999") || !strings.Contains(dingMaskedURL, "access_token=") || !strings.Contains(dingMaskedURL, "***") {
+		t.Fatalf("expected masked dingtalk webhook_url, got: %q", dingMaskedURL)
+	}
+	if _, leaked := dingView.Config["secret"]; leaked {
+		t.Fatalf("dingtalk secret leaked in view: %+v", dingView.Config)
+	}
+	if dingView.Config["secret_set"] != true || dingView.Config["webhook_url_set"] != true {
+		t.Fatalf("expected secret_set and webhook_url_set true, got: %+v", dingView.Config)
+	}
+
+	// Re-submit masked webhook_url + "***" secret -> both raw values preserved.
+	if _, _, err := svc.UpdateChannel(ctx, "dingtalk", &enTrue, map[string]any{
+		"webhook_url": dingMaskedURL,
+		"secret":      "***",
+	}, false); err != nil {
+		t.Fatalf("update dingtalk with masked values: %v", err)
+	}
+	dingStored := svc.LoadChannels(ctx)["dingtalk"].Config
+	if cfgString(dingStored, "webhook_url") != dingRawURL || cfgString(dingStored, "secret") != dingSecret {
+		t.Fatalf("expected dingtalk raw config preserved, got: %+v", dingStored)
+	}
+
+	// 3. WeCom webhook (?key=...), Feishu (/hook/<uuid>), Custom webhook (ServerChan)
+	wecomRaw := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=693a91f6-7xxx-4bc4-97a0-0ec2sifa5aaa"
+	wecomView, _, err := svc.UpdateChannel(ctx, "wecom_webhook", &enTrue, map[string]any{"webhook_url": wecomRaw}, false)
+	if err != nil {
+		t.Fatalf("update wecom_webhook: %v", err)
+	}
+	if got, _ := wecomView.Config["webhook_url"].(string); strings.Contains(got, "693a91f6-7xxx") || !strings.Contains(got, "***") {
+		t.Fatalf("expected masked wecom_webhook url, got: %q", got)
+	}
+
+	feishuRaw := "https://open.feishu.cn/open-apis/bot/v2/hook/a1b2c3d4-e5f6-7890-abcd"
+	feishuView, _, err := svc.UpdateChannel(ctx, "feishu", &enTrue, map[string]any{"webhook_url": feishuRaw}, false)
+	if err != nil {
+		t.Fatalf("update feishu: %v", err)
+	}
+	if got, _ := feishuView.Config["webhook_url"].(string); strings.Contains(got, "a1b2c3d4-e5f6") || !strings.Contains(got, "***") {
+		t.Fatalf("expected masked feishu webhook url, got: %q", got)
+	}
+
+	scRaw := "https://sctapi.ftqq.com/SCT1234567890abcdef.send"
+	scView, _, err := svc.UpdateChannel(ctx, "custom_webhook", &enTrue, map[string]any{"webhook_url": scRaw}, false)
+	if err != nil {
+		t.Fatalf("update custom_webhook: %v", err)
+	}
+	if got, _ := scView.Config["webhook_url"].(string); strings.Contains(got, "SCT1234567890abcdef") || !strings.HasSuffix(got, ".send") || !strings.Contains(got, "***") {
+		t.Fatalf("expected masked ServerChan url, got: %q", got)
+	}
+
+	// 4. TestSingleChannel with masked webhook_url must dispatch to the real stored URL.
+	var gotHit bool
+	testSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("key") == "real-wecom-secret-key-888" {
+			gotHit = true
+		}
+		_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+	}))
+	defer testSrv.Close()
+
+	svc.HTTPClient = testSrv.Client()
+	svc.AllowPrivate = true
+	realTestURL := testSrv.URL + "/cgi-bin/webhook/send?key=real-wecom-secret-key-888"
+	vTest, _, err := svc.UpdateChannel(ctx, "wecom_webhook", &enTrue, map[string]any{"webhook_url": realTestURL}, false)
+	if err != nil {
+		t.Fatalf("update wecom_webhook for test: %v", err)
+	}
+	maskedTestURL, _ := vTest.Config["webhook_url"].(string)
+	ok, detail, _ := svc.TestSingleChannel(ctx, "wecom_webhook", map[string]any{
+		"webhook_url": maskedTestURL,
+	}, "测试脱敏占位值复用")
+	if !ok || !gotHit {
+		t.Fatalf("expected TestSingleChannel with masked url to hit real stored url, ok=%v gotHit=%v detail=%s", ok, gotHit, detail)
+	}
+}
