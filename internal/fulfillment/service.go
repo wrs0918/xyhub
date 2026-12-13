@@ -59,9 +59,10 @@ type orderLockEntry struct {
 }
 
 type fulfillJob struct {
-	orderID int64
-	idemKey string
-	opts    FulfillOptions
+	orderID  int64
+	queueKey string
+	idemKey  string
+	opts     FulfillOptions
 }
 
 const (
@@ -98,6 +99,7 @@ type Service struct {
 	deliveredHead      int
 
 	notifySem          chan struct{}
+	notifyWg           sync.WaitGroup
 	deliveryRetryDelay time.Duration
 
 	workerMu     sync.Mutex
@@ -117,6 +119,14 @@ func NewService(store *db.Store) *Service {
 		deliveredRing:      make([]string, 0, 64),
 		notifySem:          make(chan struct{}, notifySemSize),
 	}
+}
+
+func orderTier1LockKey(canonicalOrderNo string) string {
+	clean := strings.TrimSpace(canonicalOrderNo)
+	if clean == "" {
+		return "order::empty"
+	}
+	return "order::" + clean
 }
 
 // acquireIdempotencyLock returns an unlock closure for a ref-counted mutex keyed by
@@ -292,20 +302,6 @@ func (s *Service) persistNotificationBackpressureLog(event, title, detail string
 	pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := s.Store.DB.ExecContext(pCtx, `
-		CREATE TABLE IF NOT EXISTS notification_logs (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			event VARCHAR(40) NOT NULL DEFAULT '',
-			title VARCHAR(200) NOT NULL DEFAULT '',
-			channel VARCHAR(40) NOT NULL DEFAULT '',
-			success INTEGER NOT NULL DEFAULT 0,
-			detail TEXT NOT NULL DEFAULT '',
-			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-		)
-	`); err != nil {
-		slog.Warn("ensure notification_logs table failed", "error", err)
-		return
-	}
-	if _, err := s.Store.DB.ExecContext(pCtx, `
 		INSERT INTO notification_logs (event, title, channel, success, detail, created_at)
 		VALUES (?, ?, 'backpressure', 0, ?, ?)
 	`, event, title, detail, db.FormatUTCTime(db.NowUTC())); err != nil {
@@ -327,7 +323,9 @@ func (s *Service) dispatchNotify(event, title, markdown string) {
 	}
 	sem := s.notifySem
 	if sem == nil {
+		s.notifyWg.Add(1)
 		go func() {
+			defer s.notifyWg.Done()
 			nCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			if err := fn(nCtx, event, title, markdown); err != nil {
@@ -338,7 +336,9 @@ func (s *Service) dispatchNotify(event, title, markdown string) {
 	}
 	select {
 	case sem <- struct{}{}:
+		s.notifyWg.Add(1)
 		go func() {
+			defer s.notifyWg.Done()
 			defer func() { <-sem }()
 			nCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -351,7 +351,9 @@ func (s *Service) dispatchNotify(event, title, markdown string) {
 		if isHighPriorityAlertEvent(event) {
 			// High-priority alerts MUST NOT be silently dropped: wait up to 10s for a slot,
 			// and persist to notification_logs if the backlog remains saturated.
+			s.notifyWg.Add(1)
 			go func() {
+				defer s.notifyWg.Done()
 				timer := time.NewTimer(10 * time.Second)
 				defer timer.Stop()
 				select {
@@ -410,7 +412,8 @@ func (s *Service) StartWorkers(ctx context.Context, workers, queueSize int) {
 	}
 }
 
-// StopWorkers gracefully shuts down the async worker pool and waits for in-flight jobs to finish.
+// StopWorkers gracefully shuts down the async worker pool and waits for in-flight jobs
+// and async notification goroutines (bounded) to finish.
 func (s *Service) StopWorkers() {
 	s.workerMu.Lock()
 	cancel := s.workerCancel
@@ -420,6 +423,19 @@ func (s *Service) StopWorkers() {
 		cancel()
 	}
 	s.workerWg.Wait()
+
+	notifyDone := make(chan struct{})
+	go func() {
+		s.notifyWg.Wait()
+		close(notifyDone)
+	}()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-notifyDone:
+	case <-timer.C:
+		slog.Warn("fulfillment StopWorkers timed out waiting for async notifications")
+	}
 }
 
 func (s *Service) markOrderPanicFailed(orderID int64, panicMsg string) {
@@ -501,7 +517,11 @@ func (s *Service) runWorkerJob(runCtx context.Context, job fulfillJob) {
 			s.markOrderPanicFailed(job.orderID, fmt.Sprintf("内部履约协程异常恢复: %v", r))
 		}
 		s.workerMu.Lock()
-		delete(s.workerQueued, job.idemKey)
+		qk := job.queueKey
+		if qk == "" {
+			qk = job.idemKey
+		}
+		delete(s.workerQueued, qk)
 		s.workerMu.Unlock()
 	}()
 	jobStart := time.Now()
@@ -536,21 +556,27 @@ func (s *Service) runWorkerJob(runCtx context.Context, job fulfillJob) {
 	}
 }
 
-func (s *Service) resolveOrderIdemKeyReadOnly(ctx context.Context, orderID int64) (string, error) {
+func (s *Service) resolveOrderLockKeysReadOnly(ctx context.Context, orderID int64) (string, string, error) {
 	if s == nil || s.Store == nil || s.Store.Reader() == nil {
-		return fmt.Sprintf("oid:%d", orderID), nil
+		fallback := fmt.Sprintf("oid:%d", orderID)
+		return fallback, fallback, nil
 	}
 	order, skuSpec, err := s.loadOrderWithSpec(ctx, orderID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	canonNo := CanonicalOrderNo(order.Channel, order.OrderNo)
 	if canonNo == "" {
-		return "", fmt.Errorf("订单缺少有效的订单号 (order_id=%d)", orderID)
+		return "", "", fmt.Errorf("订单缺少有效的订单号 (order_id=%d)", orderID)
 	}
 	prod := s.previewProductReadOnly(ctx, order, skuSpec)
 	skuKey := ResolveSKUKey(order, prod, skuSpec)
-	return ComposeIdempotencyKey(canonNo, skuKey), nil
+	return canonNo, ComposeIdempotencyKey(canonNo, skuKey), nil
+}
+
+func (s *Service) resolveOrderIdemKeyReadOnly(ctx context.Context, orderID int64) (string, error) {
+	_, idemKey, err := s.resolveOrderLockKeysReadOnly(ctx, orderID)
+	return idemKey, err
 }
 
 func (s *Service) previewProductReadOnly(ctx context.Context, order *db.Order, skuSpec string) *db.Product {
@@ -609,10 +635,14 @@ func (s *Service) Enqueue(orderID int64, opts FulfillOptions) bool {
 		}
 	}
 	lookupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	idemKey, err := s.resolveOrderIdemKeyReadOnly(lookupCtx, orderID)
+	canonNo, idemKey, err := s.resolveOrderLockKeysReadOnly(lookupCtx, orderID)
 	cancel()
 	if err != nil || strings.TrimSpace(idemKey) == "" {
 		idemKey = fmt.Sprintf("oid:%d", orderID)
+	}
+	queueKey := idemKey
+	if strings.TrimSpace(canonNo) != "" {
+		queueKey = orderTier1LockKey(canonNo)
 	}
 	if !opts.DryRun {
 		if _, ok := s.getCachedDeliveredByKey(idemKey); ok {
@@ -625,14 +655,14 @@ func (s *Service) Enqueue(orderID int64, opts FulfillOptions) bool {
 		s.workerMu.Unlock()
 		return false
 	}
-	if _, dup := s.workerQueued[idemKey]; dup {
+	if _, dup := s.workerQueued[queueKey]; dup {
 		s.workerMu.Unlock()
 		return false
 	}
-	job := fulfillJob{orderID: orderID, idemKey: idemKey, opts: opts}
+	job := fulfillJob{orderID: orderID, queueKey: queueKey, idemKey: idemKey, opts: opts}
 	select {
 	case s.workerQueue <- job:
-		s.workerQueued[idemKey] = struct{}{}
+		s.workerQueued[queueKey] = struct{}{}
 		s.workerMu.Unlock()
 		return true
 	default:
@@ -684,7 +714,7 @@ func (s *Service) Fulfill(ctx context.Context, orderID int64, opts FulfillOption
 		}
 	}
 
-	idemKey, err := s.resolveOrderIdemKeyReadOnly(ctx, orderID)
+	canonNo, idemKey, err := s.resolveOrderLockKeysReadOnly(ctx, orderID)
 	if err != nil {
 		return nil, err
 	}
@@ -696,8 +726,14 @@ func (s *Service) Fulfill(ctx context.Context, orderID int64, opts FulfillOption
 		}
 	}
 
-	unlock := s.acquireIdempotencyLock(idemKey)
-	defer unlock()
+	// Tier-1 lock on canonical orderNo prevents concurrent Fulfill calls from landing on
+	// different SKU locks when product_id is resolved and written back mid-flight.
+	unlockOrder := s.acquireIdempotencyLock(orderTier1LockKey(canonNo))
+	defer unlockOrder()
+
+	// Tier-2 lock on composite `order_no::sku_key` (always acquired after Tier-1).
+	unlockSKU := s.acquireIdempotencyLock(idemKey)
+	defer unlockSKU()
 
 	// Re-check fast-paths after acquiring lock so 999 waiting goroutines return in nanoseconds.
 	if !opts.DryRun {
@@ -740,13 +776,13 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 		}
 		if rec.Status == "processing" && !opts.ForceRetry {
 			if !rec.UpdatedAt.IsZero() && time.Since(rec.UpdatedAt) < staleProcessingThreshold {
-				return s.awaitPeerFulfillment(ctx, orderID, canonicalOrderNo, rec), nil
+				return s.awaitPeerFulfillment(ctx, orderID, canonicalOrderNo, rec.SKUKey, rec), nil
 			}
 			// Stale processing (>= 180s, e.g. container restarted mid-fulfillment): fall through to crash-safe recovery!
 		}
 		if !opts.ForceRetry && (rec.Status == "webhook_pending" || rec.Status == "delivery_pending") {
 			if !rec.UpdatedAt.IsZero() && time.Since(rec.UpdatedAt) < peerAwaitWindow {
-				return s.awaitPeerFulfillment(ctx, orderID, canonicalOrderNo, rec), nil
+				return s.awaitPeerFulfillment(ctx, orderID, canonicalOrderNo, rec.SKUKey, rec), nil
 			}
 			if !rec.UpdatedAt.IsZero() && time.Since(rec.UpdatedAt) < resumeDeliveryPendingCooldown {
 				return rec, nil
@@ -961,11 +997,11 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 		}
 		if affected == 0 {
 			// Another worker/instance or twin order inserted concurrently; await brief in-flight completion and honor its state.
-			existing, _, lErr := s.loadFulfillmentForOrder(ctx, s.Store.DB, order.ID, canonicalOrderNo)
+			existing, _, lErr := s.loadFulfillmentForOrder(ctx, s.Store.DB, order.ID, canonicalOrderNo, effSKUKey)
 			if lErr != nil || existing == nil {
 				return nil, fmt.Errorf("fulfillment concurrent insert reload failed: %w", lErr)
 			}
-			return s.awaitPeerFulfillment(ctx, order.ID, canonicalOrderNo, existing), nil
+			return s.awaitPeerFulfillment(ctx, order.ID, canonicalOrderNo, effSKUKey, existing), nil
 		}
 		fid, idErr := res.LastInsertId()
 		if idErr != nil {
@@ -983,6 +1019,8 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 		}
 	} else {
 		prevErr = rec.Error
+		prevMode := strings.ToLower(strings.TrimSpace(rec.Mode))
+		prevExtOrderID := strings.TrimSpace(rec.ExternalOrderID)
 		var (
 			res  sql.Result
 			uErr error
@@ -1016,18 +1054,18 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 			return nil, fmt.Errorf("check mark processing rows affected: %w", aErr)
 		}
 		if affected == 0 {
-			existing, _, lErr := s.loadFulfillmentForOrder(ctx, s.Store.DB, order.ID, canonicalOrderNo)
+			existing, _, lErr := s.loadFulfillmentForOrder(ctx, s.Store.DB, order.ID, canonicalOrderNo, effSKUKey)
 			if lErr == nil && existing != nil {
 				if existing.Status == "delivered" {
 					s.putCachedDelivered(existing)
 					return existing, nil
 				}
-				return s.awaitPeerFulfillment(ctx, order.ID, canonicalOrderNo, existing), nil
+				return s.awaitPeerFulfillment(ctx, order.ID, canonicalOrderNo, effSKUKey, existing), nil
 			}
 			return nil, fmt.Errorf("fulfillment state conflict")
 		}
 		// Reload latest committed writer snapshot after winning CAS lock.
-		if latest, latestSubs, lErr := s.loadFulfillmentForOrder(ctx, s.Store.DB, order.ID, canonicalOrderNo); lErr == nil && latest != nil {
+		if latest, latestSubs, lErr := s.loadFulfillmentForOrder(ctx, s.Store.DB, order.ID, canonicalOrderNo, effSKUKey); lErr == nil && latest != nil {
 			rec = latest
 			subDeliveriesJSON = latestSubs
 		} else {
@@ -1041,12 +1079,14 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 
 		// Automatic rollback trigger ②: AFTER winning CAS, if a real prior SKU rule changed on retry
 		// (`prevSKUKey != "" && prevSKUKey != "default" && prevSKUKey != newSKUKey`) OR locked stock
-		// exists under a different product_id while `msg_sent == 0`, release old locked stock & stale content!
+		// exists under a different product_id while `msg_sent == 0`, release old locked stock & stale content
+		// ONLY when the previous fulfillment was stock-backed with no paid upstream order.
 		ruleChanged := prevSKUKey != "" && prevSKUKey != "default" && prevSKUKey != newSKUKey
 		if !ruleChanged && product != nil && !rec.MsgSent {
 			ruleChanged = s.orderHasLockedStockForOtherProduct(ctx, order.ID, canonicalOrderNo, product.ID)
 		}
-		if ruleChanged && !rec.MsgSent {
+		hasUpstreamPaid := prevExtOrderID != "" || s.orderHasUpstreamFulfillmentSlot(ctx, canonicalOrderNo)
+		if ruleChanged && !rec.MsgSent && prevMode == "stock" && !hasUpstreamPaid {
 			rbSKU := prevSKUKey
 			if rbSKU == "default" {
 				rbSKU = ""
@@ -1220,6 +1260,7 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 	}
 
 	// Step 2: Deliver to buyer (Xianyu IM + ConfirmShipment) unless skipped or non-Xianyu channel.
+	stockCommitted := false
 	isXianyu := order.Channel == "" || strings.EqualFold(order.Channel, "xianyu")
 	if isXianyu && !opts.SkipPlatformDelivery {
 		resolveConvIfNeeded := func() {
@@ -1352,6 +1393,16 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 			})
 		}
 
+		// B2 state machine: msg_sent == 1 is the irreversible point of consumption.
+		// Commit locked stock immediately BEFORE ConfirmShipment so a shipment confirmation
+		// failure never leaves sent cards lingering in `locked` until the lease sweeper runs.
+		if mode == "stock" && rec.MsgSent {
+			if _, err := s.commitStockBatchWithActor(ctx, rec.ID, order.ID, canonicalOrderNo, effSKUKey, effActor); err != nil {
+				return nil, fmt.Errorf("commit 2-phase stock batch after msg_sent: %w", err)
+			}
+			stockCommitted = true
+		}
+
 		if s.ConfirmShipment != nil && !rec.ShipConfirmed {
 			shipStart := time.Now()
 			msgDeliveredOrNotRequired := rec.MsgSent || s.SendMessage == nil
@@ -1401,8 +1452,8 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 		}
 	}
 
-	// Step 3: Phase 2A CommitStockBatch (`locked -> consumed`) + Finalize fulfillment `'delivered'`!
-	if mode == "stock" {
+	// Step 3: Phase 2A CommitStockBatch (`locked -> consumed`) for non-IM/SkipPlatformDelivery paths + Finalize fulfillment `'delivered'`!
+	if mode == "stock" && !stockCommitted {
 		if _, err := s.commitStockBatchWithActor(ctx, rec.ID, order.ID, canonicalOrderNo, effSKUKey, effActor); err != nil {
 			return nil, fmt.Errorf("commit 2-phase stock batch: %w", err)
 		}
@@ -2606,7 +2657,7 @@ func (s *Service) loadFulfillmentFromWriter(ctx context.Context, orderID int64) 
 	return s.loadFulfillmentOn(ctx, s.Store.DB, orderID)
 }
 
-func (s *Service) loadFulfillmentForOrder(ctx context.Context, q *sql.DB, orderID int64, canonicalOrderNo string) (*db.Fulfillment, string, error) {
+func (s *Service) loadFulfillmentForOrder(ctx context.Context, q *sql.DB, orderID int64, canonicalOrderNo string, skuKey ...string) (*db.Fulfillment, string, error) {
 	rec, subJSON, err := s.loadFulfillmentOn(ctx, q, orderID)
 	if err != nil || rec != nil {
 		return rec, subJSON, err
@@ -2614,12 +2665,16 @@ func (s *Service) loadFulfillmentForOrder(ctx context.Context, q *sql.DB, orderI
 	if strings.TrimSpace(canonicalOrderNo) == "" {
 		return nil, "", nil
 	}
-	return s.loadFulfillmentByOrderNoOn(ctx, q, canonicalOrderNo)
+	targetSKU := ""
+	if len(skuKey) > 0 {
+		targetSKU = strings.TrimSpace(skuKey[0])
+	}
+	return s.loadFulfillmentByOrderNoOn(ctx, q, canonicalOrderNo, targetSKU)
 }
 
 // awaitPeerFulfillment briefly polls when another Service instance is actively finishing
 // the same order so concurrent callers observe the settled terminal state ("delivered") cleanly.
-func (s *Service) awaitPeerFulfillment(ctx context.Context, orderID int64, canonicalOrderNo string, cur *db.Fulfillment) *db.Fulfillment {
+func (s *Service) awaitPeerFulfillment(ctx context.Context, orderID int64, canonicalOrderNo, skuKey string, cur *db.Fulfillment) *db.Fulfillment {
 	if cur == nil {
 		return nil
 	}
@@ -2638,7 +2693,7 @@ func (s *Service) awaitPeerFulfillment(ctx context.Context, orderID int64, canon
 			return cur
 		case <-timer.C:
 		}
-		latest, _, err := s.loadFulfillmentForOrder(ctx, s.Store.Reader(), orderID, canonicalOrderNo)
+		latest, _, err := s.loadFulfillmentForOrder(ctx, s.Store.Reader(), orderID, canonicalOrderNo, skuKey)
 		if err == nil && latest != nil {
 			cur = latest
 			if cur.Status == "delivered" {
@@ -2668,6 +2723,20 @@ func (s *Service) orderHasClaimedInventory(ctx context.Context, orderID int64, c
 		   OR (locked_order_no != '' AND locked_order_no = ?)
 		LIMIT 1
 	`, orderID, orderID, strings.TrimSpace(canonicalOrderNo)).Scan(&exists)
+	return err == nil && exists == 1
+}
+
+func (s *Service) orderHasUpstreamFulfillmentSlot(ctx context.Context, canonicalOrderNo string) bool {
+	if s == nil || s.Store == nil || strings.TrimSpace(canonicalOrderNo) == "" {
+		return false
+	}
+	var exists int
+	err := s.Store.Reader().QueryRowContext(ctx, `
+		SELECT 1 FROM fulfillment_slots
+		WHERE order_no = ?
+		  AND TRIM(COALESCE(upstream_order_id, '')) != ''
+		LIMIT 1
+	`, strings.TrimSpace(canonicalOrderNo)).Scan(&exists)
 	return err == nil && exists == 1
 }
 
@@ -2742,8 +2811,20 @@ func (s *Service) loadFulfillmentOn(ctx context.Context, q *sql.DB, orderID int6
 	return scanFulfillmentRow(q.QueryRowContext(ctx, fulfillmentSelectCols+` WHERE order_id = ?`, orderID))
 }
 
-func (s *Service) loadFulfillmentByOrderNoOn(ctx context.Context, q *sql.DB, canonicalOrderNo string) (*db.Fulfillment, string, error) {
-	return scanFulfillmentRow(q.QueryRowContext(ctx, fulfillmentSelectCols+` WHERE order_no = ? ORDER BY id DESC LIMIT 1`, strings.TrimSpace(canonicalOrderNo)))
+func (s *Service) loadFulfillmentByOrderNoOn(ctx context.Context, q *sql.DB, canonicalOrderNo, skuKey string) (*db.Fulfillment, string, error) {
+	cleanNo := strings.TrimSpace(canonicalOrderNo)
+	cleanSKU := strings.TrimSpace(skuKey)
+	if cleanSKU != "" {
+		rec, subJSON, err := scanFulfillmentRow(q.QueryRowContext(ctx, fulfillmentSelectCols+` WHERE order_no = ? AND sku_key = ? ORDER BY id DESC LIMIT 1`, cleanNo, cleanSKU))
+		if err != nil || rec != nil {
+			return rec, subJSON, err
+		}
+		if cleanSKU != "default" {
+			return scanFulfillmentRow(q.QueryRowContext(ctx, fulfillmentSelectCols+` WHERE order_no = ? AND sku_key = 'default' ORDER BY id DESC LIMIT 1`, cleanNo))
+		}
+		return nil, "", nil
+	}
+	return scanFulfillmentRow(q.QueryRowContext(ctx, fulfillmentSelectCols+` WHERE order_no = ? ORDER BY id DESC LIMIT 1`, cleanNo))
 }
 
 func (s *Service) loadAccount(ctx context.Context, accountID int64) (*db.Account, error) {

@@ -7,7 +7,10 @@ import (
 	"sync"
 )
 
-var perfMigratedDBs sync.Map // map[*sql.DB]struct{}
+var (
+	perfMigratedDBs sync.Map // map[*sql.DB]struct{}
+	perfMigrateMu   sync.Mutex
+)
 
 type perfIndexSpec struct {
 	table   string
@@ -35,21 +38,6 @@ var hotPathPerfIndexes = []perfIndexSpec{
 		table:   "orders",
 		reqCols: []string{"account_id", "created_at", "id"},
 		ddl:     `CREATE INDEX IF NOT EXISTS idx_orders_acct_created_id ON orders(account_id, created_at DESC, id DESC)`,
-	},
-	{
-		table:   "fulfillments",
-		reqCols: []string{"status", "updated_at"},
-		ddl:     `CREATE INDEX IF NOT EXISTS idx_fulfillments_status_updated ON fulfillments(status, updated_at)`,
-	},
-	{
-		table:   "chat_conversations",
-		reqCols: []string{"account_id", "order_no"},
-		ddl:     `CREATE INDEX IF NOT EXISTS idx_chat_conv_acct_order ON chat_conversations(account_id, order_no)`,
-	},
-	{
-		table:   "chat_conversations",
-		reqCols: []string{"account_id", "buyer_id", "last_message_at"},
-		ddl:     `CREATE INDEX IF NOT EXISTS idx_chat_conv_acct_buyer_last ON chat_conversations(account_id, buyer_id, last_message_at DESC)`,
 	},
 	{
 		table:   "chat_conversations",
@@ -102,6 +90,11 @@ func EnsurePerfMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if _, ok := perfMigratedDBs.Load(sqlDB); ok {
 		return nil
 	}
+	perfMigrateMu.Lock()
+	defer perfMigrateMu.Unlock()
+	if _, ok := perfMigratedDBs.Load(sqlDB); ok {
+		return nil
+	}
 
 	colsCache := make(map[string]map[string]struct{}, 8)
 	getCols := func(table string) (map[string]struct{}, error) {
@@ -148,6 +141,34 @@ func EnsurePerfMigrations(ctx context.Context, sqlDB *sql.DB) error {
 		}
 		if _, err := sqlDB.ExecContext(ctx, spec.ddl); err != nil {
 			return fmt.Errorf("create perf index on %s: %w", spec.table, err)
+		}
+	}
+
+	// Drop 3 exact duplicate indexes (already defined in migrations.go) and
+	// 1 prefix-covered inventory_items index (ix_inventory_items_product_id is
+	// strictly prefix-covered by ix_inventory_items_avail_fifo(product_id, status, expires_at, id)).
+	dropRedundantIndexes := []string{
+		`DROP INDEX IF EXISTS idx_fulfillments_status_updated`,
+		`DROP INDEX IF EXISTS idx_chat_conv_acct_order`,
+		`DROP INDEX IF EXISTS idx_chat_conv_acct_buyer_last`,
+		`DROP INDEX IF EXISTS ix_inventory_items_product_id`,
+	}
+	for _, stmt := range dropRedundantIndexes {
+		if _, err := sqlDB.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("drop redundant index: %w", err)
+		}
+	}
+
+	// Normalize legacy uppercase orders.status values to lowercase so hot-path
+	// queries can use direct equality (`o.status IN (...)`) and hit indexes.
+	if ordCols, err := getCols("orders"); err == nil && len(ordCols) > 0 {
+		if _, hasStatus := ordCols["status"]; hasStatus {
+			if _, err := sqlDB.ExecContext(ctx, `
+				UPDATE orders SET status = LOWER(status)
+				WHERE status IS NOT NULL AND status != LOWER(status)
+			`); err != nil {
+				return fmt.Errorf("normalize orders.status lowercase: %w", err)
+			}
 		}
 	}
 

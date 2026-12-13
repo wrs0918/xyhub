@@ -9,7 +9,10 @@ import (
 	"time"
 )
 
-var stockOpsMigratedDBs sync.Map // map[*sql.DB]struct{}
+var (
+	stockOpsMigratedDBs sync.Map // map[*sql.DB]struct{}
+	stockOpsMigrateMu   sync.Mutex
+)
 
 // SQLiteAvailableStockExpr is the SQL predicate for unconsumed and unexpired inventory_items
 // (alias `i` or bare column names via StockUnexpiredExpr). It binds 1 parameter: `nowStr`
@@ -30,6 +33,11 @@ func EnsureStockOpsMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if sqlDB == nil {
 		return fmt.Errorf("sqlDB is nil")
 	}
+	if _, ok := stockOpsMigratedDBs.Load(sqlDB); ok {
+		return nil
+	}
+	stockOpsMigrateMu.Lock()
+	defer stockOpsMigrateMu.Unlock()
 	if _, ok := stockOpsMigratedDBs.Load(sqlDB); ok {
 		return nil
 	}

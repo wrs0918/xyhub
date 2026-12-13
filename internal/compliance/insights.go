@@ -73,7 +73,7 @@ func AnalyzeStoreAuditDiff(ctx context.Context, store *db.Store, accountID *int6
 	}
 	query += ` ORDER BY updated_at DESC, id DESC`
 
-	rows, err := store.DB.QueryContext(ctx, query, qArgs...)
+	rows, err := store.Reader().QueryContext(ctx, query, qArgs...)
 	if err != nil {
 		return result, err
 	}

@@ -7,7 +7,10 @@ import (
 	"sync"
 )
 
-var keepAliveMigratedDBs sync.Map // map[*sql.DB]struct{}
+var (
+	keepAliveMigratedDBs sync.Map // map[*sql.DB]struct{}
+	keepAliveMigrateMu   sync.Mutex
+)
 
 // EnsureKeepAliveMigrations idempotently applies the account keep-alive,
 // relogin_tokens, and notification_logs schema additions.
@@ -15,6 +18,11 @@ func EnsureKeepAliveMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if sqlDB == nil {
 		return fmt.Errorf("sqlDB is nil")
 	}
+	if _, ok := keepAliveMigratedDBs.Load(sqlDB); ok {
+		return nil
+	}
+	keepAliveMigrateMu.Lock()
+	defer keepAliveMigrateMu.Unlock()
 	if _, ok := keepAliveMigratedDBs.Load(sqlDB); ok {
 		return nil
 	}

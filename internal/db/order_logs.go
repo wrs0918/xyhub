@@ -44,13 +44,16 @@ type OrderOperationLog struct {
 	Summary       string    `json:"summary"`
 	MetadataJSON  string    `json:"metadata_json"`
 	CreatedAt     time.Time `json:"created_at"`
+	Secrets       []string  `json:"-"` // Optional caller-supplied secrets redacted before persistence
 }
 
 var (
 	logPSKRe        = regexp.MustCompile(`psk_[A-Za-z0-9_\-]{6,}`)
 	logXYTokenRe    = regexp.MustCompile(`xy_[A-Za-z0-9_\-]{12,}`)
+	logThirdPartyRe = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,})`)
 	logBearerRe     = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}`)
 	logCookieKVRe   = regexp.MustCompile(`(?i)\b(cookie2|_m_h5_tk|_m_h5_tk_enc|unb|sgcookie|_tb_token_)=([^;\s"']+)`)
+	logSecretKVRe   = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|secret[_-]?key|app[_-]?secret|client[_-]?secret|webhook[_-]?secret|x-api-key|authorization)(\s*[:=]\s*["']?)([^"'\s&;,}{]{4,})(["']?)`)
 	logSensitiveKey = regexp.MustCompile(`(?i)(api_key|apikey|secret|password|passwd|cookie|token|raw_card|raw_content|delivered_content|card_secret|content_cipher_or_text)`)
 )
 
@@ -85,17 +88,19 @@ func RedactOrderLogText(text string, secrets ...string) string {
 	}
 	out = logPSKRe.ReplaceAllString(out, "***")
 	out = logXYTokenRe.ReplaceAllString(out, "***")
+	out = logThirdPartyRe.ReplaceAllString(out, "***")
 	out = logBearerRe.ReplaceAllString(out, "${1}***")
 	out = logCookieKVRe.ReplaceAllString(out, "${1}=***")
+	out = logSecretKVRe.ReplaceAllString(out, "${1}${2}***${4}")
 	return out
 }
 
-func sanitizeMetadataJSON(raw string) string {
+func sanitizeMetadataJSON(raw string, secrets ...string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "{}"
 	}
-	redacted := RedactOrderLogText(trimmed)
+	redacted := RedactOrderLogText(trimmed, secrets...)
 	var parsed map[string]any
 	dec := json.NewDecoder(strings.NewReader(redacted))
 	dec.UseNumber()
@@ -107,7 +112,7 @@ func sanitizeMetadataJSON(raw string) string {
 		}
 		return string(b)
 	}
-	sanitizeMetadataMap(parsed)
+	sanitizeMetadataMap(parsed, secrets...)
 	b, err := json.Marshal(parsed)
 	if err != nil {
 		return "{}"
@@ -115,7 +120,7 @@ func sanitizeMetadataJSON(raw string) string {
 	return string(b)
 }
 
-func sanitizeMetadataMap(m map[string]any) {
+func sanitizeMetadataMap(m map[string]any, secrets ...string) {
 	for k, v := range m {
 		if logSensitiveKey.MatchString(k) {
 			switch val := v.(type) {
@@ -128,15 +133,15 @@ func sanitizeMetadataMap(m map[string]any) {
 		}
 		switch val := v.(type) {
 		case string:
-			m[k] = RedactOrderLogText(val)
+			m[k] = RedactOrderLogText(val, secrets...)
 		case map[string]any:
-			sanitizeMetadataMap(val)
+			sanitizeMetadataMap(val, secrets...)
 		case []any:
 			for i, elem := range val {
 				if subMap, ok := elem.(map[string]any); ok {
-					sanitizeMetadataMap(subMap)
+					sanitizeMetadataMap(subMap, secrets...)
 				} else if subStr, ok := elem.(string); ok {
-					val[i] = RedactOrderLogText(subStr)
+					val[i] = RedactOrderLogText(subStr, secrets...)
 				}
 			}
 		}
@@ -189,30 +194,37 @@ func (s *Store) AppendOrderLog(ctx context.Context, entry OrderOperationLog) err
 		createdAt = NowUTC()
 	}
 
-	summary := RedactOrderLogText(strings.TrimSpace(entry.Summary))
+	summary := RedactOrderLogText(strings.TrimSpace(entry.Summary), entry.Secrets...)
 	if runes := []rune(summary); len(runes) > 2000 {
 		summary = string(runes[:2000])
 	}
-	metaJSON := sanitizeMetadataJSON(entry.MetadataJSON)
+	metaJSON := sanitizeMetadataJSON(entry.MetadataJSON, entry.Secrets...)
 	dur := entry.DurationMs
 	if dur < 0 {
 		dur = 0
+	}
+
+	var resolvedOrderID sql.NullInt64
+	if entry.OrderID > 0 {
+		var exists int64
+		if qErr := s.Reader().QueryRowContext(ctx, `SELECT id FROM orders WHERE id = ?`, entry.OrderID).Scan(&exists); qErr == nil && exists > 0 {
+			resolvedOrderID = sql.NullInt64{Int64: exists, Valid: true}
+		}
+	}
+	if !resolvedOrderID.Valid && orderNo != "" {
+		var lookedUpID int64
+		if qErr := s.Reader().QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ? LIMIT 1`, orderNo).Scan(&lookedUpID); qErr == nil && lookedUpID > 0 {
+			resolvedOrderID = sql.NullInt64{Int64: lookedUpID, Valid: true}
+		}
 	}
 
 	_, err := s.DB.ExecContext(ctx, `
 		INSERT INTO order_operation_logs (
 			order_id, order_no, sku_key, event_type, stage, actor, status,
 			error_category, error_code, duration_ms, summary, metadata_json, created_at
-		) VALUES (
-			COALESCE(
-				(SELECT id FROM orders WHERE id = ? AND ? > 0),
-				(SELECT id FROM orders WHERE order_no = ? AND ? != '')
-			),
-			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-		)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		entry.OrderID, entry.OrderID,
-		orderNo, orderNo,
+		resolvedOrderID,
 		orderNo,
 		skuKey,
 		eventType,

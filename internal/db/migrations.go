@@ -376,7 +376,6 @@ var postMigrationIndexes = []string{
 	`CREATE INDEX IF NOT EXISTS ix_orders_channel_status ON orders (channel, status, created_at)`,
 	`CREATE INDEX IF NOT EXISTS ix_orders_status ON orders (status)`,
 	`CREATE INDEX IF NOT EXISTS ix_orders_product_id ON orders (product_id)`,
-	`CREATE INDEX IF NOT EXISTS ix_inventory_items_product_id ON inventory_items (product_id)`,
 	`CREATE INDEX IF NOT EXISTS ix_inventory_items_avail ON inventory_items (product_id, id) WHERE consumed_at IS NULL`,
 	`CREATE INDEX IF NOT EXISTS ix_inventory_items_order_id ON inventory_items (order_id) WHERE order_id IS NOT NULL`,
 	`CREATE INDEX IF NOT EXISTS ix_inventory_items_content_hash ON inventory_items (content_hash)`,

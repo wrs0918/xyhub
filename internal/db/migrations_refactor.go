@@ -7,7 +7,10 @@ import (
 	"sync"
 )
 
-var refactorMigratedDBs sync.Map // map[*sql.DB]struct{}
+var (
+	refactorMigratedDBs sync.Map // map[*sql.DB]struct{}
+	refactorMigrateMu   sync.Mutex
+)
 
 // EnsureRefactorMigrations idempotently applies all P0–P2 fulfillment reliability
 // schema columns, tables, indexes, and safe startup backfills:
@@ -21,6 +24,11 @@ func EnsureRefactorMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if sqlDB == nil {
 		return fmt.Errorf("sqlDB is nil")
 	}
+	if _, ok := refactorMigratedDBs.Load(sqlDB); ok {
+		return nil
+	}
+	refactorMigrateMu.Lock()
+	defer refactorMigrateMu.Unlock()
 	if _, ok := refactorMigratedDBs.Load(sqlDB); ok {
 		return nil
 	}
@@ -78,12 +86,26 @@ func EnsureRefactorMigrations(ctx context.Context, sqlDB *sql.DB) error {
 		}
 
 		// Guard against any legacy whitespace-duplicate (order_no, sku_key) rows before creating unique index.
+		// Prefer keeping delivered rows first, then msg_sent=1 rows, then newest id so unique protection
+		// is NEVER stripped from an already-delivered fulfillment.
 		if _, err := sqlDB.ExecContext(ctx, `
 			UPDATE fulfillments
 			SET order_no = ''
 			WHERE order_no != ''
 			  AND id NOT IN (
-				SELECT MAX(id) FROM fulfillments WHERE order_no != '' GROUP BY order_no, sku_key
+				SELECT id FROM (
+					SELECT id,
+					       ROW_NUMBER() OVER (
+					           PARTITION BY order_no, sku_key
+					           ORDER BY
+					               CASE WHEN LOWER(COALESCE(status, '')) = 'delivered' THEN 0 ELSE 1 END ASC,
+					               CASE WHEN COALESCE(msg_sent, 0) = 1 THEN 0 ELSE 1 END ASC,
+					               id DESC
+					       ) AS rn
+					FROM fulfillments
+					WHERE order_no != ''
+				)
+				WHERE rn = 1
 			  )
 		`); err != nil {
 			return fmt.Errorf("dedup legacy fulfillments order_no_sku: %w", err)
