@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wrs0918/xyhub/internal/security"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
@@ -61,7 +63,7 @@ func validateChatMediaURL(raw string) (*url.URL, error) {
 	if scheme == "http" {
 		u.Scheme = "https"
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {
 		return nil, errors.New("媒体链接缺少主机名")
 	}
@@ -81,48 +83,64 @@ func validateChatMediaURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func isDisallowedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+var sharedChatMediaHTTPClient = &http.Client{
+	Timeout:   chatMediaFetchTimeout,
+	Transport: security.NewSafeTransport(chatMediaFetchTimeout, false),
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("重定向次数过多")
+		}
+		if _, err := validateChatMediaURL(req.URL.String()); err != nil {
+			return err
+		}
+		req.Header.Set("Referer", "https://www.goofish.com/")
+		req.Header.Set("User-Agent", xianyu.DefaultUserAgent)
+		return nil
+	},
 }
 
-func newChatMediaHTTPClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			for _, ipAddr := range ips {
-				if isDisallowedIP(ipAddr.IP) {
-					return nil, fmt.Errorf("拒绝访问内网或回环地址: %s", ipAddr.IP.String())
-				}
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-		},
+func validateChatMediaContentType(rawCT string, data []byte) (string, error) {
+	mediaType := ""
+	if trimmed := strings.TrimSpace(rawCT); trimmed != "" {
+		if parsed, _, err := mime.ParseMediaType(trimmed); err == nil {
+			mediaType = strings.ToLower(strings.TrimSpace(parsed))
+		}
 	}
-	return &http.Client{
-		Timeout:   chatMediaFetchTimeout,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("重定向次数过多")
-			}
-			if _, err := validateChatMediaURL(req.URL.String()); err != nil {
-				return err
-			}
-			req.Header.Set("Referer", "https://www.goofish.com/")
-			req.Header.Set("User-Agent", xianyu.DefaultUserAgent)
-			return nil
-		},
+	sniffed := ""
+	if len(data) > 0 {
+		if parsed, _, err := mime.ParseMediaType(http.DetectContentType(data)); err == nil {
+			sniffed = strings.ToLower(strings.TrimSpace(parsed))
+		}
 	}
+	if mediaType == "" || mediaType == "application/octet-stream" {
+		mediaType = sniffed
+	}
+	// Defense-in-depth: reject active document payloads even if upstream lies about Content-Type.
+	if sniffed == "text/html" || sniffed == "text/xml" || sniffed == "application/xhtml+xml" || strings.Contains(sniffed, "svg") {
+		return "", fmt.Errorf("不支持代理的媒体内容类型: %s", sniffed)
+	}
+	if isAllowedChatMediaType(mediaType) {
+		return mediaType, nil
+	}
+	if mediaType == "" {
+		return "", errors.New("无法识别上游媒体内容类型")
+	}
+	return "", fmt.Errorf("不支持代理的媒体内容类型: %s", mediaType)
+}
+
+func isAllowedChatMediaType(mediaType string) bool {
+	if mediaType == "" || strings.Contains(mediaType, "svg") {
+		return false
+	}
+	return strings.HasPrefix(mediaType, "image/") ||
+		strings.HasPrefix(mediaType, "audio/") ||
+		strings.HasPrefix(mediaType, "video/")
+}
+
+func setChatMediaSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Disposition", "inline")
 }
 
 func fetchChatMedia(ctx context.Context, target *url.URL) ([]byte, string, error) {
@@ -136,7 +154,7 @@ func fetchChatMedia(ctx context.Context, target *url.URL) ([]byte, string, error
 	req.Header.Set("Referer", "https://www.goofish.com/")
 	req.Header.Set("User-Agent", xianyu.DefaultUserAgent)
 
-	resp, err := newChatMediaHTTPClient().Do(req)
+	resp, err := sharedChatMediaHTTPClient.Do(req)
 	if err != nil {
 		return nil, "", fmt.Errorf("拉取媒体失败: %w", err)
 	}
@@ -221,21 +239,27 @@ func (s *Server) handleChatMediaProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Cache-Control", "private, max-age=86400")
 	if needsAudioTranscode(data, target.Path, contentType) {
 		wavBytes, tErr := transcodeToWAV16k(r.Context(), data)
 		if tErr != nil {
 			writeError(w, http.StatusBadGateway, tErr.Error())
 			return
 		}
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		setChatMediaSecurityHeaders(w)
 		w.Header().Set("Content-Type", "audio/wav")
 		http.ServeContent(w, r, "voice.wav", time.Time{}, bytes.NewReader(wavBytes))
 		return
 	}
 
-	if contentType != "" {
-		w.Header().Set("Content-Type", contentType)
+	safeCT, ctErr := validateChatMediaContentType(contentType, data)
+	if ctErr != nil {
+		writeError(w, http.StatusUnsupportedMediaType, ctErr.Error())
+		return
 	}
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	setChatMediaSecurityHeaders(w)
+	w.Header().Set("Content-Type", safeCT)
 	http.ServeContent(w, r, "media", time.Time{}, bytes.NewReader(data))
 }
 

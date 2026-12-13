@@ -60,7 +60,7 @@ func ValidateURL(ctx context.Context, rawURL string, opts SSRFOptions) (string, 
 	if parsed.User != nil {
 		return "", fmt.Errorf("%w: 地址不允许内嵌账号密码", ErrConfigInvalid)
 	}
-	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
 	if host == "" {
 		return "", fmt.Errorf("%w: 地址缺少主机名", ErrConfigInvalid)
 	}
@@ -137,9 +137,9 @@ func isReservedIP(ip netip.Addr) bool {
 	return false
 }
 
-// NewSafeHTTPClient builds an *http.Client that disables HTTP redirects and
-// validates dialed remote IP addresses against SSRF rules.
-func NewSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
+// NewSafeTransport builds an *http.Transport that validates dialed remote IP
+// addresses against SSRF rules without falling back to raw hostname dialing.
+func NewSafeTransport(timeout time.Duration, allowPrivate bool) *http.Transport {
 	if timeout <= 0 {
 		timeout = 20 * time.Second
 	}
@@ -147,43 +147,68 @@ func NewSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
 		Timeout:   min(timeout, 10*time.Second),
 		KeepAlive: 30 * time.Second,
 	}
-	transport := &http.Transport{
+	return &http.Transport{
 		Proxy: nil, // do not inherit arbitrary env proxy for SSRF-guarded calls
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
 			}
-			if _, blocked := blockedHostnames[strings.ToLower(host)]; blocked {
-				return nil, fmt.Errorf("%w: 禁止访问云元数据地址 %s", ErrSSRFBlocked, host)
+			normalizedHost := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+			if normalizedHost == "" {
+				return nil, fmt.Errorf("%w: 地址缺少主机名", ErrConfigInvalid)
 			}
-			if ip, err := netip.ParseAddr(host); err == nil {
-				if err := CheckIP(ip, allowPrivate, host); err != nil {
+			if _, blocked := blockedHostnames[normalizedHost]; blocked {
+				return nil, fmt.Errorf("%w: 禁止访问云元数据地址 %s", ErrSSRFBlocked, normalizedHost)
+			}
+			if normalizedHost == "localhost" || strings.HasSuffix(normalizedHost, ".localhost") {
+				if !allowPrivate {
+					return nil, fmt.Errorf("%w: 禁止访问本机地址 %s", ErrSSRFBlocked, normalizedHost)
+				}
+			}
+			if ip, err := netip.ParseAddr(normalizedHost); err == nil {
+				if err := CheckIP(ip, allowPrivate, normalizedHost); err != nil {
 					return nil, err
 				}
-				return dialer.DialContext(ctx, network, addr)
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", normalizedHost)
 			if err != nil {
 				return nil, err
 			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("%w: DNS 解析未返回可用 IP: %s", ErrSSRFBlocked, normalizedHost)
+			}
 			for _, ip := range ips {
-				if err := CheckIP(ip, allowPrivate, host); err != nil {
+				if err := CheckIP(ip, allowPrivate, normalizedHost); err != nil {
 					return nil, err
 				}
 			}
+			var lastErr error
 			for _, ip := range ips {
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-				if err == nil {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+				if dialErr == nil {
 					return conn, nil
 				}
+				lastErr = dialErr
 			}
-			return dialer.DialContext(ctx, network, addr)
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("无法连接到目标主机 %s", normalizedHost)
 		},
+	}
+}
+
+// NewSafeHTTPClient builds an *http.Client that disables HTTP redirects and
+// validates dialed remote IP addresses against SSRF rules.
+func NewSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Client {
+	if timeout <= 0 {
+		timeout = 20 * time.Second
 	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: NewSafeTransport(timeout, allowPrivate),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
