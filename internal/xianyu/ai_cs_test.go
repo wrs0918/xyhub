@@ -767,6 +767,209 @@ func TestRunAICSTest_DryRunPlayground(t *testing.T) {
 	}
 }
 
+func TestNormalizeAIBaseURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{"https://generativelanguage.googleapis.com/", "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{"https://generativelanguage.googleapis.com/v1beta", "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{"https://generativelanguage.googleapis.com/v1beta/", "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{"https://generativelanguage.googleapis.com/v1", "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{"https://generativelanguage.googleapis.com/v1/", "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{"https://generativelanguage.googleapis.com/v1beta/openai/", "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{"https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "https://generativelanguage.googleapis.com/v1beta/openai"},
+		{"https://api.openai.com/v1/chat/completions/", "https://api.openai.com/v1"},
+		{"  https://api.deepseek.com/v1/  ", "https://api.deepseek.com/v1"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeAIBaseURL(tc.in); got != tc.want {
+			t.Errorf("NormalizeAIBaseURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestCallChatCompletion_GeminiMaxTokensBumpAndErrorHandling(t *testing.T) {
+	ctx := context.Background()
+	var gotMaxTokens float64
+	var gotPath string
+
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if v, ok := req["max_tokens"].(float64); ok {
+			gotMaxTokens = v
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"OK"}}]}`))
+	}))
+	defer mock.Close()
+
+	// Gemini model with maxTokens=280 -> bumped to 1024, and trailing /chat/completions stripped.
+	out, err := CallChatCompletion(ctx, AIConfig{
+		BaseURL: mock.URL + "/v1/chat/completions",
+		APIKey:  "AIza-test-secret-key",
+		Model:   "gemini-2.5-flash",
+	}, []LLMChatMessage{{Role: "user", Content: "hi"}}, 0.2, 280, false)
+	if err != nil {
+		t.Fatalf("CallChatCompletion gemini: %v", err)
+	}
+	if out != "OK" {
+		t.Fatalf("expected OK, got %q", out)
+	}
+	if gotPath != "/v1/chat/completions" {
+		t.Fatalf("expected path /v1/chat/completions, got %q", gotPath)
+	}
+	if gotMaxTokens != 1024 {
+		t.Fatalf("expected gemini max_tokens bumped to 1024, got %v", gotMaxTokens)
+	}
+
+	// Non-Gemini model keeps maxTokens=280.
+	gotMaxTokens = 0
+	_, err = CallChatCompletion(ctx, AIConfig{
+		BaseURL: mock.URL + "/v1",
+		APIKey:  "sk-openai-test",
+		Model:   "gpt-4o-mini",
+	}, []LLMChatMessage{{Role: "user", Content: "hi"}}, 0.2, 280, false)
+	if err != nil {
+		t.Fatalf("CallChatCompletion openai: %v", err)
+	}
+	if gotMaxTokens != 280 {
+		t.Fatalf("expected gpt-4o-mini max_tokens=280, got %v", gotMaxTokens)
+	}
+
+	// Google JSON error response scrubs API key.
+	secretKey := "AIzaSy-VERY-SECRET-KEY-999"
+	errMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`[{"error":{"code":401,"message":"API key not valid: ` + secretKey + `","status":"UNAUTHENTICATED"}}]`))
+	}))
+	defer errMock.Close()
+
+	_, err = CallChatCompletion(ctx, AIConfig{
+		BaseURL: errMock.URL,
+		APIKey:  secretKey,
+		Model:   "gemini-2.5-flash",
+	}, []LLMChatMessage{{Role: "user", Content: "hi"}}, 0, 32, false)
+	if err == nil {
+		t.Fatalf("expected error on 401")
+	}
+	if strings.Contains(err.Error(), secretKey) {
+		t.Fatalf("error leaked API key: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "API key not valid") {
+		t.Fatalf("expected parsed error message, got: %s", err.Error())
+	}
+
+	// Network failure against googleapis.com with empty ProxyURL appends AI proxy hint.
+	_, err = CallChatCompletion(ctx, AIConfig{
+		BaseURL: "https://generativelanguage.googleapis.com/v1beta",
+		APIKey:  secretKey,
+		Model:   "gemini-2.5-flash",
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("dial tcp: i/o timeout (%s)", secretKey)
+			}),
+		},
+	}, []LLMChatMessage{{Role: "user", Content: "hi"}}, 0, 32, false)
+	if err == nil {
+		t.Fatalf("expected network error")
+	}
+	if strings.Contains(err.Error(), secretKey) {
+		t.Fatalf("network error leaked API key: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "AI 专属代理") {
+		t.Fatalf("expected AI proxy hint for googleapis.com, got: %s", err.Error())
+	}
+}
+
+func TestGenerateListing_StripsMarkdownFences(t *testing.T) {
+	ctx := context.Background()
+	responses := []string{
+		"```json\n{\"title\":\"闲鱼合规标题\",\"description\":\"结构化详情说明\",\"tags\":[\"数码\",\"效率\"]}\n```",
+		"```\n{\"title\":\"无语言标识标题\",\"description\":\"另一段详情\",\"tags\":[\"实用\"]}\n```",
+	}
+	idx := 0
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": responses[idx]}},
+			},
+		}
+		idx++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(payload)
+	}))
+	defer mock.Close()
+
+	cfg := AIConfig{
+		BaseURL: mock.URL,
+		APIKey:  "test-key",
+		Model:   "gemini-2.5-flash",
+	}
+	gen1, err := GenerateListing(ctx, cfg, "效率工具", "自动发货", nil)
+	if err != nil {
+		t.Fatalf("GenerateListing fenced json: %v", err)
+	}
+	if gen1.Title != "闲鱼合规标题" || len(gen1.Tags) != 2 {
+		t.Fatalf("unexpected gen1: %+v", gen1)
+	}
+
+	gen2, err := GenerateListing(ctx, cfg, "效率工具", "", nil)
+	if err != nil {
+		t.Fatalf("GenerateListing plain fence: %v", err)
+	}
+	if gen2.Title != "无语言标识标题" || len(gen2.Tags) != 1 {
+		t.Fatalf("unexpected gen2: %+v", gen2)
+	}
+}
+
+func TestAICSConfig_ProxyURLAndClearAPIKey(t *testing.T) {
+	store := openAICSTestStore(t)
+	ctx := context.Background()
+
+	if err := SaveAICSConfig(ctx, store, AICSConfigPatch{
+		BaseURL:  strPtr("https://generativelanguage.googleapis.com/v1beta/openai"),
+		APIKey:   strPtr("AIza-test-key"),
+		Model:    strPtr("gemini-2.5-flash"),
+		ProxyURL: strPtr("http://192.168.31.85:6152"),
+	}); err != nil {
+		t.Fatalf("SaveAICSConfig: %v", err)
+	}
+
+	cfg := LoadAICSConfig(ctx, store, AIConfig{APIKey: "env-fallback-key", ProxyURL: "http://127.0.0.1:7890"})
+	if cfg.ProxyURL != "http://192.168.31.85:6152" || !cfg.APIKeySet || cfg.APIKey != "AIza-test-key" {
+		t.Fatalf("unexpected loaded AICSConfig: %+v", cfg)
+	}
+	if aiCfg := cfg.ToAIConfig(); aiCfg.ProxyURL != "http://192.168.31.85:6152" {
+		t.Fatalf("ToAIConfig did not propagate ProxyURL: %+v", aiCfg)
+	}
+
+	if err := SaveAICSConfig(ctx, store, AICSConfigPatch{
+		ClearAPIKey: true,
+		ProxyURL:    strPtr(""),
+	}); err != nil {
+		t.Fatalf("SaveAICSConfig clear: %v", err)
+	}
+	cfg2 := LoadAICSConfig(ctx, store, AIConfig{APIKey: "env-fallback-key", ProxyURL: "http://127.0.0.1:7890"})
+	if cfg2.APIKeySet || cfg2.APIKey != "" {
+		t.Fatalf("expected cleared APIKey, got %+v", cfg2)
+	}
+	if cfg2.ProxyURL != "" {
+		t.Fatalf("expected cleared ProxyURL, got %q", cfg2.ProxyURL)
+	}
+}
+
 func boolPtr(b bool) *bool        { return &b }
 func strPtr(s string) *string     { return &s }
 func intPtr(v int) *int           { return &v }

@@ -61,6 +61,8 @@ type PublishResult struct {
 	ItemID               string `json:"item_id,omitempty"`
 	PlatformItemID       string `json:"platform_item_id,omitempty"`
 	ItemURL              string `json:"item_url,omitempty"`
+	EffectiveQuantity    int    `json:"effective_quantity,omitempty"`
+	QuantityAdjusted     bool   `json:"quantity_adjusted,omitempty"`
 	AccountInvalid       bool   `json:"account_invalid"`
 	CookiesStr           string `json:"-"`
 	RequestStatusUnknown bool   `json:"_request_status_unknown,omitempty"`
@@ -300,9 +302,15 @@ func PublishItem(ctx context.Context, cookie string, input PublishInput, opts *M
 	if origPrice < input.PriceCNY {
 		origPrice = input.PriceCNY
 	}
-	qty := input.Quantity
-	if qty <= 0 {
+	requestedQty := input.Quantity
+	if requestedQty <= 0 {
+		requestedQty = 1
+	}
+	qty := requestedQty
+	qtyAdjusted := false
+	if !isFishShop && qty > 1 {
 		qty = 1
+		qtyAdjusted = true
 	}
 	suffix := "0000"
 	if len(accountID) >= 4 {
@@ -351,26 +359,44 @@ func PublishItem(ctx context.Context, cookie string, input PublishInput, opts *M
 		return nil
 	})
 
-	var res *MTOPResult
-	if isFishShop {
-		rawJSON, _ := marshalCompactJSON(payload)
-		bo := *callOpts
-		bo.Version = "1.0"
-		bo.Origin = SellerOrigin
-		bo.Referer = SellerReferer
-		bo.ExtraParams = sellerExtraParams
-		bo.ExtraHeaders = sellerExtraHeaders
-		res = MTOPCall(ctx, currentCookie, BackendPublishAPI, map[string]any{"inputJson": string(rawJSON)}, &bo)
-	} else {
+	doPublishCall := func() *MTOPResult {
+		if isFishShop {
+			rawJSON, _ := marshalCompactJSON(payload)
+			bo := *callOpts
+			bo.Version = "1.0"
+			bo.Origin = SellerOrigin
+			bo.Referer = SellerReferer
+			bo.ExtraParams = sellerExtraParams
+			bo.ExtraHeaders = sellerExtraHeaders
+			return MTOPCall(ctx, currentCookie, BackendPublishAPI, map[string]any{"inputJson": string(rawJSON)}, &bo)
+		}
 		po := *callOpts
 		po.Version = "1.0"
 		po.Origin = WebOrigin
 		po.Referer = WebPublishRef
 		po.ExtraParams = map[string]string{"spm_cnt": "a21ybx.publish.0.0"}
-		res = MTOPCall(ctx, currentCookie, PersonalPublishAPI, payload, &po)
+		return MTOPCall(ctx, currentCookie, PersonalPublishAPI, payload, &po)
 	}
+
+	res := doPublishCall()
 	if res.Cookie != "" {
 		currentCookie = res.Cookie
+	}
+
+	// Fallback: even if capability detection reported fish-shop, some accounts/categories still reject multi-inventory.
+	if !res.Success && qty > 1 && (strings.Contains(res.Error, "MULTI_INVENTORY_ITEM_CAN_NOT_PUBLISH") || strings.Contains(res.Error, "不能发布多库存")) {
+		qty = 1
+		qtyAdjusted = true
+		if isFishShop {
+			payload["quantity"] = 1
+		} else {
+			payload["quantity"] = "1"
+		}
+		payload["uniqueCode"] = fmt.Sprintf("%d%s", time.Now().UnixMilli(), suffix)
+		res = doPublishCall()
+		if res.Cookie != "" {
+			currentCookie = res.Cookie
+		}
 	}
 
 	if !res.Success {
@@ -381,6 +407,8 @@ func PublishItem(ctx context.Context, cookie string, input PublishInput, opts *M
 		return &PublishResult{
 			Success:              false,
 			Message:              msg,
+			EffectiveQuantity:    qty,
+			QuantityAdjusted:     qtyAdjusted,
 			AccountInvalid:       res.AccountInvalid,
 			CookiesStr:           currentCookie,
 			RequestStatusUnknown: res.RequestStatusUnknown,
@@ -396,13 +424,19 @@ func PublishItem(ctx context.Context, cookie string, input PublishInput, opts *M
 			itemURL = CanonicalItemURL(extracted)
 		}
 	}
+	successMsg := "商品发布成功"
+	if qtyAdjusted {
+		successMsg = fmt.Sprintf("商品发布成功（当前闲鱼账号不支持多库存，已自动按库存 1 件上架；原设 %d 件）", requestedQty)
+	}
 	return &PublishResult{
-		Success:        true,
-		Message:        "商品发布成功",
-		ItemID:         itemID,
-		PlatformItemID: itemID,
-		ItemURL:        itemURL,
-		CookiesStr:     currentCookie,
+		Success:           true,
+		Message:           successMsg,
+		ItemID:            itemID,
+		PlatformItemID:    itemID,
+		ItemURL:           itemURL,
+		EffectiveQuantity: qty,
+		QuantityAdjusted:  qtyAdjusted,
+		CookiesStr:        currentCookie,
 	}
 }
 

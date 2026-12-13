@@ -13,9 +13,11 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -592,5 +594,135 @@ func TestUnmarshalJSONPreserveIntsAndMTOPCall(t *testing.T) {
 	}
 	if got := asString(res.InnerData()["orderId"]); got != wantOrderID {
 		t.Fatalf("MTOPCall orderId = %q, want %q", got, wantOrderID)
+	}
+}
+
+func TestPublishItemPersonalClampAndMultiInventoryRetry(t *testing.T) {
+	// Write a minimal valid 1x1 PNG to temp dir
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+		0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+		0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+		0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	tmpDir := t.TempDir()
+	imgFile := tmpDir + "/cover.png"
+	if err := os.WriteFile(imgFile, pngBytes, 0o600); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+
+	// Case 1: Personal seller (isFishShop=false) with Quantity=10 must clamp to "1"
+	var personalSeenQty any
+	personalClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Host, "stream-upload.goofish.com") {
+				_, _ = rec.WriteString(`{"success":true,"object":{"url":"https://img.goofish.com/a.png","pix":"800x800"}}`)
+				return rec.Result(), nil
+			}
+			apiName := r.URL.Query().Get("api")
+			_ = r.ParseForm()
+			switch apiName {
+			case CategoryRecommendAPI:
+				_, _ = rec.WriteString(`{"ret":["SUCCESS::ok"],"data":{"categoryPredictResult":{"catId":"50023904","catName":"虚拟商品","channelCatId":"50023904"}}}`)
+			case PersonalPublishAPI:
+				var payload map[string]any
+				_ = json.Unmarshal([]byte(r.FormValue("data")), &payload)
+				personalSeenQty = payload["quantity"]
+				_, _ = rec.WriteString(`{"ret":["SUCCESS::ok"],"data":{"itemId":"9988776655"}}`)
+			default:
+				_, _ = rec.WriteString(`{"ret":["SUCCESS::ok"],"data":{}}`)
+			}
+			return rec.Result(), nil
+		}),
+	}
+	isPersonal := false
+	pubRes := PublishItem(context.Background(), "unb=10001; _m_h5_tk=tok_1", PublishInput{
+		Title:       "测试个人号发品",
+		Description: "测试描述",
+		PriceCNY:    19.9,
+		Quantity:    10,
+		CategoryID:  "50023904",
+		ImagePaths:  []string{imgFile},
+		FishShop:    &isPersonal,
+	}, &MTOPOptions{
+		BaseURL:    "https://mtop.test.local",
+		HTTPClient: personalClient,
+	})
+	if !pubRes.Success || pubRes.ItemID != "9988776655" {
+		t.Fatalf("personal PublishItem failed: %+v", pubRes)
+	}
+	if fmt.Sprint(personalSeenQty) != "1" {
+		t.Fatalf("personal publish quantity = %v, want 1", personalSeenQty)
+	}
+	if pubRes.EffectiveQuantity != 1 || !pubRes.QuantityAdjusted {
+		t.Fatalf("expected EffectiveQuantity=1 & QuantityAdjusted=true, got %+v", pubRes)
+	}
+
+	// Case 2: Backend fish-shop returns MULTI_INVENTORY_ITEM_CAN_NOT_PUBLISH -> automatic retry with quantity=1
+	var backendCalls int
+	var backendQtys []float64
+	fishShopClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Host, "stream-upload.goofish.com") {
+				_, _ = rec.WriteString(`{"success":true,"object":{"url":"https://img.goofish.com/b.png","pix":"800x800"}}`)
+				return rec.Result(), nil
+			}
+			apiName := r.URL.Query().Get("api")
+			_ = r.ParseForm()
+			switch apiName {
+			case CategoryRecommendAPI:
+				_, _ = rec.WriteString(`{"ret":["SUCCESS::ok"],"data":{"categoryPredictResult":{"catId":"50023904","catName":"虚拟商品","channelCatId":"50023904"}}}`)
+			case BackendPublishAPI:
+				backendCalls++
+				var outer map[string]any
+				_ = json.Unmarshal([]byte(r.FormValue("data")), &outer)
+				var inner map[string]any
+				if raw, ok := outer["inputJson"].(string); ok {
+					_ = json.Unmarshal([]byte(raw), &inner)
+				}
+				if q, ok := inner["quantity"].(float64); ok {
+					backendQtys = append(backendQtys, q)
+				}
+				if backendCalls == 1 {
+					_, _ = rec.WriteString(`{"ret":["FAIL_BIZ_ITEM_ERROR_MULTI_INVENTORY_ITEM_CAN_NOT_PUBLISH::亲，您不能发布多库存宝贝哦"],"data":{}}`)
+				} else {
+					_, _ = rec.WriteString(`{"ret":["SUCCESS::ok"],"data":{"itemId":"1122334455"}}`)
+				}
+			default:
+				_, _ = rec.WriteString(`{"ret":["SUCCESS::ok"],"data":{}}`)
+			}
+			return rec.Result(), nil
+		}),
+	}
+	isFish := true
+	pubRes2 := PublishItem(context.Background(), "unb=10002; _m_h5_tk=tok_2", PublishInput{
+		Title:       "测试多库存自动降级",
+		Description: "测试描述",
+		PriceCNY:    29.9,
+		Quantity:    5,
+		CategoryID:  "50023904",
+		ImagePaths:  []string{imgFile},
+		FishShop:    &isFish,
+	}, &MTOPOptions{
+		BaseURL:    "https://mtop.test.local",
+		HTTPClient: fishShopClient,
+	})
+	if !pubRes2.Success || pubRes2.ItemID != "1122334455" {
+		t.Fatalf("fish-shop fallback PublishItem failed: %+v", pubRes2)
+	}
+	if backendCalls != 2 || len(backendQtys) != 2 || backendQtys[0] != 5 || backendQtys[1] != 1 {
+		t.Fatalf("expected 2 backend calls with qtys [5, 1], got calls=%d qtys=%v", backendCalls, backendQtys)
+	}
+	if pubRes2.EffectiveQuantity != 1 || !pubRes2.QuantityAdjusted {
+		t.Fatalf("expected fallback EffectiveQuantity=1 & QuantityAdjusted=true, got %+v", pubRes2)
 	}
 }

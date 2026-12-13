@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -12,7 +13,10 @@ import (
 	"math/rand"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -186,16 +190,23 @@ func GenerateSign(t, token, dataJSON, appKey string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// GenerateMID generates a Goofish LWP message ID.
+var (
+	lwpMIDSeq  atomic.Uint64
+	lwpUUIDSeq atomic.Uint64
+)
+
+// GenerateMID generates a collision-free Goofish LWP message ID safe under high concurrency.
 func GenerateMID() string {
-	r := rand.Intn(1000)
+	seq := lwpMIDSeq.Add(1)
+	prefix := uint64(100000) + (seq % 900000)
 	ts := time.Now().UnixMilli()
-	return fmt.Sprintf("%d%d 0", r, ts)
+	return fmt.Sprintf("%d%d 0", prefix, ts)
 }
 
-// GenerateUUID generates a Goofish LWP UUID.
+// GenerateUUID generates a collision-free Goofish LWP UUID safe under same-millisecond bursts.
 func GenerateUUID() string {
-	return fmt.Sprintf("-%d1", time.Now().UnixMilli())
+	seq := lwpUUIDSeq.Add(1) % 10000
+	return fmt.Sprintf("-%d%04d1", time.Now().UnixMilli(), seq)
 }
 
 // GenerateDeviceID generates a Goofish IM device ID bound to userID.
@@ -325,30 +336,110 @@ func normalizeMsgPackValue(v any) any {
 	}
 }
 
-// UpdateAccountCookiesInDB persists refreshed cookies back to the accounts table.
-func UpdateAccountCookiesInDB(ctx context.Context, store *db.Store, accountID string, cookies string) error {
-	if store == nil || store.DB == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(cookies) == "" {
+var (
+	cookieMu        sync.Mutex
+	acctCookieLocks = make(map[string]*sync.Mutex)
+)
+
+func getAccountCookieLock(key string) *sync.Mutex {
+	cookieMu.Lock()
+	defer cookieMu.Unlock()
+	mu, ok := acctCookieLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		acctCookieLocks[key] = mu
+	}
+	return mu
+}
+
+func filterNonEmptyCookies(updates map[string]string) map[string]string {
+	out := make(map[string]string, len(updates))
+	for k, v := range updates {
+		ck := strings.TrimSpace(k)
+		cv := strings.TrimSpace(v)
+		if ck == "" || cv == "" {
+			continue
+		}
+		out[ck] = cv
+	}
+	return out
+}
+
+func parseNonEmptyCookieUpdates(cookieStr string) map[string]string {
+	parsed, err := ParseCookie(cookieStr)
+	if err != nil || len(parsed) == 0 {
 		return nil
 	}
+	return filterNonEmptyCookies(parsed)
+}
+
+// UpdateAccountCookiesInDB atomically merges non-empty refreshed cookies onto the latest DB
+// cookie string for accountID under a per-account mutex.
+func UpdateAccountCookiesInDB(ctx context.Context, store *db.Store, accountID string, cookies string) error {
+	cleanID := strings.TrimSpace(accountID)
+	if store == nil || store.DB == nil || cleanID == "" || strings.TrimSpace(cookies) == "" {
+		return nil
+	}
+	updates := parseNonEmptyCookieUpdates(cookies)
+	if len(updates) == 0 {
+		return nil
+	}
+
+	// Resolve primary key if present so ByDBID and InDB serialize on the same lock.
+	var dbID int64
+	if err := store.DB.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ? LIMIT 1`, cleanID).Scan(&dbID); err == nil && dbID > 0 {
+		return UpdateAccountCookiesByDBID(ctx, store, dbID, cookies)
+	}
+
+	mu := getAccountCookieLock("acct:" + cleanID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	var dbCookie string
+	if err := store.DB.QueryRowContext(ctx, `SELECT COALESCE(cookie, '') FROM accounts WHERE account_id = ?`, cleanID).Scan(&dbCookie); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	merged := MergeCookieString(dbCookie, updates)
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	_, err := store.DB.ExecContext(ctx, `
 		UPDATE accounts
 		SET cookie = ?, cookie_status = 'valid', last_seen_at = ?, updated_at = ?
 		WHERE account_id = ?
-	`, cookies, nowStr, nowStr, accountID)
+	`, merged, nowStr, nowStr, cleanID)
 	return err
 }
 
-// UpdateAccountCookiesByDBID persists refreshed cookies using the account's primary key ID.
+// UpdateAccountCookiesByDBID atomically merges non-empty refreshed cookies onto the latest DB
+// cookie string for accountDBID under a per-account mutex.
 func UpdateAccountCookiesByDBID(ctx context.Context, store *db.Store, accountDBID int64, cookies string) error {
 	if store == nil || store.DB == nil || accountDBID <= 0 || strings.TrimSpace(cookies) == "" {
 		return nil
 	}
+	updates := parseNonEmptyCookieUpdates(cookies)
+	if len(updates) == 0 {
+		return nil
+	}
+
+	mu := getAccountCookieLock("id:" + strconv.FormatInt(accountDBID, 10))
+	mu.Lock()
+	defer mu.Unlock()
+
+	var dbCookie string
+	if err := store.DB.QueryRowContext(ctx, `SELECT COALESCE(cookie, '') FROM accounts WHERE id = ?`, accountDBID).Scan(&dbCookie); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	merged := MergeCookieString(dbCookie, updates)
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	_, err := store.DB.ExecContext(ctx, `
 		UPDATE accounts
 		SET cookie = ?, cookie_status = 'valid', last_seen_at = ?, updated_at = ?
 		WHERE id = ?
-	`, cookies, nowStr, nowStr, accountDBID)
+	`, merged, nowStr, nowStr, accountDBID)
 	return err
 }

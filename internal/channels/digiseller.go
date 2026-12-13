@@ -73,11 +73,14 @@ func (c *DigisellerClient) Authenticate(ctx context.Context, sellerID int64, api
 	sum := sha256.Sum256([]byte(apiKey + strconv.FormatInt(ts, 10)))
 	sign := hex.EncodeToString(sum[:])
 
-	body, _ := json.Marshal(map[string]any{
+	body, err := json.Marshal(map[string]any{
 		"seller_id": sellerID,
 		"timestamp": ts,
 		"sign":      sign,
 	})
+	if err != nil {
+		return "", fmt.Errorf("marshal digiseller login payload: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL()+"/apilogin", bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -91,7 +94,10 @@ func (c *DigisellerClient) Authenticate(ctx context.Context, sellerID int64, api
 	}
 	defer resp.Body.Close()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if readErr != nil {
+		return "", fmt.Errorf("Digiseller 登录响应读取失败: %w", readErr)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("Digiseller 登录失败 (HTTP %d)", resp.StatusCode)
 	}
@@ -100,7 +106,7 @@ func (c *DigisellerClient) Authenticate(ctx context.Context, sellerID int64, api
 		Desc   string `json:"desc"`
 		Token  string `json:"token"`
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if err := unmarshalWithNumber(raw, &parsed); err != nil {
 		return "", fmt.Errorf("Digiseller 登录响应解析失败: %w", err)
 	}
 	if parsed.Retval != 0 || strings.TrimSpace(parsed.Token) == "" {
@@ -128,7 +134,10 @@ func (c *DigisellerClient) VerifyUniqueCode(ctx context.Context, token, uniqueCo
 	}
 	defer resp.Body.Close()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if readErr != nil {
+		return nil, fmt.Errorf("Digiseller 核销响应读取失败: %w", readErr)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("Digiseller 核销查询失败 (HTTP %d)", resp.StatusCode)
 	}
@@ -207,7 +216,10 @@ func HandleDigisellerRedeem(
 
 	var sellerID int64
 	if rawSID, ok := cfgMap["seller_id"]; ok {
-		sellerID, _ = strconv.ParseInt(anyToIDString(rawSID), 10, 64)
+		parsedSID, sidErr := strconv.ParseInt(anyToIDString(rawSID), 10, 64)
+		if sidErr == nil {
+			sellerID = parsedSID
+		}
 	}
 	if client == nil {
 		client = &DigisellerClient{}

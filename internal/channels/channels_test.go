@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"sync"
@@ -259,5 +260,98 @@ func TestRedeemCodes_AtomicClaim_24hReview_RateLimit(t *testing.T) {
 	_, _ = rlSvc.Redeem(ctx, "XY-XXXX-XXXX-XXXX", "192.0.2.1")
 	if _, err := rlSvc.Redeem(ctx, "XY-XXXX-XXXX-XXXX", "192.0.2.1"); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("expected ErrRateLimited on 3rd attempt, got %v", err)
+	}
+}
+
+func TestConcurrentWebhookReplay_AtomicEnsureIdempotentOrderOnWAL(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "wal_channels.db")
+	store, err := db.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("db.Open WAL: %v", err)
+	}
+	defer store.Close()
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	res, err := store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, delivery_template, active, created_at, updated_at)
+		VALUES ('SKU-WAL', 'WAL Atomic License', 29.9, 'stock', 'KEY:{content}', 1, ?, ?)
+	`, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert product: %v", err)
+	}
+	prodID, _ := res.LastInsertId()
+	for i := 1; i <= 10; i++ {
+		if _, err := store.DB.ExecContext(ctx, `
+			INSERT INTO inventory_items (product_id, content, content_hash, status, created_at)
+			VALUES (?, ?, ?, 'available', ?)
+		`, prodID, "WAL-CARD-"+strconv.Itoa(i), "wh-"+strconv.Itoa(i), nowStr); err != nil {
+			t.Fatalf("seed stock: %v", err)
+		}
+	}
+
+	secret := "wal-replay-secret"
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO channel_configs (code, name, kind, enabled, secret, config_json, created_at, updated_at)
+		VALUES ('sellauth', 'SellAuth WAL', 'sellauth', 1, ?, '{"product_map":{"var-wal":"SKU-WAL"}}', ?, ?)
+	`, secret, nowStr, nowStr); err != nil {
+		t.Fatalf("insert channel_config: %v", err)
+	}
+
+	fulfillSvc := fulfillment.NewService(store)
+	body := []byte(`{"invoice_id":"5127635378241018940","product_id":1,"variant_id":"var-wal","email":"race@example.com","amount":29.9,"currency":"CNY"}`)
+	hdrs := http.Header{"X-Sellauth-Signature": []string{signHMAC(body, secret)}}
+
+	const replays = 40
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, replays)
+	contents := make(chan string, replays)
+	var createdCount atomic.Int32
+	var reusedCount atomic.Int32
+
+	for i := 0; i < replays; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			out, hErr := HandleSellAuthWebhook(ctx, store, fulfillSvc, "sellauth", hdrs, body)
+			if hErr != nil {
+				errs <- hErr
+				return
+			}
+			if out.Idempotent {
+				reusedCount.Add(1)
+			} else {
+				createdCount.Add(1)
+			}
+			contents <- out.DeliveredContent
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	close(contents)
+
+	for e := range errs {
+		t.Fatalf("concurrent webhook replay failed on WAL store: %v", e)
+	}
+	if createdCount.Load() != 1 || reusedCount.Load() != replays-1 {
+		t.Fatalf("expected exactly 1 primary creation and %d idempotent reuses, got created=%d reused=%d",
+			replays-1, createdCount.Load(), reusedCount.Load())
+	}
+
+	var expectedContent string
+	for c := range contents {
+		if expectedContent == "" {
+			expectedContent = c
+		} else if c != expectedContent {
+			t.Fatalf("divergent delivered content across replays: %q vs %q", expectedContent, c)
+		}
+	}
+
+	var consumed int
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_items WHERE consumed_at IS NOT NULL`).Scan(&consumed); err != nil || consumed != 1 {
+		t.Fatalf("expected exactly 1 consumed card across %d concurrent webhook replays, got %d (err=%v)", replays, consumed, err)
 	}
 }

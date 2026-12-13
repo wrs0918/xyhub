@@ -39,6 +39,40 @@ func (a *GenericHTTPAdapter) section(name string) map[string]any {
 	return map[string]any{}
 }
 
+// DeliveryProfile returns a non-secret summary of how this supplier executes orders & extracts deliverables.
+func (a *GenericHTTPAdapter) DeliveryProfile() map[string]any {
+	orderSec := a.section("order")
+	orderPath := strings.TrimSpace(ContentToText(orderSec["path"]))
+	orderMethod := strings.ToUpper(strings.TrimSpace(ContentToText(orderSec["method"])))
+	if orderMethod == "" && orderPath != "" {
+		orderMethod = "POST"
+	}
+	authType := strings.ToLower(strings.TrimSpace(ContentToText(a.section("auth")["type"])))
+	if authType == "" {
+		authType = "header"
+	}
+	idemHeader := "Idempotency-Key"
+	if v, exists := orderSec["idempotency_header"]; exists {
+		idemHeader = strings.TrimSpace(ContentToText(v))
+	}
+	caps := a.Capabilities()
+	return map[string]any{
+		"has_order_api":         orderPath != "",
+		"order_method":          orderMethod,
+		"order_path":            orderPath,
+		"content_path":          strings.TrimSpace(ContentToText(orderSec["content_path"])),
+		"content_multi_path":    strings.TrimSpace(ContentToText(orderSec["content_multi_path"])),
+		"order_id_path":         strings.TrimSpace(ContentToText(orderSec["order_id_path"])),
+		"idempotency_header":    idemHeader,
+		"supports_price_lookup": caps.PriceLookup,
+		"supports_order_lookup": caps.OrderLookup,
+		"supports_balance":      caps.Balance,
+		"currency":              a.currency(),
+		"fx":                    a.fx(),
+		"auth_type":             authType,
+	}
+}
+
 func (a *GenericHTTPAdapter) Capabilities() types.SupplierCapabilities {
 	return types.SupplierCapabilities{
 		Balance:     strings.TrimSpace(ContentToText(a.section("balance")["path"])) != "",
@@ -162,16 +196,26 @@ func (a *GenericHTTPAdapter) call(
 	}
 
 	pathVars := make(map[string]any, len(vars))
+	queryVars := make(map[string]any, len(vars))
 	for k, v := range vars {
 		pathVars[k] = v
+		queryVars[k] = v
 	}
 	for _, k := range []string{"upstream_sku", "upstream_order_id"} {
-		if v, exists := pathVars[k]; exists {
-			pathVars[k] = url.PathEscape(fmt.Sprint(v))
+		if v, exists := vars[k]; exists {
+			s := fmt.Sprint(v)
+			pathVars[k] = url.PathEscape(s)
+			queryVars[k] = url.QueryEscape(s)
 		}
 	}
 
-	renderedPath := RenderStr(ContentToText(sec["path"]), pathVars)
+	rawPath := ContentToText(sec["path"])
+	var renderedPath string
+	if idx := strings.IndexByte(rawPath, '?'); idx >= 0 {
+		renderedPath = RenderStr(rawPath[:idx], pathVars) + "?" + RenderStr(rawPath[idx+1:], queryVars)
+	} else {
+		renderedPath = RenderStr(rawPath, pathVars)
+	}
 	targetURL, err := a.buildURL(renderedPath)
 	if err != nil {
 		return nil, err
@@ -336,33 +380,218 @@ func (a *GenericHTTPAdapter) mapProduct(item any, fieldsCfg map[string]any, skuH
 			}
 		}
 	}
-	delTypeField := f["delivery_type"]
-	if delTypeField == "" {
-		delTypeField = "delivery_type"
+	delType := ""
+	if delTypeField := f["delivery_type"]; delTypeField != "" {
+		delType = ContentToText(DotGet(item, delTypeField))
+	} else {
+		for _, cand := range []string{
+			"delivery_type", "deliveryType", "delivery.type", "fulfillment_type", "fulfillmentType",
+			"delivery_method", "deliveryMethod", "delivery_mode", "deliveryMode",
+			"product_type", "productType", "type",
+		} {
+			if v := ContentToText(DotGet(item, cand)); v != "" {
+				delType = v
+				break
+			}
+		}
 	}
+
+	firstText := func(fieldKey string, cands ...string) string {
+		if fp := f[fieldKey]; fp != "" {
+			if v := ContentToText(DotGet(item, fp)); v != "" {
+				return v
+			}
+		}
+		for _, cand := range cands {
+			if v := ContentToText(DotGet(item, cand)); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+
+	description := firstText("description",
+		"description", "shortDescription", "short_description", "desc", "summary", "details", "productDescription", "info",
+	)
+	deliveryInstructions := firstText("delivery_instructions",
+		"delivery_instructions", "deliveryInstructions", "instructions", "activation_guide", "activationGuide",
+		"activationPrompt", "activation_prompt",
+		"redeem_instructions", "redeemInstructions", "guide", "usage", "howToUse", "how_to_use",
+		"delivery_note", "deliveryNote", "notes", "note",
+	)
+	category := firstText("category", "category", "categoryName", "category_name", "group", "brand")
+	duration := firstText("duration", "duration", "validity", "period", "planDuration", "plan_duration")
+	region := firstText("region", "region", "country", "area", "zone")
+	warranty := firstText("warranty", "warranty", "guarantee", "afterSale", "after_sale", "warranty_info", "warrantyInfo")
+
+	var autoDelivery *bool
+	if adField := f["auto_delivery"]; adField != "" {
+		if v := DotGet(item, adField); v != nil {
+			autoDelivery = boolPtr(boolFromAny(v))
+		}
+	} else {
+		for _, cand := range []string{"auto_delivery", "autoDelivery", "instant_delivery", "instantDelivery", "isAutoDelivery", "instant"} {
+			if v := DotGet(item, cand); v != nil {
+				autoDelivery = boolPtr(boolFromAny(v))
+				break
+			}
+		}
+		if autoDelivery == nil {
+			reqSupAct := boolFromAny(DotGet(item, "requiresSupplierActivation")) || boolFromAny(DotGet(item, "requires_supplier_activation"))
+			if reqSupAct || reqEmail {
+				autoDelivery = boolPtr(false)
+			} else if strings.EqualFold(delType, "instant") || strings.EqualFold(delType, "auto") {
+				autoDelivery = boolPtr(true)
+			}
+		}
+	}
+
+	var requiredParams []string
+	var reqParamRaw any
+	if rpField := f["required_params"]; rpField != "" {
+		reqParamRaw = DotGet(item, rpField)
+	} else {
+		for _, cand := range []string{"required_params", "requiredParams", "required_fields", "requiredFields", "customFields", "custom_fields", "inputs", "params"} {
+			if v := DotGet(item, cand); v != nil {
+				reqParamRaw = v
+				break
+			}
+		}
+	}
+	if arr, ok := reqParamRaw.([]any); ok {
+		for _, el := range arr {
+			switch x := el.(type) {
+			case string:
+				if s := strings.TrimSpace(x); s != "" {
+					requiredParams = append(requiredParams, s)
+				}
+			case map[string]any:
+				label := ContentToText(firstDotVal(x, "label", "name", "key", "field", "title"))
+				if label != "" {
+					requiredParams = append(requiredParams, label)
+				}
+			}
+		}
+	}
+
 	var imgURL string
 	if imgField := f["image_url"]; imgField != "" {
 		imgURL = ContentToText(DotGet(item, imgField))
 	} else {
-		for _, cand := range []string{"image_url", "imageUrl"} {
+		for _, cand := range []string{"image_url", "imageUrl", "image", "thumbnail", "icon"} {
 			if v := ContentToText(DotGet(item, cand)); v != "" {
 				imgURL = v
 				break
 			}
 		}
 	}
+
+	rawMap := sanitizeRawProductMap(item, a.ctx.Secrets())
+
 	return types.UpstreamProduct{
-		SKU:           sku,
-		Name:          ContentToText(DotGet(item, f["name"])),
-		Price:         pricePtr,
-		Currency:      a.currency(),
-		PriceCNY:      a.toCNY(pricePtr),
-		Stock:         stock,
-		InStock:       inStock,
-		RequiresEmail: reqEmail,
-		DeliveryType:  ContentToText(DotGet(item, delTypeField)),
-		ImageURL:      imgURL,
+		SKU:                  sku,
+		Name:                 ContentToText(DotGet(item, f["name"])),
+		Price:                pricePtr,
+		Currency:             a.currency(),
+		PriceCNY:             a.toCNY(pricePtr),
+		Stock:                stock,
+		InStock:              inStock,
+		RequiresEmail:        reqEmail,
+		DeliveryType:         delType,
+		ImageURL:             imgURL,
+		Description:          description,
+		DeliveryInstructions: deliveryInstructions,
+		Category:             category,
+		Duration:             duration,
+		Region:               region,
+		Warranty:             warranty,
+		RequiredParams:       requiredParams,
+		AutoDelivery:         autoDelivery,
+		Raw:                  rawMap,
 	}
+}
+
+func isSecretLikeKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	return strings.Contains(lk, "secret") ||
+		strings.Contains(lk, "password") ||
+		strings.Contains(lk, "passwd") ||
+		strings.Contains(lk, "token") ||
+		strings.Contains(lk, "api_key") ||
+		strings.Contains(lk, "apikey") ||
+		strings.Contains(lk, "authorization") ||
+		strings.Contains(lk, "cookie")
+}
+
+func sanitizeRawValue(v any, secrets []string, depth int) (any, bool) {
+	if v == nil || depth > 6 {
+		return nil, false
+	}
+	switch x := v.(type) {
+	case string:
+		redacted := security.Redact(strings.TrimSpace(x), secrets...)
+		runes := []rune(redacted)
+		if len(runes) > 1500 {
+			redacted = string(runes[:1500]) + "…"
+		}
+		return redacted, true
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if isSecretLikeKey(k) {
+				continue
+			}
+			if sv, ok := sanitizeRawValue(val, secrets, depth+1); ok {
+				out[k] = sv
+			}
+		}
+		if len(out) == 0 {
+			return nil, false
+		}
+		if len(ContentToText(out)) > 4096 {
+			return nil, false
+		}
+		return out, true
+	case []any:
+		out := make([]any, 0, len(x))
+		for i, el := range x {
+			if i >= 50 {
+				break
+			}
+			if sv, ok := sanitizeRawValue(el, secrets, depth+1); ok {
+				out = append(out, sv)
+			}
+		}
+		if len(out) == 0 {
+			return nil, false
+		}
+		if len(ContentToText(out)) > 4096 {
+			return nil, false
+		}
+		return out, true
+	default:
+		return x, true
+	}
+}
+
+func sanitizeRawProductMap(item any, secrets []string) map[string]any {
+	src, ok := item.(map[string]any)
+	if !ok || len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		if isSecretLikeKey(k) {
+			continue
+		}
+		if sv, ok := sanitizeRawValue(v, secrets, 1); ok {
+			out[k] = sv
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (a *GenericHTTPAdapter) GetProduct(ctx context.Context, sku string) (*types.UpstreamProduct, error) {
@@ -392,7 +621,26 @@ func (a *GenericHTTPAdapter) GetProduct(ctx context.Context, sku string) (*types
 		}
 	}
 	fields, _ := sec["fields"].(map[string]any)
-	prod := a.mapProduct(res.Data, fields, sku)
+	payload := res.Data
+	if itemPath := strings.TrimSpace(ContentToText(sec["item_path"])); itemPath != "" {
+		if sub := DotGet(res.Data, itemPath); sub != nil {
+			payload = sub
+		}
+	}
+	prod := a.mapProduct(payload, fields, sku)
+	if (prod.Price == nil || *prod.Price < 0) && len(fields) == 0 {
+		if top, ok := res.Data.(map[string]any); ok {
+			for _, wrapKey := range []string{"product", "data", "item"} {
+				if sub, ok := top[wrapKey].(map[string]any); ok {
+					cand := a.mapProduct(sub, fields, sku)
+					if cand.Price != nil && *cand.Price >= 0 {
+						prod = cand
+						break
+					}
+				}
+			}
+		}
+	}
 	if prod.Price == nil || *prod.Price < 0 {
 		return nil, &types.SupplierError{Code: "price_invalid", Message: "上游返回价格缺失或异常"}
 	}

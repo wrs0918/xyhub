@@ -51,12 +51,32 @@ func (p *PreflightResult) block(reason, msg string) *PreflightResult {
 
 // MakeIdempotencyKey derives a deterministic upstream idempotency key (<=100 chars) from orderNo.
 func MakeIdempotencyKey(orderNo string) string {
-	key := "xy-" + orderNo
+	key := "xy-" + strings.TrimSpace(orderNo)
 	if len(key) <= 100 {
 		return key
 	}
-	sum := sha256.Sum256([]byte(orderNo))
+	sum := sha256.Sum256([]byte(strings.TrimSpace(orderNo)))
 	return "xy-" + hex.EncodeToString(sum[:])[:48]
+}
+
+// MakeSlotIdempotencyKey derives a deterministic upstream per-slot idempotency key
+// (`xy-{order_no}-{sku_key}-{slot}`, <=100 chars) across composite (order_no, sku_key, slot_index).
+func MakeSlotIdempotencyKey(orderNo, skuKey string, slot int) string {
+	cleanOrder := strings.TrimSpace(orderNo)
+	cleanSKU := strings.TrimSpace(skuKey)
+	if cleanSKU == "" {
+		cleanSKU = "default"
+	}
+	if slot < 1 {
+		slot = 1
+	}
+	suffix := fmt.Sprintf("-%d", slot)
+	key := fmt.Sprintf("xy-%s-%s%s", cleanOrder, cleanSKU, suffix)
+	if len(key) <= 100 {
+		return key
+	}
+	sum := sha256.Sum256([]byte(cleanOrder + "::" + cleanSKU))
+	return "xy-" + hex.EncodeToString(sum[:])[:40] + suffix
 }
 
 // Preflight executes Fail-Closed pre-order checks: live product probe, stock check,
@@ -82,8 +102,7 @@ func Preflight(
 
 	up, err := adapter.GetProduct(ctx, sku)
 	if err != nil {
-		var se *types.SupplierError
-		if errors.As(err, &se) {
+		if se, ok := errors.AsType[*types.SupplierError](err); ok && se != nil {
 			pf.StatusCode = se.StatusCode
 			switch se.Code {
 			case "unsupported":
@@ -188,6 +207,7 @@ type PurchaseOrderInput struct {
 	AccountID               string
 	AmountCNY               float64
 	Quantity                int
+	IdempotencyKey          string
 	ExistingUpstreamOrderID string
 }
 
@@ -250,10 +270,14 @@ func PurchaseForOrder(
 		return nil, &types.SupplierError{Code: code, StatusCode: pf.StatusCode, Message: pf.Error}
 	}
 
+	idemKey := strings.TrimSpace(in.IdempotencyKey)
+	if idemKey == "" {
+		idemKey = MakeIdempotencyKey(in.OrderNo)
+	}
 	res, err := adapter.Purchase(ctx, types.PurchaseRequest{
 		SKU:            strings.TrimSpace(product.UpstreamSKU),
 		Quantity:       qty,
-		IdempotencyKey: MakeIdempotencyKey(in.OrderNo),
+		IdempotencyKey: idemKey,
 		OrderCtx: map[string]any{
 			"order_no":   in.OrderNo,
 			"buyer_id":   in.BuyerID,
@@ -306,8 +330,58 @@ type DryRunResult struct {
 	Balance       *types.BalanceResult   `json:"balance,omitempty"`
 	Blocked       bool                   `json:"blocked"`
 	BlockedReason string                 `json:"blocked_reason,omitempty"`
+	SampleContent string                 `json:"sample_content,omitempty"`
 	Warnings      []string               `json:"warnings,omitempty"`
 	Error         string                 `json:"error,omitempty"`
+}
+
+// RenderDryRunPreview renders a buyer-facing dry-run sample message, expanding all
+// supported delivery template placeholders ({{content}}, {content}, {{codes}}, {codes},
+// {{code}}, {code}, {{buyer_nick}}, {buyer_nick}, {{order_no}}, {order_no}, {{quantity}}, etc.).
+func RenderDryRunPreview(tmpl, sampleVal string) string {
+	return renderDryRunPreviewForProduct(tmpl, sampleVal, nil, 0)
+}
+
+func renderDryRunPreviewForProduct(tmpl, sampleVal string, product *db.Product, amountCNY float64) string {
+	t := strings.TrimSpace(tmpl)
+	if t == "" {
+		return sampleVal
+	}
+	contentReplacer := strings.NewReplacer(
+		"{{content}}", sampleVal,
+		"{content}", sampleVal,
+		"{{codes}}", sampleVal,
+		"{codes}", sampleVal,
+		"{{code}}", sampleVal,
+		"{code}", sampleVal,
+		"{{delivered}}", sampleVal,
+		"{delivered}", sampleVal,
+		"{{card}}", sampleVal,
+		"{card}", sampleVal,
+	)
+	withContent := contentReplacer.Replace(t)
+	prodName := "示例自动发货规则"
+	skuCode := "DEMO-SKU"
+	if product != nil {
+		if strings.TrimSpace(product.Name) != "" {
+			prodName = strings.TrimSpace(product.Name)
+		}
+		if strings.TrimSpace(product.SKUCode) != "" {
+			skuCode = strings.TrimSpace(product.SKUCode)
+		}
+	}
+	return db.RenderOrderPlaceholders(withContent, db.OrderTemplateVars{
+		OrderNo:     "DRYRUN-ORDER-001",
+		BuyerID:     "buyer_001",
+		BuyerNick:   "闲鱼买家",
+		ItemID:      "item_001",
+		ItemTitle:   prodName,
+		AmountCNY:   amountCNY,
+		Quantity:    1,
+		ProductName: prodName,
+		SKUCode:     skuCode,
+		SKUSpec:     "默认规格",
+	})
 }
 
 // DryRunDelivery performs a zero-spend read-only preview of supplier-mode delivery.
@@ -367,6 +441,9 @@ func DryRunDelivery(
 	out.OK = pf.OK
 	if pf.OK {
 		out.Message = "试运行通过：上游价格/库存正常，毛利达标（本次未下单、未扣款）"
+		if product != nil {
+			out.SampleContent = renderDryRunPreviewForProduct(product.DeliveryTemplate, "[模拟上游返回的卡密/账号凭证]", product, amountCNY)
+		}
 	} else {
 		out.Message = fmt.Sprintf("试运行未通过：%s（未扣款）", pf.Error)
 	}

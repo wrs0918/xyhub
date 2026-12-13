@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"regexp"
@@ -38,6 +39,7 @@ type AICSConfig struct {
 	APIKey               string       `json:"-"`
 	APIKeySet            bool         `json:"ai_api_key_set"`
 	Model                string       `json:"ai_model"`
+	ProxyURL             string       `json:"ai_proxy_url"`
 	SystemPrompt         string       `json:"ai_cs_system_prompt"`
 	DefaultSystemPrompt  string       `json:"default_system_prompt"`
 	MaxDiscountPct       float64      `json:"ai_cs_max_discount_pct"`
@@ -52,6 +54,7 @@ func (c AICSConfig) ToAIConfig() AIConfig {
 		BaseURL:    c.BaseURL,
 		APIKey:     c.APIKey,
 		Model:      c.Model,
+		ProxyURL:   c.ProxyURL,
 		HTTPClient: c.HTTPClient,
 	}
 }
@@ -64,6 +67,7 @@ type AICSConfigPatch struct {
 	APIKey               *string  `json:"ai_api_key"`
 	ClearAPIKey          bool     `json:"clear_ai_api_key"`
 	Model                *string  `json:"ai_model"`
+	ProxyURL             *string  `json:"ai_proxy_url"`
 	SystemPrompt         *string  `json:"ai_cs_system_prompt"`
 	MaxDiscountPct       *float64 `json:"ai_cs_max_discount_pct"`
 	TakeoverPauseMinutes *int     `json:"ai_cs_takeover_pause_minutes"`
@@ -78,6 +82,7 @@ func LoadAICSConfig(ctx context.Context, store *db.Store, fallback AIConfig) AIC
 		BaseURL:              strings.TrimSpace(fallback.BaseURL),
 		APIKey:               strings.TrimSpace(fallback.APIKey),
 		Model:                strings.TrimSpace(fallback.Model),
+		ProxyURL:             strings.TrimSpace(fallback.ProxyURL),
 		SystemPrompt:         db.DefaultAICSSystemPrompt,
 		DefaultSystemPrompt:  db.DefaultAICSSystemPrompt,
 		MaxDiscountPct:       0,
@@ -99,11 +104,14 @@ func LoadAICSConfig(ctx context.Context, store *db.Store, fallback AIConfig) AIC
 	if v, found, _ := store.GetSetting(ctx, "ai_base_url", ""); found && strings.TrimSpace(v) != "" {
 		cfg.BaseURL = strings.TrimSpace(v)
 	}
-	if v, found, _ := store.GetSetting(ctx, "ai_api_key", ""); found && strings.TrimSpace(v) != "" {
+	if v, found, _ := store.GetSetting(ctx, "ai_api_key", ""); found {
 		cfg.APIKey = strings.TrimSpace(v)
 	}
 	if v, found, _ := store.GetSetting(ctx, "ai_model", ""); found && strings.TrimSpace(v) != "" {
 		cfg.Model = strings.TrimSpace(v)
+	}
+	if v, found, _ := store.GetSetting(ctx, "ai_proxy_url", ""); found {
+		cfg.ProxyURL = strings.TrimSpace(v)
 	}
 	if v, found, _ := store.GetSetting(ctx, "ai_cs_system_prompt", ""); found && strings.TrimSpace(v) != "" {
 		cfg.SystemPrompt = strings.TrimSpace(v)
@@ -164,6 +172,11 @@ func SaveAICSConfig(ctx context.Context, store *db.Store, patch AICSConfigPatch)
 	}
 	if patch.Model != nil {
 		if err := store.SetSetting(ctx, "ai_model", strings.TrimSpace(*patch.Model)); err != nil {
+			return err
+		}
+	}
+	if patch.ProxyURL != nil {
+		if err := store.SetSetting(ctx, "ai_proxy_url", strings.TrimSpace(*patch.ProxyURL)); err != nil {
 			return err
 		}
 	}
@@ -1532,13 +1545,17 @@ func countAvailableStockSafe(ctx context.Context, store *db.Store, productID int
 	var avail int
 	err := store.Reader().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM inventory_items
-		WHERE product_id = ? AND consumed_at IS NULL
+		WHERE product_id = ?
+		  AND COALESCE(NULLIF(TRIM(status), ''), 'available') = 'available'
+		  AND consumed_at IS NULL
 		  AND (expires_at IS NULL OR TRIM(expires_at) = '' OR julianday(expires_at) > julianday(?))
 	`, productID, nowStr).Scan(&avail)
 	if err != nil {
-		_ = store.Reader().QueryRowContext(ctx, `
+		if fErr := store.Reader().QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM inventory_items WHERE product_id = ? AND consumed_at IS NULL
-		`, productID).Scan(&avail)
+		`, productID).Scan(&avail); fErr != nil {
+			return 0
+		}
 	}
 	return avail
 }
@@ -1909,7 +1926,7 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 		replyExtID = "autoreply-" + GenerateUUID()
 	}
 	if store != nil && store.DB != nil {
-		_, _ = UpsertChatMessage(ctx, store, req.AccountDBID, NormalizedMessage{
+		if _, mErr := UpsertChatMessage(ctx, store, req.AccountDBID, NormalizedMessage{
 			ExternalID: replyExtID,
 			SessionID:  cid,
 			SenderID:   req.MyUID,
@@ -1918,9 +1935,12 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 			Direction:  "out",
 			Content:    replyText,
 			Type:       "text",
+			Payload:    map[string]any{"peer_read": false},
 			CreatedAt:  &replyAt,
-		}, "auto")
-		_ = UpsertChatConversation(ctx, store, req.AccountDBID, NormalizedSession{
+		}, "auto"); mErr != nil {
+			slog.Warn("persist auto-reply chat message failed", "account_id", req.AccountDBID, "conversation_id", cid, "err", mErr)
+		}
+		if cErr := UpsertChatConversation(ctx, store, req.AccountDBID, NormalizedSession{
 			ConversationID:       cid,
 			PeerID:               req.PeerID,
 			ItemID:               req.ItemID,
@@ -1928,7 +1948,9 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 			LastMessageAt:        &replyAt,
 			LastMessageDirection: "out",
 			Unread:               0,
-		})
+		}); cErr != nil {
+			slog.Warn("persist auto-reply chat conversation failed", "account_id", req.AccountDBID, "conversation_id", cid, "err", cErr)
+		}
 	}
 
 	return AutoReplyOutcome{

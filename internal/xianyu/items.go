@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -1020,22 +1021,37 @@ func EditOnlineItem(ctx context.Context, cookie, itemID string, params *ItemEdit
 		return &ItemMutationResult{Success: false, Message: err.Error()}
 	}
 
-	var editRes *MTOPResult
-	if detail.IsFishShop {
-		rawJSON, _ := marshalCompactJSON(payload)
-		bo := *callOpts
-		bo.Version = "1.0"
-		bo.Origin = SellerOrigin
-		bo.Referer = SellerReferer
-		bo.ExtraParams = sellerExtraParams
-		bo.ExtraHeaders = sellerExtraHeaders
-		editRes = MTOPCall(ctx, currentCookie, BackendEditAPI, map[string]any{"inputJson": string(rawJSON)}, &bo)
-	} else {
+	doEditCall := func() *MTOPResult {
+		if detail.IsFishShop {
+			rawJSON, _ := marshalCompactJSON(payload)
+			bo := *callOpts
+			bo.Version = "1.0"
+			bo.Origin = SellerOrigin
+			bo.Referer = SellerReferer
+			bo.ExtraParams = sellerExtraParams
+			bo.ExtraHeaders = sellerExtraHeaders
+			return MTOPCall(ctx, currentCookie, BackendEditAPI, map[string]any{"inputJson": string(rawJSON)}, &bo)
+		}
 		po := *callOpts
 		po.Version = "1.0"
 		po.Origin = WebOrigin
 		po.Referer = WebPublishRef
-		editRes = MTOPCall(ctx, currentCookie, PersonalEditAPI, payload, &po)
+		return MTOPCall(ctx, currentCookie, PersonalEditAPI, payload, &po)
+	}
+
+	editRes := doEditCall()
+	if !editRes.Success && (strings.Contains(editRes.Error, "MULTI_INVENTORY_ITEM_CAN_NOT_PUBLISH") || strings.Contains(editRes.Error, "不能发布多库存")) {
+		if detail.IsFishShop {
+			payload["quantity"] = 1
+		} else {
+			payload["quantity"] = "1"
+		}
+		suffix := "0000"
+		if len(accountID) >= 4 {
+			suffix = accountID[len(accountID)-4:]
+		}
+		payload["uniqueCode"] = fmt.Sprintf("%d%s", time.Now().UnixMilli(), suffix)
+		editRes = doEditCall()
 	}
 
 	if editRes.Success {
@@ -1186,9 +1202,9 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 		return nil, fmt.Errorf("database store is nil")
 	}
 	var acctCookie, acctID, nickname string
-	err := store.DB.QueryRowContext(ctx, `SELECT cookie, account_id, nickname FROM accounts WHERE id = ?`, accountDBID).
+	err := store.Reader().QueryRowContext(ctx, `SELECT cookie, account_id, nickname FROM accounts WHERE id = ?`, accountDBID).
 		Scan(&acctCookie, &acctID, &nickname)
-	if err == sql.ErrNoRows || strings.TrimSpace(acctCookie) == "" {
+	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(acctCookie) == "" {
 		return nil, fmt.Errorf("闲鱼账号不存在或未配置 Cookie")
 	}
 	if err != nil {
@@ -1249,7 +1265,7 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 			FROM platform_items WHERE account_id = ? AND item_id = ?
 		`, accountDBID, iid).Scan(&existingID, &existingProdID, &existingTitle, &existingDesc, &existingPrice, &existingCat, &existingImgs, &existingVid, &existingWant, &existingView)
 
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			matchedPID := MatchProductIDForItem(ctx, store, accountDBID, iid, entry.Title)
 			_, err = store.DB.ExecContext(ctx, `
 				INSERT INTO platform_items
@@ -1408,6 +1424,9 @@ func buildMergedEditPayload(
 	}
 	if targetQty < 0 {
 		targetQty = 0
+	}
+	if !isFishShop && targetQty > 1 {
+		targetQty = 1
 	}
 
 	// Preserve images or upload new ones

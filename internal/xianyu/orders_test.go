@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/wrs0918/xyhub/internal/db"
@@ -339,5 +341,249 @@ func TestSyncAccountSellerOrders_HydratesFromChatConversationsAndMarksHistory(t 
 	}
 	if !isHist || src != "history" || convID != "conv-c2c-1" || status != "paid" {
 		t.Fatalf("unexpected hydrated order row: is_history=%v source=%q conv=%q status=%q", isHist, src, convID, status)
+	}
+}
+
+func TestConfirmVirtualShipment_AlreadyConsignAndStatusMismatchDetailCheck(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: ALREADY_CONSIGN error marker -> immediate idempotent success
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ret":  []string{"FAIL_BIZ_ALREADY_CONSIGN::该订单已经发货，请勿重复操作"},
+			"data": map[string]any{},
+		})
+	}))
+	defer srv1.Close()
+
+	res1 := ConfirmVirtualShipment(ctx, "unb=10001; _m_h5_tk=abc_1", "3316615754123013501", &MTOPOptions{
+		BaseURL:    srv1.URL,
+		HTTPClient: srv1.Client(),
+	})
+	if !res1.Success {
+		t.Fatalf("expected idempotent success for ALREADY_CONSIGN, got %+v", res1)
+	}
+
+	// Case 2: TRADE_STATUS_NOT_MATCH where order.detail confirms "卖家已发货" -> idempotent success
+	detailStatus := "卖家已发货"
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("api") {
+		case ConsignDummyAPI, MerchantConsignDummyAPI:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret":  []string{"TRADE_STATUS_NOT_MATCH::当前订单状态不支持发货"},
+				"data": map[string]any{},
+			})
+		case OrderDetailAPI:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ret": []string{"SUCCESS::ok"},
+				"data": map[string]any{
+					"commonData": map[string]any{
+						"orderId":     "3316615754123013502",
+						"orderStatus": detailStatus,
+						"seller":      true,
+					},
+				},
+			})
+		}
+	}))
+	defer srv2.Close()
+
+	res2 := ConfirmVirtualShipment(ctx, "unb=10001; _m_h5_tk=abc_1", "3316615754123013502", &MTOPOptions{
+		BaseURL:    srv2.URL,
+		HTTPClient: srv2.Client(),
+	})
+	if !res2.Success {
+		t.Fatalf("expected TRADE_STATUS_NOT_MATCH with shipped detail to succeed idempotently, got %+v", res2)
+	}
+
+	// Case 3: TRADE_STATUS_NOT_MATCH where order.detail shows "退款成功" -> MUST fail (not false-positive!)
+	detailStatus = "退款成功"
+	res3 := ConfirmVirtualShipment(ctx, "unb=10001; _m_h5_tk=abc_1", "3316615754123013502", &MTOPOptions{
+		BaseURL:    srv2.URL,
+		HTTPClient: srv2.Client(),
+	})
+	if res3.Success {
+		t.Fatalf("expected TRADE_STATUS_NOT_MATCH with refunded detail to return Success=false, got %+v", res3)
+	}
+}
+
+func TestSharedMTOPTransport_PooledConfig(t *testing.T) {
+	tr := SharedHTTPTransport()
+	if tr == nil {
+		t.Fatalf("SharedHTTPTransport returned nil")
+	}
+	if tr.MaxIdleConns < 128 || tr.MaxIdleConnsPerHost < 32 {
+		t.Fatalf("unexpected pool sizing: MaxIdleConns=%d MaxIdleConnsPerHost=%d", tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	}
+	if defaultMTOPHTTPClient == nil || defaultMTOPHTTPClient.Transport != tr {
+		t.Fatalf("defaultMTOPHTTPClient does not use SharedHTTPTransport")
+	}
+}
+
+func TestUpsertSyncedOrder_ConcurrentContentionAndTerminalStockGuard(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "concurrent_upsert.db")
+	store, err := db.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	accID := insertTestAccount(t, store, "20088", "unb=20088; _m_h5_tk=abc_1")
+	orderNo := "5127635378241018940"
+
+	// 1. 60 concurrent goroutines colliding on the exact same new paid order_no across WS + Poll + SyncTouch + SyncOrders.
+	const workers = 60
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	ids := make(chan int64, workers)
+
+	sources := []string{"ws", "poll", "live", "sync"}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			ord, shouldAuto, uErr := UpsertSyncedOrder(ctx, store, accID, OrderNode{
+				OrderNo:        orderNo,
+				ItemID:         "item-race-1",
+				ItemTitle:      "并发防撞车月卡",
+				BuyerID:        "buyer-race-1",
+				BuyerNick:      "买家小王",
+				ConversationID: "conv-race-1",
+				AmountCNY:      39.9,
+				Quantity:       1,
+				StatusText:     "等待卖家发货",
+				CanShip:        true,
+				IsSeller:       true,
+			}, sources[idx%len(sources)], false)
+			if uErr != nil {
+				errs <- uErr
+				return
+			}
+			if ord == nil || ord.ID <= 0 || !shouldAuto {
+				errs <- context.Canceled
+				return
+			}
+			ids <- ord.ID
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	close(ids)
+
+	for e := range errs {
+		t.Fatalf("concurrent UpsertSyncedOrder failed (must have ZERO UNIQUE constraint failures): %v", e)
+	}
+
+	var firstID int64
+	for id := range ids {
+		if firstID == 0 {
+			firstID = id
+		} else if id != firstID {
+			t.Fatalf("expected all concurrent upserts to resolve to same order.ID=%d, got %d", firstID, id)
+		}
+	}
+
+	var rowCount int
+	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM orders WHERE order_no = ?`, orderNo).Scan(&rowCount); err != nil || rowCount != 1 {
+		t.Fatalf("expected 1 order row, got count=%d err=%v", rowCount, err)
+	}
+
+	// 2. Terminal refund transition while stock is locked with msg_sent == 0 MUST release locked card back to available,
+	//    and stale paid poll afterwards MUST NOT resurrect terminal refunded status!
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	pRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, delivery_mode, active, created_at, updated_at)
+		VALUES ('RACE-SKU', 'Race Product', 'stock', 1, ?, ?)
+	`, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert product: %v", err)
+	}
+	prodID, _ := pRes.LastInsertId()
+
+	cRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO inventory_items (product_id, content, content_hash, status, locked_order_id, locked_order_no, locked_sku_key, locked_at, created_at)
+		VALUES (?, 'CARD-LOCKED-SAFE-1', 'h-lock-1', 'locked', ?, ?, 'RACE-SKU', ?, ?)
+	`, prodID, firstID, orderNo, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert locked card: %v", err)
+	}
+	cardID, _ := cRes.LastInsertId()
+
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO fulfillments (order_id, order_no, sku_key, status, mode, external_order_id, delivered_content, ship_confirmed, msg_sent, error, upstream_status, created_at, updated_at)
+		VALUES (?, ?, 'RACE-SKU', 'failed', 'stock', '', 'CARD-LOCKED-SAFE-1', 0, 0, 'IM disconnected', '', ?, ?)
+	`, firstID, orderNo, nowStr, nowStr); err != nil {
+		t.Fatalf("insert failed fulfillment: %v", err)
+	}
+
+	refOrd, shouldAutoAfterRefund, err := UpsertSyncedOrder(ctx, store, accID, OrderNode{
+		OrderNo:    orderNo,
+		StatusText: "退款成功",
+		IsSeller:   true,
+	}, "ws", false)
+	if err != nil || refOrd == nil || refOrd.Status != "refunded" || shouldAutoAfterRefund {
+		t.Fatalf("refunded upsert failed: ord=%+v auto=%v err=%v", refOrd, shouldAutoAfterRefund, err)
+	}
+
+	var cardStatus string
+	if err := store.DB.QueryRowContext(ctx, `SELECT status FROM inventory_items WHERE id = ?`, cardID).Scan(&cardStatus); err != nil || cardStatus != "available" {
+		t.Fatalf("expected locked card with msg_sent=0 to roll back to available on refund, got status=%q err=%v", cardStatus, err)
+	}
+
+	// Stale paid poll arriving late MUST NOT downgrade refunded -> paid!
+	staleOrd, staleAuto, err := UpsertSyncedOrder(ctx, store, accID, OrderNode{
+		OrderNo:    orderNo,
+		StatusText: "等待卖家发货",
+		CanShip:    true,
+		IsSeller:   true,
+	}, "poll", false)
+	if err != nil || staleOrd.Status != "refunded" || staleAuto {
+		t.Fatalf("stale paid poll resurrected refunded order! status=%q auto=%v err=%v", staleOrd.Status, staleAuto, err)
+	}
+
+	// 3. IRON RED LINE: when msg_sent == 1, terminal refund MUST force-commit locked -> consumed (NEVER back to available)!
+	orderNoSent := "5127635378241018941"
+	sentOrd, _, err := UpsertSyncedOrder(ctx, store, accID, OrderNode{
+		OrderNo:    orderNoSent,
+		StatusText: "等待卖家发货",
+		CanShip:    true,
+		IsSeller:   true,
+	}, "ws", false)
+	if err != nil {
+		t.Fatalf("insert second order: %v", err)
+	}
+	cRes2, err := store.DB.ExecContext(ctx, `
+		INSERT INTO inventory_items (product_id, content, content_hash, status, locked_order_id, locked_order_no, locked_sku_key, locked_at, created_at)
+		VALUES (?, 'CARD-EXPOSED-999', 'h-lock-2', 'locked', ?, ?, 'RACE-SKU', ?, ?)
+	`, prodID, sentOrd.ID, orderNoSent, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert exposed locked card: %v", err)
+	}
+	cardID2, _ := cRes2.LastInsertId()
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO fulfillments (order_id, order_no, sku_key, status, mode, external_order_id, delivered_content, ship_confirmed, msg_sent, error, upstream_status, created_at, updated_at)
+		VALUES (?, ?, 'RACE-SKU', 'delivery_pending', 'stock', '', 'CARD-EXPOSED-999', 0, 1, 'consign failed', '', ?, ?)
+	`, sentOrd.ID, orderNoSent, nowStr, nowStr); err != nil {
+		t.Fatalf("insert msg_sent=1 fulfillment: %v", err)
+	}
+
+	if _, _, err := UpsertSyncedOrder(ctx, store, accID, OrderNode{
+		OrderNo:    orderNoSent,
+		StatusText: "退款成功",
+		IsSeller:   true,
+	}, "ws", false); err != nil {
+		t.Fatalf("refund msg_sent=1 order: %v", err)
+	}
+	var card2Status string
+	var card2ConsumedAt string
+	if err := store.DB.QueryRowContext(ctx, `SELECT status, COALESCE(consumed_at, '') FROM inventory_items WHERE id = ?`, cardID2).Scan(&card2Status, &card2ConsumedAt); err != nil {
+		t.Fatalf("query card2: %v", err)
+	}
+	if card2Status != "consumed" || card2ConsumedAt == "" {
+		t.Fatalf("IRON RED LINE VIOLATED: msg_sent=1 card must force-commit to consumed, got status=%q consumed_at=%q", card2Status, card2ConsumedAt)
 	}
 }

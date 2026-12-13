@@ -6,12 +6,62 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// sharedMTOPTransport is a high-concurrency pooled HTTP/1.1 + HTTP/2 transport reused across
+// all Xianyu MTOP, Passport, QR login, and helper requests so TCP/TLS connections stay warm.
+var sharedMTOPTransport = &http.Transport{
+	Proxy: http.ProxyFromEnvironment,
+	DialContext: (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          128,
+	MaxIdleConnsPerHost:   32,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
+var (
+	defaultMTOPHTTPClient    = &http.Client{Transport: sharedMTOPTransport, Timeout: 30 * time.Second}
+	default20sPooledClient   = &http.Client{Transport: sharedMTOPTransport, Timeout: 20 * time.Second}
+	default15sPooledClient   = &http.Client{Transport: sharedMTOPTransport, Timeout: 15 * time.Second}
+)
+
+// SharedHTTPTransport returns the package-wide pooled *http.Transport for Xianyu HTTP calls.
+func SharedHTTPTransport() *http.Transport {
+	return sharedMTOPTransport
+}
+
+func newPooledHTTPClient(timeout time.Duration) *http.Client {
+	switch timeout {
+	case 30 * time.Second:
+		return defaultMTOPHTTPClient
+	case 20 * time.Second:
+		return default20sPooledClient
+	case 15 * time.Second:
+		return default15sPooledClient
+	default:
+		return &http.Client{Transport: sharedMTOPTransport, Timeout: timeout}
+	}
+}
+
+func drainAndCloseBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64*1024))
+	_ = body.Close()
+}
 
 // MTOP response classification markers.
 var (
@@ -147,9 +197,10 @@ func MTOPCall(ctx context.Context, cookie, api string, data map[string]any, opts
 	if maxAttempts <= 0 {
 		maxAttempts = 3
 	}
+	isCustomClient := opts.HTTPClient != nil || opts.BaseURL != ""
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = defaultMTOPHTTPClient
 	}
 
 	payload := data
@@ -172,7 +223,6 @@ func MTOPCall(ctx context.Context, cookie, api string, data map[string]any, opts
 
 	endpoint := fmt.Sprintf("%s/%s/%s/", baseURL, api, version)
 	lastError := ""
-	isCustomClient := opts.HTTPClient != nil || opts.BaseURL != ""
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		cookies, err := ParseCookie(currentCookie)
@@ -272,8 +322,8 @@ func MTOPCall(ctx context.Context, cookie, api string, data map[string]any, opts
 		}
 
 		setCookies := ExtractCookiesFromResponse(resp)
-		bodyBytes, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		drainAndCloseBody(resp.Body)
 		if readErr != nil {
 			lastError = fmt.Sprintf("读取响应失败: %v", readErr)
 			if !isCustomClient && attempt+1 < maxAttempts {
@@ -304,7 +354,9 @@ func MTOPCall(ctx context.Context, cookie, api string, data map[string]any, opts
 		if strings.Contains(retMsg, "SUCCESS::") || retMsg == "SUCCESS" {
 			cookieUpdated := currentCookie != initialCookie
 			if cookieUpdated && opts.OnCookieUpdate != nil {
-				_ = opts.OnCookieUpdate(ctx, currentCookie)
+				if err := opts.OnCookieUpdate(ctx, currentCookie); err != nil {
+					slog.Error("mtop cookie update callback failed", "api", api, "err", err)
+				}
 			}
 			return &MTOPResult{
 				Success:       true,
@@ -332,12 +384,30 @@ func MTOPCall(ctx context.Context, cookie, api string, data map[string]any, opts
 			continue
 		}
 
-		cookieUpdated := currentCookie != initialCookie
-		if cookieUpdated && opts.OnCookieUpdate != nil {
-			_ = opts.OnCookieUpdate(ctx, currentCookie)
+		sessionExpired := IsSessionExpiredError(retList)
+		if sessionExpired && attempt == 0 && !isCustomClient {
+			if refreshed, _ := tryPassportHasLoginRefresh(ctx, client, currentCookie); len(refreshed) > 0 {
+				newCookie2 := strings.TrimSpace(refreshed["cookie2"])
+				newTbToken := strings.TrimSpace(refreshed["_tb_token_"])
+				if (newCookie2 != "" && newCookie2 != cookies["cookie2"]) ||
+					(newTbToken != "" && newTbToken != cookies["_tb_token_"]) {
+					currentCookie = MergeCookieString(currentCookie, refreshed)
+					lastError = retMsg
+					if attempt+1 < maxAttempts {
+						sleepWithCtx(ctx, 150*time.Millisecond)
+					}
+					continue
+				}
+			}
 		}
 
-		sessionExpired := IsSessionExpiredError(retList)
+		cookieUpdated := currentCookie != initialCookie
+		if cookieUpdated && opts.OnCookieUpdate != nil {
+			if err := opts.OnCookieUpdate(ctx, currentCookie); err != nil {
+				slog.Error("mtop cookie update callback failed", "api", api, "err", err)
+			}
+		}
+
 		rgv587 := containsAny(retMsg, RGV587Markers)
 		riskBlocked := rgv587 || containsAny(retMsg, ValidateMarkers)
 		punishURL := ""
@@ -379,7 +449,9 @@ func MTOPCall(ctx context.Context, cookie, api string, data map[string]any, opts
 
 	cookieUpdated := currentCookie != initialCookie
 	if cookieUpdated && opts.OnCookieUpdate != nil {
-		_ = opts.OnCookieUpdate(ctx, currentCookie)
+		if err := opts.OnCookieUpdate(ctx, currentCookie); err != nil {
+			slog.Error("mtop cookie update callback failed", "api", api, "err", err)
+		}
 	}
 
 	isTokenLoop := containsAny(lastError, TokenExpiredMarkers)
@@ -441,8 +513,7 @@ func bootstrapH5Token(ctx context.Context, client *http.Client, baseURL, cookieS
 	if err != nil {
 		return nil
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	defer drainAndCloseBody(resp.Body)
 	return ExtractCookiesFromResponse(resp)
 }
 

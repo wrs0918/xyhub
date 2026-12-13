@@ -6,10 +6,13 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/fulfillment"
@@ -157,12 +160,81 @@ type channelOrderParams struct {
 	AmountCNY float64
 }
 
+func isChannelSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+func withChannelImmediateWriteConn(ctx context.Context, sqlDB *sql.DB, fn func(conn *sql.Conn) error) error {
+	if sqlDB == nil {
+		return fmt.Errorf("store db is nil")
+	}
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire sqlite write conn: %w", err)
+	}
+	defer func() {
+		if cErr := conn.Close(); cErr != nil && !errors.Is(cErr, sql.ErrConnDone) {
+			slog.Warn("close channel sqlite write conn failed", "err", cErr)
+		}
+	}()
+
+	var beginErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		if _, beginErr = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); beginErr == nil {
+			break
+		}
+		if !isChannelSQLiteBusy(beginErr) || ctx.Err() != nil {
+			return fmt.Errorf("begin immediate tx: %w", beginErr)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(10*(attempt+1)) * time.Millisecond):
+		}
+	}
+	if beginErr != nil {
+		return fmt.Errorf("begin immediate tx: %w", beginErr)
+	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if _, rbErr := conn.ExecContext(rbCtx, "ROLLBACK"); rbErr != nil &&
+				!strings.Contains(strings.ToLower(rbErr.Error()), "no transaction is active") {
+				slog.Warn("rollback channel immediate tx failed", "err", rbErr)
+			}
+		}
+	}()
+
+	if err := fn(conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("commit immediate tx: %w", err)
+	}
+	committed = true
+	return nil
+}
+
 func fulfillChannelOrder(
 	ctx context.Context,
 	store *db.Store,
 	fulfillSvc *fulfillment.Service,
 	p channelOrderParams,
 ) (*ChannelDeliveryResult, error) {
+	startedAt := time.Now()
+	p.OrderNo = strings.TrimSpace(p.OrderNo)
+	if p.OrderNo == "" {
+		return nil, fmt.Errorf("渠道订单缺少 order_no")
+	}
 	accountID, err := ensureChannelAccount(ctx, store, p.Channel)
 	if err != nil {
 		return nil, err
@@ -172,9 +244,59 @@ func fulfillChannelOrder(
 		return nil, err
 	}
 
+	if !alreadyExisted {
+		qty := p.Quantity
+		if qty < 1 {
+			qty = 1
+		}
+		itemID := strings.TrimSpace(p.ItemID)
+		if itemID == "" && p.Product != nil {
+			itemID = p.Product.SKUCode
+		}
+		skuKey := fulfillment.ResolveSKUKey(&db.Order{
+			ID:      orderID,
+			OrderNo: p.OrderNo,
+			ItemID:  itemID,
+			SKUSpec: strings.TrimSpace(p.SKUSpec),
+		}, p.Product, p.SKUSpec)
+		prodName := ""
+		var prodID int64
+		if p.Product != nil {
+			prodName = p.Product.Name
+			prodID = p.Product.ID
+		}
+		metaBytes, mErr := json.Marshal(map[string]any{
+			"channel":    p.Channel,
+			"product_id": prodID,
+			"item_id":    itemID,
+			"sku_spec":   strings.TrimSpace(p.SKUSpec),
+			"quantity":   qty,
+			"amount_cny": p.AmountCNY,
+		})
+		metaStr := "{}"
+		if mErr == nil {
+			metaStr = string(metaBytes)
+		}
+		if logErr := store.AppendOrderLog(ctx, db.OrderOperationLog{
+			OrderID:      orderID,
+			OrderNo:      p.OrderNo,
+			SKUKey:       skuKey,
+			EventType:    db.OrderEventSynced,
+			Stage:        "sync",
+			Actor:        "webhook",
+			Status:       "ok",
+			DurationMs:   time.Since(startedAt).Milliseconds(),
+			Summary:      fmt.Sprintf("渠道 [%s] 回调创建订单（商品：%s，数量：×%d，金额：¥%.2f）", p.Channel, prodName, qty, p.AmountCNY),
+			MetadataJSON: metaStr,
+		}); logErr != nil {
+			slog.Warn("append channel ORDER_SYNCED log failed", "order_id", orderID, "order_no", p.OrderNo, "err", logErr)
+		}
+	}
+
 	rec, err := fulfillSvc.Fulfill(ctx, orderID, fulfillment.FulfillOptions{
 		BypassSwitches:       true,
 		SkipPlatformDelivery: true,
+		Actor:                "webhook",
 	})
 	if err != nil {
 		return nil, err
@@ -194,40 +316,47 @@ func fulfillChannelOrder(
 func ensureChannelAccount(ctx context.Context, store *db.Store, channel string) (int64, error) {
 	accKey := "channel:" + strings.ToLower(strings.TrimSpace(channel))
 	var id int64
-	err := store.Reader().QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&id)
-	if err == nil {
-		return id, nil
-	}
-	if err != sql.ErrNoRows {
-		return 0, fmt.Errorf("query channel account: %w", err)
-	}
-	nowStr := db.FormatUTCTime(db.NowUTC())
-	res, err := store.DB.ExecContext(ctx, `
-		INSERT INTO accounts (
-			account_id, nickname, cookie, seller_type, enabled, ws_connected, status,
-			cookie_status, last_error, auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
-			created_at, updated_at
-		) VALUES (?, ?, '', 'channel', 1, 0, 'online', 'valid', '', 0, 1, 0, 0, 0, ?, ?)
-		ON CONFLICT(account_id) DO UPDATE SET updated_at = excluded.updated_at
-	`, accKey, "Channel "+channel, nowStr, nowStr)
+	err := withChannelImmediateWriteConn(ctx, store.DB, func(conn *sql.Conn) error {
+		qErr := conn.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&id)
+		if qErr == nil {
+			return nil
+		}
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("query channel account: %w", qErr)
+		}
+		nowStr := db.FormatUTCTime(db.NowUTC())
+		res, insErr := conn.ExecContext(ctx, `
+			INSERT INTO accounts (
+				account_id, nickname, cookie, seller_type, enabled, ws_connected, status,
+				cookie_status, last_error, auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
+				created_at, updated_at
+			) VALUES (?, ?, '', 'channel', 1, 0, 'online', 'valid', '', 0, 1, 0, 0, 0, ?, ?)
+			ON CONFLICT(account_id) DO NOTHING
+		`, accKey, "Channel "+channel, nowStr, nowStr)
+		if insErr != nil {
+			return fmt.Errorf("create channel account: %w", insErr)
+		}
+		if affected, aErr := res.RowsAffected(); aErr == nil && affected > 0 {
+			if lastID, idErr := res.LastInsertId(); idErr == nil && lastID > 0 {
+				id = lastID
+				return nil
+			}
+		}
+		if sErr := conn.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&id); sErr != nil {
+			return fmt.Errorf("fetch channel account id: %w", sErr)
+		}
+		return nil
+	})
 	if err != nil {
-		return 0, fmt.Errorf("create channel account: %w", err)
+		return 0, err
 	}
-	if err := store.DB.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&id); err == nil {
-		return id, nil
-	}
-	id, _ = res.LastInsertId()
 	return id, nil
 }
 
 func ensureIdempotentOrder(ctx context.Context, store *db.Store, accountID int64, p channelOrderParams) (int64, bool, error) {
-	var existingID int64
-	err := store.Reader().QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ?`, p.OrderNo).Scan(&existingID)
-	if err == nil {
-		return existingID, true, nil
-	}
-	if err != sql.ErrNoRows {
-		return 0, false, fmt.Errorf("lookup order: %w", err)
+	orderNo := strings.TrimSpace(p.OrderNo)
+	if orderNo == "" {
+		return 0, false, fmt.Errorf("order_no is empty")
 	}
 
 	qty := p.Quantity
@@ -240,23 +369,54 @@ func ensureIdempotentOrder(ctx context.Context, store *db.Store, accountID int64
 	}
 	skuSpec := strings.TrimSpace(p.SKUSpec)
 
-	nowStr := db.FormatUTCTime(db.NowUTC())
-	res, err := store.DB.ExecContext(ctx, `
-		INSERT INTO orders (
-			account_id, order_no, product_id, item_id, item_title, item_image, sku_spec, buyer_id, buyer_nick, conversation_id,
-			amount, quantity, status, source, channel, is_history, paid_at, order_created_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, '', ?, ?, 'paid', 'live', ?, 0, ?, ?, ?, ?)
-	`, accountID, p.OrderNo, p.Product.ID, itemID, p.Product.Name, skuSpec, p.BuyerID, p.BuyerNick,
-		p.AmountCNY, qty, p.Channel, nowStr, nowStr, nowStr, nowStr)
-	if err != nil {
-		// Handle concurrent insert race gracefully.
-		if qErr := store.DB.QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ?`, p.OrderNo).Scan(&existingID); qErr == nil {
-			return existingID, true, nil
+	var (
+		orderID        int64
+		alreadyExisted bool
+	)
+	err := withChannelImmediateWriteConn(ctx, store.DB, func(conn *sql.Conn) error {
+		qErr := conn.QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ?`, orderNo).Scan(&orderID)
+		if qErr == nil {
+			alreadyExisted = true
+			return nil
 		}
-		return 0, false, fmt.Errorf("insert channel order: %w", err)
+		if !errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("lookup order: %w", qErr)
+		}
+
+		nowStr := db.FormatUTCTime(db.NowUTC())
+		res, insErr := conn.ExecContext(ctx, `
+			INSERT INTO orders (
+				account_id, order_no, product_id, item_id, item_title, item_image, sku_spec, buyer_id, buyer_nick, conversation_id,
+				amount, quantity, status, source, channel, is_history, paid_at, order_created_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, '', ?, ?, 'paid', 'live', ?, 0, ?, ?, ?, ?)
+			ON CONFLICT(order_no) DO NOTHING
+		`, accountID, orderNo, p.Product.ID, itemID, p.Product.Name, skuSpec, p.BuyerID, p.BuyerNick,
+			p.AmountCNY, qty, p.Channel, nowStr, nowStr, nowStr, nowStr)
+		if insErr != nil {
+			return fmt.Errorf("insert channel order: %w", insErr)
+		}
+		affected, aErr := res.RowsAffected()
+		if aErr != nil {
+			return fmt.Errorf("check channel order rows affected: %w", aErr)
+		}
+		if affected > 0 {
+			alreadyExisted = false
+			if lastID, idErr := res.LastInsertId(); idErr == nil && lastID > 0 {
+				orderID = lastID
+				return nil
+			}
+		} else {
+			alreadyExisted = true
+		}
+		if sErr := conn.QueryRowContext(ctx, `SELECT id FROM orders WHERE order_no = ?`, orderNo).Scan(&orderID); sErr != nil {
+			return fmt.Errorf("fetch channel order id: %w", sErr)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
 	}
-	oid, _ := res.LastInsertId()
-	return oid, false, nil
+	return orderID, alreadyExisted, nil
 }
 
 func loadChannelConfig(ctx context.Context, store *db.Store, code, fallbackKind string) (*db.ChannelConfig, error) {
@@ -267,7 +427,7 @@ func loadChannelConfig(ctx context.Context, store *db.Store, code, fallbackKind 
 		FROM channel_configs
 		WHERE code = ?
 	`, code).Scan(&cfg.ID, &cfg.Code, &cfg.Name, &cfg.Kind, &cfg.Enabled, &cfg.Secret, &cfg.APIKey, &cfg.ConfigJSON, &cfg.FeeRate, &feeCap)
-	if err == sql.ErrNoRows && fallbackKind != "" {
+	if errors.Is(err, sql.ErrNoRows) && fallbackKind != "" {
 		err = store.Reader().QueryRowContext(ctx, `
 			SELECT id, code, name, kind, enabled, secret, api_key, config_json, fee_rate, fee_cap_cny
 			FROM channel_configs
@@ -275,7 +435,7 @@ func loadChannelConfig(ctx context.Context, store *db.Store, code, fallbackKind 
 			LIMIT 1
 		`, fallbackKind).Scan(&cfg.ID, &cfg.Code, &cfg.Name, &cfg.Kind, &cfg.Enabled, &cfg.Secret, &cfg.APIKey, &cfg.ConfigJSON, &cfg.FeeRate, &feeCap)
 	}
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("未找到渠道配置: %s", code)
 	}
 	if err != nil {
@@ -315,7 +475,9 @@ func parseConfigJSON(raw string) map[string]any {
 	if strings.TrimSpace(raw) == "" {
 		return out
 	}
-	_ = unmarshalWithNumber([]byte(raw), &out)
+	if err := unmarshalWithNumber([]byte(raw), &out); err != nil {
+		slog.Warn("parse channel config_json failed", "err", err)
+	}
 	return out
 }
 

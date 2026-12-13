@@ -876,3 +876,274 @@ func TestV214_DeduplicateChatMessages(t *testing.T) {
 		t.Fatalf("expected refreshed message_count=4, got %d", msgCount)
 	}
 }
+
+func TestNormalizeIMPaasMessage_ReadAndRecallStatus(t *testing.T) {
+	mkText := func(s string) string {
+		b, _ := json.Marshal(map[string]any{"contentType": 1, "text": map[string]any{"text": s}})
+		return base64.StdEncoding.EncodeToString(b)
+	}
+
+	// 1. Outbound message with unreadCount == 1 -> peer_read: false
+	outUnread := NormalizeIMPaasMessage(map[string]any{
+		"msgStatus": 1,
+		"message": map[string]any{
+			"messageId":            "m-out-unread",
+			"cid":                  "88001@goofish",
+			"sender":               map[string]any{"uid": "10001@goofish"},
+			"createAt":             int64(1700000010000),
+			"receiverCount":        1,
+			"unreadCount":          1,
+			"msgReadStatusSetting": 1,
+			"content":              map[string]any{"contentType": 101, "custom": map[string]any{"data": mkText("你好")}},
+		},
+	}, "10001")
+	if outUnread == nil || outUnread.Payload["peer_read"] != false {
+		t.Fatalf("expected peer_read=false, got %+v", outUnread)
+	}
+
+	// 2. Outbound message with omitted unreadCount + msgReadStatusSetting == 1 -> peer_read: true
+	outReadOmitted := NormalizeIMPaasMessage(map[string]any{
+		"msgStatus": 1,
+		"message": map[string]any{
+			"messageId":            "m-out-read-omitted",
+			"cid":                  "88001@goofish",
+			"sender":               map[string]any{"uid": "10001@goofish"},
+			"createAt":             int64(1700000011000),
+			"receiverCount":        1,
+			"msgReadStatusSetting": 1,
+			"content":              map[string]any{"contentType": 101, "custom": map[string]any{"data": mkText("已看")}},
+		},
+	}, "10001")
+	if outReadOmitted == nil || outReadOmitted.Payload["peer_read"] != true {
+		t.Fatalf("expected peer_read=true when unreadCount omitted and msgReadStatusSetting=1, got %+v", outReadOmitted)
+	}
+
+	// 3. Inbound message readStatus == 2 -> self_read: true; readStatus == 0 -> self_read: false
+	inRead := NormalizeIMPaasMessage(map[string]any{
+		"msgStatus":  1,
+		"readStatus": 2,
+		"message": map[string]any{
+			"messageId": "m-in-read",
+			"cid":       "88001@goofish",
+			"sender":    map[string]any{"uid": "20002@goofish"},
+			"createAt":  int64(1700000012000),
+			"content":   map[string]any{"contentType": 101, "custom": map[string]any{"data": mkText("收到")}},
+		},
+	}, "10001")
+	if inRead == nil || inRead.Payload["self_read"] != true {
+		t.Fatalf("expected self_read=true, got %+v", inRead)
+	}
+	inUnread := NormalizeIMPaasMessage(map[string]any{
+		"msgStatus":  1,
+		"readStatus": 0,
+		"message": map[string]any{
+			"messageId": "m-in-unread",
+			"cid":       "88001@goofish",
+			"sender":    map[string]any{"uid": "20002@goofish"},
+			"createAt":  int64(1700000013000),
+			"content":   map[string]any{"contentType": 101, "custom": map[string]any{"data": mkText("新消息")}},
+		},
+	}, "10001")
+	if inUnread == nil || inUnread.Payload["self_read"] != false {
+		t.Fatalf("expected self_read=false, got %+v", inUnread)
+	}
+}
+
+func TestUpsertChatMessage_RecallPreservesOriginalContentAndMatchesSynthetic(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "10001", "unb=10001; _m_h5_tk=abc_1")
+	t0 := time.Date(2026, 12, 5, 2, 19, 30, 0, time.UTC)
+
+	// 1. Existing canonical outbound text message -> synced recall (msgStatus=2) preserves content & sets recalled=true
+	if _, err := UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "msg-recall-100",
+		SessionID:  "conv-recall-1",
+		SenderID:   "10001",
+		Direction:  "out",
+		Content:    "测试撤回原内容",
+		Type:       "text",
+		Payload:    map[string]any{"peer_read": false},
+		CreatedAt:  &t0,
+	}, "manual"); err != nil {
+		t.Fatalf("insert original: %v", err)
+	}
+
+	recalled := NormalizeIMPaasMessage(map[string]any{
+		"msgStatus": 2,
+		"recallFeature": map[string]any{
+			"operatorUid": "10001@goofish",
+			"extension":   map[string]any{"textContent": "测试撤回原内容"},
+		},
+		"message": map[string]any{
+			"messageId": "msg-recall-100",
+			"cid":       "conv-recall-1@goofish",
+			"sender":    map[string]any{"uid": "10001@goofish"},
+			"createAt":  t0.UnixMilli(),
+		},
+	}, "10001")
+	if recalled == nil {
+		t.Fatalf("expected non-nil recalled NormalizedMessage")
+	}
+	if ins, err := UpsertChatMessage(ctx, store, accID, *recalled, "sync"); err != nil || ins {
+		t.Fatalf("expected update (ins=false, err=nil), got ins=%v err=%v", ins, err)
+	}
+
+	var dir, msgType, content, payloadJSON string
+	if err := store.DB.QueryRowContext(ctx, `SELECT direction, msg_type, content, payload_json FROM messages WHERE external_id = 'msg-recall-100'`).Scan(&dir, &msgType, &content, &payloadJSON); err != nil {
+		t.Fatalf("query recalled row: %v", err)
+	}
+	if dir != "out" || msgType != "text" || content != "测试撤回原内容" || !strings.Contains(payloadJSON, `"recalled":true`) {
+		t.Fatalf("unexpected recalled row: dir=%q type=%q content=%q payload=%s", dir, msgType, content, payloadJSON)
+	}
+
+	// 2. Synthetic manual-* row recalled before canonical ID synced -> matches ±10s without duplicating
+	t1 := t0.Add(30 * time.Second)
+	if _, err := UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "manual-temp-uuid",
+		SessionID:  "conv-recall-1",
+		SenderID:   "me",
+		Direction:  "out",
+		Content:    "手发消息撤回",
+		Type:       "text",
+		Payload:    map[string]any{"peer_read": false},
+		CreatedAt:  &t1,
+	}, "manual"); err != nil {
+		t.Fatalf("insert synthetic manual: %v", err)
+	}
+	recalledSyn := NormalizeIMPaasMessage(map[string]any{
+		"msgStatus": 2,
+		"message": map[string]any{
+			"messageId": "msg-recall-200",
+			"cid":       "conv-recall-1@goofish",
+			"sender":    map[string]any{"uid": "10001@goofish"},
+			"createAt":  t1.Add(2 * time.Second).UnixMilli(),
+		},
+	}, "10001")
+	if ins, err := UpsertChatMessage(ctx, store, accID, *recalledSyn, "sync"); err != nil || ins {
+		t.Fatalf("expected synthetic recall match (ins=false, err=nil), got ins=%v err=%v", ins, err)
+	}
+	var cnt int
+	_ = store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id = 'conv-recall-1'`).Scan(&cnt)
+	if cnt != 2 {
+		t.Fatalf("expected 2 total rows (no duplicate withdraw row), got %d", cnt)
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT external_id, content, payload_json FROM messages WHERE external_id = 'msg-recall-200'`).Scan(&msgType, &content, &payloadJSON); err != nil {
+		t.Fatalf("expected synthetic row upgraded to msg-recall-200: %v", err)
+	}
+	if content != "手发消息撤回" || !strings.Contains(payloadJSON, `"recalled":true`) {
+		t.Fatalf("unexpected upgraded synthetic row: content=%q payload=%s", content, payloadJSON)
+	}
+}
+
+func TestExtractAndApplyWSStateEvents(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "10001", "unb=10001; _m_h5_tk=abc_1")
+	t0 := time.Date(2026, 12, 5, 3, 0, 0, 0, time.UTC)
+	t1 := t0.Add(10 * time.Second)
+	nowStr := db.FormatUTCTime(t1)
+
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO chat_conversations (account_id, conversation_id, role, buyer_id, buyer_nick, last_message, last_message_at, unread_count, message_count, created_at, updated_at)
+		VALUES (?, 'conv-ws-state', 'seller', '20002', '买家S', '第二条', ?, 3, 2, ?, ?)
+	`, accID, nowStr, nowStr, nowStr)
+
+	_, _ = UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "fulfill-99",
+		SessionID:  "conv-ws-state",
+		SenderID:   "10001",
+		Direction:  "out",
+		Content:    "卡密内容",
+		Type:       "text",
+		Payload:    map[string]any{"peer_read": false, "server_msg_id": "srv-msg-1"},
+		CreatedAt:  &t0,
+	}, "auto")
+	_, _ = UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "srv-msg-2",
+		SessionID:  "conv-ws-state",
+		SenderID:   "10001",
+		Direction:  "out",
+		Content:    "第二条",
+		Type:       "text",
+		Payload:    map[string]any{"peer_read": false},
+		CreatedAt:  &t1,
+	}, "manual")
+
+	// 1. 40103 peer read receipt (single + list), 40104 recall, 40004 clearRedPoint
+	readBytes, _ := json.Marshal(map[string]any{
+		"1": "srv-msg-1",
+		"2": 1,
+		"3": 0,
+		"4": "conv-ws-state@goofish",
+		"6": t1.Add(5 * time.Second).UnixMilli(),
+	})
+	recallBytes, _ := json.Marshal(map[string]any{
+		"1": "srv-msg-2",
+		"2": "conv-ws-state@goofish",
+		"4": "10001@goofish",
+		"5": t1.Add(8 * time.Second).UnixMilli(),
+		"6": "10001@goofish",
+		"7": t1.UnixMilli(),
+	})
+	clearBytes, _ := json.Marshal(map[string]any{
+		"1": "conv-ws-state@goofish",
+		"3": "srv-msg-2",
+		"4": t1.Add(9 * time.Second).UnixMilli(),
+	})
+
+	frame := map[string]any{
+		"body": map[string]any{
+			"syncPushPackage": map[string]any{
+				"data": []any{
+					map[string]any{"objectType": 40103, "bizType": 111, "data": base64.StdEncoding.EncodeToString(readBytes)},
+					map[string]any{"objectType": 40104, "bizType": 111, "data": base64.StdEncoding.EncodeToString(recallBytes)},
+					map[string]any{"objectType": 40004, "bizType": 111, "data": base64.StdEncoding.EncodeToString(clearBytes)},
+				},
+			},
+		},
+	}
+
+	// ExtractChatEvent must ignore non-40000 state packages
+	if ev := ExtractChatEvent(frame); ev != nil {
+		t.Fatalf("expected ExtractChatEvent to ignore state frame, got %+v", ev)
+	}
+
+	stateEvents := ExtractWSStateEvents(frame)
+	if len(stateEvents) != 3 {
+		t.Fatalf("expected 3 state events, got %d: %+v", len(stateEvents), stateEvents)
+	}
+	ApplyWSStateEvents(ctx, store, accID, "10001", stateEvents)
+
+	var p1, p2, content2, lastMsg string
+	var unreadCnt int
+	_ = store.DB.QueryRowContext(ctx, `SELECT payload_json FROM messages WHERE external_id = 'fulfill-99'`).Scan(&p1)
+	_ = store.DB.QueryRowContext(ctx, `SELECT content, payload_json FROM messages WHERE external_id = 'srv-msg-2'`).Scan(&content2, &p2)
+	_ = store.DB.QueryRowContext(ctx, `SELECT last_message, unread_count FROM chat_conversations WHERE conversation_id = 'conv-ws-state'`).Scan(&lastMsg, &unreadCnt)
+
+	if !strings.Contains(p1, `"peer_read":true`) {
+		t.Fatalf("expected fulfill-99 marked peer_read=true via server_msg_id, got %s", p1)
+	}
+	if content2 != "第二条" || !strings.Contains(p2, `"recalled":true`) {
+		t.Fatalf("expected srv-msg-2 content preserved and recalled=true, got content=%q payload=%s", content2, p2)
+	}
+	if lastMsg != "[撤回了一条消息]" || unreadCnt != 0 {
+		t.Fatalf("expected conversation last_message='[撤回了一条消息]' and unread_count=0, got %q %d", lastMsg, unreadCnt)
+	}
+
+	// Verify monotonic peer_read: stale peer_read=false sync must NOT downgrade peer_read=true
+	_, _ = UpsertChatMessage(ctx, store, accID, NormalizedMessage{
+		ExternalID: "fulfill-99",
+		SessionID:  "conv-ws-state",
+		SenderID:   "10001",
+		Direction:  "out",
+		Content:    "卡密内容",
+		Type:       "text",
+		Payload:    map[string]any{"peer_read": false},
+		CreatedAt:  &t0,
+	}, "live")
+	_ = store.DB.QueryRowContext(ctx, `SELECT payload_json FROM messages WHERE external_id = 'fulfill-99'`).Scan(&p1)
+	if !strings.Contains(p1, `"peer_read":true`) {
+		t.Fatalf("expected monotonic peer_read=true preserved, got %s", p1)
+	}
+}

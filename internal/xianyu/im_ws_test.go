@@ -461,3 +461,228 @@ func TestXianyuLive_DialHeaders_RateLimitRetry_And_SendTextRejection(t *testing.
 	live.Stop()
 	<-runDone
 }
+
+func TestXianyuLive_OnMessageCallsCallLWP_NoDeadlockUnder50ms(t *testing.T) {
+	var sentCount atomic.Int32
+	mtopSrv, wsSrv, pushFrame := startMockLWPServer(t, func(lwp string, frame map[string]any) map[string]any {
+		switch lwp {
+		case "/reg":
+			return map[string]any{"code": 200}
+		case "/r/MessageSend/sendByReceiverScope":
+			n := sentCount.Add(1)
+			return map[string]any{
+				"code": 200,
+				"body": map[string]any{"messageId": "auto-msg-" + asString(n)},
+			}
+		default:
+			return map[string]any{"code": 200, "body": map[string]any{}}
+		}
+	})
+
+	live, err := NewXianyuLive("10001", "unb=10001; _m_h5_tk=tok_1")
+	if err != nil {
+		t.Fatalf("NewXianyuLive: %v", err)
+	}
+	live.WSURL = "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	live.MTOPOpts = &MTOPOptions{BaseURL: mtopSrv.URL, HTTPClient: mtopSrv.Client()}
+
+	readyCh := make(chan struct{})
+	live.OnStatusChange = func(_ context.Context, connected bool, _ string) {
+		if connected {
+			select {
+			case <-readyCh:
+			default:
+				close(readyCh)
+			}
+		}
+	}
+
+	firstReplyLatency := make(chan time.Duration, 1)
+	firstReplyErr := make(chan error, 1)
+	var doneFrames atomic.Int32
+	allFramesCh := make(chan struct{})
+	const totalBurst = 24
+
+	live.OnMessage = func(cbCtx context.Context, frame map[string]any) {
+		start := time.Now()
+		_, callErr := live.SendTextWithID(cbCtx, "88001", "20002", "自动秒回测试")
+		elapsed := time.Since(start)
+		select {
+		case firstReplyLatency <- elapsed:
+			firstReplyErr <- callErr
+		default:
+		}
+		if callErr == nil && doneFrames.Add(1) == totalBurst {
+			close(allFramesCh)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- live.Run(ctx) }()
+
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for XianyuLive to connect")
+	}
+
+	// 1. Single OnMessage -> CallLWP regression check: must complete in <50ms with ZERO self-deadlock.
+	pushFrame(map[string]any{
+		"lwp":     "/s/sync",
+		"headers": map[string]any{"mid": "push-single-1"},
+		"body":    map[string]any{"syncPushPackage": map[string]any{"data": []any{map[string]any{"1": "ping"}}}},
+	})
+
+	select {
+	case err := <-firstReplyErr:
+		if err != nil {
+			t.Fatalf("SendTextWithID inside OnMessage failed: %v", err)
+		}
+		lat := <-firstReplyLatency
+		if lat >= 50*time.Millisecond {
+			t.Fatalf("OnMessage -> CallLWP took %v, expected < 50ms (no conn.Read self-deadlock)", lat)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("DEADLOCK: OnMessage -> CallLWP blocked conn.Read!")
+	}
+
+	// 2. Concurrent burst of remaining push frames all calling CallLWP inside OnMessage simultaneously.
+	for i := 1; i < totalBurst; i++ {
+		pushFrame(map[string]any{
+			"lwp":     "/s/sync",
+			"headers": map[string]any{"mid": "push-burst-" + asString(i)},
+			"body":    map[string]any{"syncPushPackage": map[string]any{"data": []any{map[string]any{"1": i}}}},
+		})
+	}
+
+	select {
+	case <-allFramesCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("burst OnMessage -> CallLWP stalled: completed %d/%d", doneFrames.Load(), totalBurst)
+	}
+	if sentCount.Load() != totalBurst {
+		t.Fatalf("expected %d sent messages, got %d", totalBurst, sentCount.Load())
+	}
+
+	live.Stop()
+	<-runDone
+}
+
+func TestConnectionManager_ReconnectBlipWait_And_AutomationToggleRecovery(t *testing.T) {
+	origInitWait := lwpInitialReconnectWait
+	origWaitMax := lwpReconnectWaitMax
+	origPollStep := lwpReconnectPollStep
+	lwpInitialReconnectWait = 120 * time.Millisecond
+	lwpReconnectWaitMax = 2 * time.Second
+	lwpReconnectPollStep = 40 * time.Millisecond
+	t.Cleanup(func() {
+		lwpInitialReconnectWait = origInitWait
+		lwpReconnectWaitMax = origWaitMax
+		lwpReconnectPollStep = origPollStep
+	})
+
+	store := openTestStore(t)
+	ctx := context.Background()
+	// Start with automation_enabled = false (simulating onboarding Step 1 before Step 4).
+	_ = store.SetSetting(ctx, "automation_enabled", "false")
+	accID := insertTestAccount(t, store, "50001", "unb=50001; _m_h5_tk=tok_1")
+
+	var connMu sync.Mutex
+	var activeConn *websocket.Conn
+	var sentMsgs atomic.Int32
+
+	mtopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ret":  []string{"SUCCESS::ok"},
+			"data": map[string]any{"accessToken": "mock_lwp_token"},
+		})
+	}))
+	t.Cleanup(mtopSrv.Close)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		connMu.Lock()
+		activeConn = conn
+		connMu.Unlock()
+		defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+		for {
+			_, data, rErr := conn.Read(r.Context())
+			if rErr != nil {
+				return
+			}
+			var msg map[string]any
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			lwp := asString(msg["lwp"])
+			mid := mapStr(asMap(msg["headers"]), "mid")
+			if lwp == "" || lwp == "/!" {
+				continue
+			}
+			resp := map[string]any{
+				"code":    200,
+				"headers": map[string]any{"mid": mid},
+				"body":    map[string]any{},
+			}
+			if lwp == "/r/MessageSend/sendByReceiverScope" {
+				sentMsgs.Add(1)
+				resp["body"] = map[string]any{"messageId": "msg-after-blip"}
+			}
+			raw, _ := json.Marshal(resp)
+			_ = conn.Write(r.Context(), websocket.MessageText, raw)
+		}
+	}))
+	t.Cleanup(wsSrv.Close)
+
+	mgr := NewConnectionManager(store, nil, nil)
+	mgr.WSURL = "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	mgr.MTOPOpts = &MTOPOptions{BaseURL: mtopSrv.URL, HTTPClient: mtopSrv.Client()}
+	t.Cleanup(func() { mgr.StopAll(context.Background()) })
+
+	// Calling StartAccount while automation is false exits runLoop; it MUST clean up m.cancels!
+	if err := mgr.StartAccount(ctx, accID); err != nil {
+		t.Fatalf("StartAccount: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	// Now flip automation_enabled = true and call StartAll -> must connect immediately!
+	_ = store.SetSetting(ctx, "automation_enabled", "true")
+	if err := mgr.StartAll(ctx); err != nil {
+		t.Fatalf("StartAll: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !mgr.IsConnected(accID) && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !mgr.IsConnected(accID) {
+		t.Fatalf("expected account WebSocket to connect after enabling automation")
+	}
+
+	// Simulate an abrupt server-side WebSocket drop (150ms reconnect blip).
+	connMu.Lock()
+	c := activeConn
+	connMu.Unlock()
+	if c != nil {
+		_ = c.Close(websocket.StatusGoingAway, "simulated blip")
+	}
+	// Wait briefly until the drop is detected by client.Run
+	dropDeadline := time.Now().Add(500 * time.Millisecond)
+	for mgr.IsConnected(accID) && time.Now().Before(dropDeadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Call SendText right during the reconnect window — must wait for reconnect and succeed!
+	if err := mgr.SendText(ctx, accID, "70001", "80002", "断线重连防丢消息测试"); err != nil {
+		t.Fatalf("expected SendText during brief WS reconnect blip to succeed, got: %v", err)
+	}
+	if sentMsgs.Load() < 1 {
+		t.Fatalf("expected message delivered after reconnect, got sentMsgs=%d", sentMsgs.Load())
+	}
+}

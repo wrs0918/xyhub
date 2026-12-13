@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"strings"
 	"sync"
@@ -218,99 +219,115 @@ func (r *RedeemService) Redeem(ctx context.Context, rawCode, clientIP string) (*
 		return nil, fmt.Errorf("%w: 请输入兑换码", ErrCodeNotFound)
 	}
 
-	var (
-		rc               db.RedeemCode
-		orderID          sql.NullInt64
-		redeemedAtRaw    sql.NullString
-		expiresAtRaw     sql.NullString
-	)
-	err := r.Store.Reader().QueryRowContext(ctx, `
-		SELECT id, code, product_id, channel, price_cny, status, order_id, delivered_content, redeemed_at, expires_at
-		FROM redeem_codes WHERE code = ?
-	`, code).Scan(
-		&rc.ID, &rc.Code, &rc.ProductID, &rc.Channel, &rc.PriceCNY, &rc.Status,
-		&orderID, &rc.DeliveredContent, &redeemedAtRaw, &expiresAtRaw,
-	)
-	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("%w: 兑换码不存在", ErrCodeNotFound)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("query redeem code: %w", err)
-	}
-	if orderID.Valid {
-		v := orderID.Int64
-		rc.OrderID = &v
-	}
-	rc.RedeemedAt, _ = db.ParseNullUTCTime(redeemedAtRaw)
-	rc.ExpiresAt, _ = db.ParseNullUTCTime(expiresAtRaw)
-
 	now := r.now()
-	switch rc.Status {
-	case "revoked":
-		return nil, fmt.Errorf("%w: 兑换码已作废", ErrCodeRevoked)
-	case "redeemed":
-		if rc.RedeemedAt != nil && now.Sub(*rc.RedeemedAt) <= redeemReviewWindow && strings.TrimSpace(rc.DeliveredContent) != "" {
-			var oid int64
-			if rc.OrderID != nil {
-				oid = *rc.OrderID
-			}
-			return &RedeemResult{
-				OK:               true,
-				Code:             rc.Code,
-				ProductID:        rc.ProductID,
-				OrderID:          oid,
-				DeliveredContent: rc.DeliveredContent,
-				Reused:           true,
-				RedeemedAt:       *rc.RedeemedAt,
-			}, nil
-		}
-		return nil, fmt.Errorf("%w: 兑换码已核销且超过 24 小时回看期", ErrCodeUsedClosed)
-	case "unused":
-		if rc.ExpiresAt != nil && now.After(*rc.ExpiresAt) {
-			return nil, fmt.Errorf("%w: 兑换码已过期", ErrCodeExpired)
-		}
-	default:
-		return nil, fmt.Errorf("%w: 兑换码正在处理中，请稍后刷新", ErrCodeUsedClosed)
-	}
-
-	// Atomic SQLite claim: unused -> redeeming.
 	nowStr := db.FormatUTCTime(now)
-	res, err := r.Store.DB.ExecContext(ctx, `
-		UPDATE redeem_codes
-		SET status = 'redeeming', redeemed_ip = ?, redeemed_at = ?
-		WHERE id = ? AND status = 'unused'
-	`, strings.TrimSpace(clientIP), nowStr, rc.ID)
-	if err != nil {
-		return nil, fmt.Errorf("claim redeem code: %w", err)
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		// Another concurrent request won the race; re-check if it already finished for idempotent view.
-		var curStatus, curContent string
-		var curOrderID sql.NullInt64
-		_ = r.Store.DB.QueryRowContext(ctx, `SELECT status, delivered_content, order_id FROM redeem_codes WHERE id = ?`, rc.ID).Scan(&curStatus, &curContent, &curOrderID)
-		if curStatus == "redeemed" && strings.TrimSpace(curContent) != "" {
-			return &RedeemResult{
-				OK:               true,
-				Code:             rc.Code,
-				ProductID:        rc.ProductID,
-				OrderID:          curOrderID.Int64,
-				DeliveredContent: curContent,
-				Reused:           true,
-				RedeemedAt:       now,
-			}, nil
+
+	var (
+		rc           db.RedeemCode
+		reusedResult *RedeemResult
+	)
+	claimErr := withChannelImmediateWriteConn(ctx, r.Store.DB, func(conn *sql.Conn) error {
+		var (
+			orderID       sql.NullInt64
+			redeemedAtRaw sql.NullString
+			expiresAtRaw  sql.NullString
+		)
+		qErr := conn.QueryRowContext(ctx, `
+			SELECT id, code, product_id, channel, price_cny, status, order_id, delivered_content, redeemed_at, expires_at
+			FROM redeem_codes WHERE code = ?
+		`, code).Scan(
+			&rc.ID, &rc.Code, &rc.ProductID, &rc.Channel, &rc.PriceCNY, &rc.Status,
+			&orderID, &rc.DeliveredContent, &redeemedAtRaw, &expiresAtRaw,
+		)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: 兑换码不存在", ErrCodeNotFound)
 		}
-		return nil, fmt.Errorf("%w: 兑换码已被其他请求占用", ErrCodeUsedClosed)
+		if qErr != nil {
+			return fmt.Errorf("query redeem code: %w", qErr)
+		}
+		if orderID.Valid {
+			v := orderID.Int64
+			rc.OrderID = &v
+		}
+		if parsedRedeemAt, pErr := db.ParseNullUTCTime(redeemedAtRaw); pErr == nil {
+			rc.RedeemedAt = parsedRedeemAt
+		}
+		if parsedExpiresAt, pErr := db.ParseNullUTCTime(expiresAtRaw); pErr == nil {
+			rc.ExpiresAt = parsedExpiresAt
+		}
+
+		switch rc.Status {
+		case "revoked":
+			return fmt.Errorf("%w: 兑换码已作废", ErrCodeRevoked)
+		case "redeemed":
+			if rc.RedeemedAt != nil && now.Sub(*rc.RedeemedAt) <= redeemReviewWindow && strings.TrimSpace(rc.DeliveredContent) != "" {
+				var oid int64
+				if rc.OrderID != nil {
+					oid = *rc.OrderID
+				}
+				reusedResult = &RedeemResult{
+					OK:               true,
+					Code:             rc.Code,
+					ProductID:        rc.ProductID,
+					OrderID:          oid,
+					DeliveredContent: rc.DeliveredContent,
+					Reused:           true,
+					RedeemedAt:       *rc.RedeemedAt,
+				}
+				return nil
+			}
+			return fmt.Errorf("%w: 兑换码已核销且超过 24 小时回看期", ErrCodeUsedClosed)
+		case "unused":
+			if rc.ExpiresAt != nil && now.After(*rc.ExpiresAt) {
+				return fmt.Errorf("%w: 兑换码已过期", ErrCodeExpired)
+			}
+		default:
+			return fmt.Errorf("%w: 兑换码正在处理中，请稍后刷新", ErrCodeUsedClosed)
+		}
+
+		res, uErr := conn.ExecContext(ctx, `
+			UPDATE redeem_codes
+			SET status = 'redeeming', redeemed_ip = ?, redeemed_at = ?
+			WHERE id = ? AND status = 'unused'
+		`, strings.TrimSpace(clientIP), nowStr, rc.ID)
+		if uErr != nil {
+			return fmt.Errorf("claim redeem code: %w", uErr)
+		}
+		affected, aErr := res.RowsAffected()
+		if aErr != nil {
+			return fmt.Errorf("check redeem claim affected: %w", aErr)
+		}
+		if affected == 0 {
+			return fmt.Errorf("%w: 兑换码已被其他请求占用", ErrCodeUsedClosed)
+		}
+		return nil
+	})
+	if claimErr != nil {
+		return nil, claimErr
+	}
+	if reusedResult != nil {
+		return reusedResult, nil
 	}
 
-	// Load bound product.
+	rollbackClaim := func() {
+		rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, rbErr := r.Store.DB.ExecContext(rbCtx, `
+			UPDATE redeem_codes SET status = 'unused', redeemed_at = NULL
+			WHERE id = ? AND status = 'redeeming'
+		`, rc.ID); rbErr != nil {
+			slog.Error("rollback redeeming code status failed", "redeem_id", rc.ID, "err", rbErr)
+		}
+	}
+
+	// Load bound product from writer DB so there is zero WAL snapshot lag.
 	var product db.Product
-	err = r.Store.DB.QueryRowContext(ctx, `
+	err := r.Store.DB.QueryRowContext(ctx, `
 		SELECT id, sku_code, name, default_price_cny, delivery_mode, active
 		FROM products WHERE id = ?
 	`, rc.ProductID).Scan(&product.ID, &product.SKUCode, &product.Name, &product.DefaultPriceCNY, &product.DeliveryMode, &product.Active)
 	if err != nil {
-		_, _ = r.Store.DB.ExecContext(ctx, `UPDATE redeem_codes SET status = 'unused', redeemed_at = NULL WHERE id = ? AND status = 'redeeming'`, rc.ID)
+		rollbackClaim()
 		return nil, fmt.Errorf("关联商品不存在: %w", err)
 	}
 
@@ -332,7 +349,7 @@ func (r *RedeemService) Redeem(ctx context.Context, rawCode, clientIP string) (*
 		AmountCNY: amount,
 	})
 	if err != nil {
-		_, _ = r.Store.DB.ExecContext(ctx, `UPDATE redeem_codes SET status = 'unused', redeemed_at = NULL WHERE id = ? AND status = 'redeeming'`, rc.ID)
+		rollbackClaim()
 		return nil, err
 	}
 

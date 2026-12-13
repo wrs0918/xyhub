@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,7 @@ type RiskGuard struct {
 	cooldown         time.Duration
 	nowFn            func() time.Time
 	onAlert          RiskAlertFunc
+	OnRecovery       func(ctx context.Context, accountDBID int64, nickname string)
 }
 
 // NewRiskGuard creates a RiskGuard with default 2s mutation interval and 15m circuit breaker.
@@ -163,10 +165,37 @@ func (g *RiskGuard) InspectPlatformResultForRisk(ctx context.Context, store *db.
 
 	if (result["success"] == true || result["ok"] == true) && !explicitRisk && !explicitExpired {
 		if store != nil && store.DB != nil && accountDBID > 0 {
+			var prevStatus, nick, acctID sql.NullString
+			_ = store.DB.QueryRowContext(ctx, `SELECT cookie_status, nickname, account_id FROM accounts WHERE id = ?`, accountDBID).Scan(&prevStatus, &nick, &acctID)
+			wasDown := prevStatus.String == "expired" || prevStatus.String == "risk_control"
+
 			nowStr := db.FormatUTCTime(db.NowUTC())
-			_, _ = store.DB.ExecContext(ctx, `
-				UPDATE accounts SET cookie_status = 'valid', last_seen_at = ?, updated_at = ? WHERE id = ?
-			`, nowStr, nowStr, accountDBID)
+			if wasDown {
+				g.mu.Lock()
+				delete(g.circuitOpenUntil, accountDBID)
+				g.mu.Unlock()
+				if _, uErr := store.DB.ExecContext(ctx, `
+					UPDATE accounts SET cookie_status = 'valid', last_error = '', last_seen_at = ?, updated_at = ? WHERE id = ?
+				`, nowStr, nowStr, accountDBID); uErr != nil {
+					slog.Warn("clear recovered account risk status failed", "account_id", accountDBID, "err", uErr)
+				}
+			} else {
+				if _, uErr := store.DB.ExecContext(ctx, `
+					UPDATE accounts SET cookie_status = 'valid', last_seen_at = ?, updated_at = ? WHERE id = ?
+				`, nowStr, nowStr, accountDBID); uErr != nil {
+					slog.Warn("update account valid seen status failed", "account_id", accountDBID, "err", uErr)
+				}
+			}
+
+			if wasDown && g.OnRecovery != nil {
+				nickname := fmt.Sprintf("%d", accountDBID)
+				if strings.TrimSpace(nick.String) != "" {
+					nickname = strings.TrimSpace(nick.String)
+				} else if strings.TrimSpace(acctID.String) != "" {
+					nickname = strings.TrimSpace(acctID.String)
+				}
+				g.OnRecovery(ctx, accountDBID, nickname)
+			}
 		}
 		return "valid"
 	}
@@ -218,10 +247,14 @@ func (g *RiskGuard) InspectPlatformResultForRisk(ctx context.Context, store *db.
 			}
 		}
 		nowStr := db.FormatUTCTime(db.NowUTC())
-		_, _ = store.DB.ExecContext(ctx, `
+		if _, uErr := store.DB.ExecContext(ctx, `
 			UPDATE accounts SET cookie_status = ?, last_error = ?, updated_at = ? WHERE id = ?
-		`, newCookieStatus, truncateRunes(reason, 1000), nowStr, accountDBID)
-		_ = store.LogAudit(ctx, "system", "account."+newCookieStatus, fmt.Sprintf("%s: %s", nickname, truncateRunes(reason, 300)))
+		`, newCookieStatus, truncateRunes(reason, 1000), nowStr, accountDBID); uErr != nil {
+			slog.Error("persist account risk/expired cookie_status failed", "account_id", accountDBID, "status", newCookieStatus, "err", uErr)
+		}
+		if aErr := store.LogAudit(ctx, "system", "account."+newCookieStatus, fmt.Sprintf("%s: %s", nickname, truncateRunes(reason, 300))); aErr != nil {
+			slog.Warn("log audit for account risk/expired status failed", "account_id", accountDBID, "err", aErr)
+		}
 	}
 
 	if g.onAlert != nil {

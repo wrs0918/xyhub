@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,9 +25,19 @@ const (
 	IMTokenAPI         = "mtop.taobao.idlemessage.pc.login.token"
 	LWPUserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 	MaxSafeJSTimestamp = int64(9007199254740991)
+
+	lwpMsgQueueSize   = 256
+	lwpMsgWorkerCount = 4
+	lwpMsgOverflowMax = 16
 )
 
-var lwpRateLimitBackoff = 2 * time.Second
+var (
+	lwpRateLimitBackoff     = 2 * time.Second
+	lwpReconnectWaitMax     = 3 * time.Second
+	lwpReconnectPollStep    = 150 * time.Millisecond
+	lwpInitialReconnectWait = 1 * time.Second
+	lastSeenPersistCooldown = 5 * time.Second
+)
 
 // XianyuLive is a per-account Goofish DingTalk LWP WebSocket client.
 type XianyuLive struct {
@@ -41,13 +53,15 @@ type XianyuLive struct {
 	OnStatusChange func(ctx context.Context, connected bool, errMsg string)
 	OnSyncTooLong  func(ctx context.Context)
 
-	mu        sync.Mutex
-	cookie    string
-	token     string
-	conn      *websocket.Conn
-	connected bool
-	stopped   bool
-	cancel    context.CancelFunc
+	mu         sync.Mutex
+	writeMu    sync.Mutex
+	cookie     string
+	token      string
+	conn       *websocket.Conn
+	connected  bool
+	stopped    bool
+	connecting atomic.Bool
+	cancel     context.CancelFunc
 
 	pendingMu  sync.Mutex
 	pending    map[string]chan map[string]any
@@ -56,16 +70,26 @@ type XianyuLive struct {
 
 // NewXianyuLive constructs a XianyuLive WebSocket client for the given account and cookie.
 func NewXianyuLive(accountID, cookie string) (*XianyuLive, error) {
+	return NewXianyuLiveWithDevice(accountID, cookie, "")
+}
+
+// NewXianyuLiveWithDevice constructs a XianyuLive WebSocket client reusing a persisted deviceID
+// when non-empty (falling back to GenerateDeviceID(myID)).
+func NewXianyuLiveWithDevice(accountID, cookie, deviceID string) (*XianyuLive, error) {
 	cookies, _ := ParseCookie(cookie)
 	myID := firstNonEmpty(cookies["unb"], cookies["munb"], accountID)
 	if myID == "" {
 		return nil, errors.New("Cookie 缺少 unb，请重新扫码登录")
 	}
 	acctID := firstNonEmpty(accountID, myID)
+	devID := strings.TrimSpace(deviceID)
+	if devID == "" {
+		devID = GenerateDeviceID(myID)
+	}
 	return &XianyuLive{
 		AccountID:         acctID,
 		MyID:              myID,
-		DeviceID:          GenerateDeviceID(myID),
+		DeviceID:          devID,
 		HeartbeatInterval: 15 * time.Second,
 		WSURL:             WSURL,
 		cookie:            cookie,
@@ -78,6 +102,52 @@ func (c *XianyuLive) Connected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.connected && c.conn != nil && !c.stopped
+}
+
+// waitUntilConnected waits up to lwpReconnectWaitMax when Run is actively mid-handshake
+// so callers racing a brief connect/reconnect window don't immediately fail with "WebSocket 未连接".
+func (c *XianyuLive) waitUntilConnected(ctx context.Context) bool {
+	if c.Connected() {
+		return true
+	}
+	c.mu.Lock()
+	stopped := c.stopped
+	c.mu.Unlock()
+	if stopped || !c.connecting.Load() || lwpReconnectWaitMax <= 0 {
+		return false
+	}
+	step := lwpReconnectPollStep
+	if step <= 0 {
+		step = 100 * time.Millisecond
+	}
+	deadline := time.Now().Add(lwpReconnectWaitMax)
+	timer := time.NewTimer(step)
+	defer timer.Stop()
+	for {
+		if c.Connected() {
+			return true
+		}
+		c.mu.Lock()
+		stopped = c.stopped
+		c.mu.Unlock()
+		if stopped || !c.connecting.Load() || time.Now().After(deadline) {
+			return c.Connected()
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return c.Connected()
+		}
+		wait := step
+		if rem < wait {
+			wait = rem
+		}
+		timer.Reset(wait)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+		}
+	}
 }
 
 // Cookie returns the latest cookie string held by this client.
@@ -142,6 +212,9 @@ func (c *XianyuLive) RefreshToken(ctx context.Context) (string, error) {
 
 // CallLWP sends an LWP RPC request frame and waits for the correlated response by mid.
 func (c *XianyuLive) CallLWP(ctx context.Context, lwpPath string, headers map[string]any, body []any) (map[string]any, error) {
+	if lwpPath != "/reg" && !c.Connected() {
+		_ = c.waitUntilConnected(ctx)
+	}
 	c.mu.Lock()
 	conn := c.conn
 	stopped := c.stopped
@@ -233,7 +306,9 @@ func (c *XianyuLive) ackSyncHead(ctx context.Context, triggerCallback bool) {
 	if err != nil || resp == nil || resp["body"] == nil {
 		return
 	}
-	_, _ = c.CallLWP(ackCtx, "/r/SyncStatus/ackDiff", nil, []any{resp["body"]})
+	if _, ackErr := c.CallLWP(ackCtx, "/r/SyncStatus/ackDiff", nil, []any{resp["body"]}); ackErr != nil {
+		slog.Debug("lwp sync ackDiff failed", "err", ackErr)
+	}
 
 	if triggerCallback && c.OnSyncTooLong != nil {
 		c.OnSyncTooLong(ctx)
@@ -247,10 +322,13 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 	c.stopped = false
 	c.cancel = cancel
 	c.mu.Unlock()
+	c.connecting.Store(true)
+	defer c.connecting.Store(false)
 	defer cancel()
 
 	var errMsg string
 	defer func() {
+		c.connecting.Store(false)
 		c.mu.Lock()
 		wasConn := c.connected
 		c.connected = false
@@ -294,8 +372,41 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 	c.conn = conn
 	c.mu.Unlock()
 
+	// Decouple OnMessage from conn.Read via a bounded worker pool + semaphore-guarded overflow
+	// so OnMessage calling CallLWP (e.g. SendText / CreateSingleConversation / Fulfill) NEVER
+	// self-deadlocks conn.Read, never causes head-of-line blocking, and never drops payment frames.
+	msgQueue := make(chan map[string]any, lwpMsgQueueSize)
+	overflowSem := make(chan struct{}, lwpMsgOverflowMax)
+	var dispatchWg sync.WaitGroup
+	deliverMessage := func(frame map[string]any) {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("xianyu lwp ws dispatch worker panic recovered",
+					"panic", r,
+					"stack", string(debug.Stack()),
+				)
+			}
+		}()
+		if fn := c.OnMessage; fn != nil {
+			fn(runCtx, frame)
+		}
+	}
+	for w := 0; w < lwpMsgWorkerCount; w++ {
+		dispatchWg.Add(1)
+		go func() {
+			defer dispatchWg.Done()
+			for frame := range msgQueue {
+				if runCtx.Err() != nil {
+					continue
+				}
+				deliverMessage(frame)
+			}
+		}()
+	}
+
 	readErrCh := make(chan error, 1)
 	go func() {
+		defer close(msgQueue)
 		defer c.clearPending()
 		for {
 			_, data, rErr := conn.Read(runCtx)
@@ -326,7 +437,24 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 					continue
 				}
 				if _, hasBody := msg["body"]; hasBody && c.OnMessage != nil {
-					c.OnMessage(runCtx, msg)
+					select {
+					case msgQueue <- msg:
+					default:
+						dispatchWg.Add(1)
+						go func(m map[string]any) {
+							defer dispatchWg.Done()
+							select {
+							case overflowSem <- struct{}{}:
+								defer func() { <-overflowSem }()
+							case <-runCtx.Done():
+								return
+							}
+							if runCtx.Err() != nil {
+								return
+							}
+							deliverMessage(m)
+						}(msg)
+					}
 				}
 				continue
 			}
@@ -363,12 +491,14 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 		cancel()
 		_ = conn.Close(websocket.StatusNormalClosure, "reg failed")
 		<-readErrCh
+		dispatchWg.Wait()
 		return err
 	}
 
 	c.mu.Lock()
 	c.connected = true
 	c.mu.Unlock()
+	c.connecting.Store(false)
 	if c.OnStatusChange != nil {
 		c.OnStatusChange(runCtx, true, "")
 	}
@@ -376,6 +506,7 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 	go c.ackSyncHead(runCtx, false)
 
 	hbDone := make(chan struct{})
+	hbErrCh := make(chan error, 1)
 	go func() {
 		defer close(hbDone)
 		interval := c.HeartbeatInterval
@@ -384,6 +515,8 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		tickCount := 0
+		consecutiveAuthFails := 0
 		for {
 			select {
 			case <-runCtx.Done():
@@ -396,15 +529,45 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 					"lwp":     "/!",
 					"headers": map[string]any{"mid": GenerateMID()},
 				})
+				tickCount++
+				// Every 3 minutes (every 12th 15s tick), actively probe LWP session auth state
+				// so zombie connections (TCP alive but LWP session expired) are torn down cleanly.
+				if tickCount%12 == 0 {
+					probeCtx, probeCancel := context.WithTimeout(runCtx, 8*time.Second)
+					probeResp, probeErr := c.CallLWP(probeCtx, "/r/SyncStatus/getState", nil, []any{map[string]any{"topic": "sync"}})
+					probeCancel()
+					if probeErr == nil {
+						consecutiveAuthFails = 0
+					} else if isLWPAuthProbeError(probeResp, probeErr) {
+						consecutiveAuthFails++
+						if consecutiveAuthFails >= 2 {
+							authErr := errors.New("LWP 会话鉴权失效，触发重连校验")
+							select {
+							case hbErrCh <- authErr:
+							default:
+							}
+							cancel()
+							_ = conn.Close(websocket.StatusNormalClosure, "lwp auth expired")
+							return
+						}
+					}
+				}
 			}
 		}
 	}()
 	defer func() {
 		cancel()
 		<-hbDone
+		dispatchWg.Wait()
 	}()
 
 	rErr := <-readErrCh
+	select {
+	case authErr := <-hbErrCh:
+		errMsg = authErr.Error()
+		return authErr
+	default:
+	}
 	if runCtx.Err() != nil {
 		return nil
 	}
@@ -414,6 +577,7 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 
 // Stop cleanly closes the active WebSocket connection and stops heartbeats.
 func (c *XianyuLive) Stop() {
+	c.connecting.Store(false)
 	c.mu.Lock()
 	c.stopped = true
 	c.connected = false
@@ -556,7 +720,7 @@ func (c *XianyuLive) SendTextWithID(ctx context.Context, conversationID, receive
 	if msgText == "" {
 		return "", errors.New("消息内容不能为空")
 	}
-	if !c.Connected() {
+	if !c.waitUntilConnected(ctx) {
 		return "", errors.New("WebSocket 未连接")
 	}
 
@@ -621,6 +785,78 @@ func (c *XianyuLive) SendText(ctx context.Context, conversationID, receiverID, t
 	return err
 }
 
+// RecallMessage recalls a previously sent message over the LWP WebSocket.
+// Uses /r/MessageManager/recallMessageByFeature first, falling back to /r/MessageManager/recallMessage.
+func (c *XianyuLive) RecallMessage(ctx context.Context, conversationID, messageID, originText string) error {
+	msgID := strings.TrimSpace(messageID)
+	if msgID == "" {
+		return errors.New("缺少有效的平台消息 ID")
+	}
+	if !c.waitUntilConnected(ctx) {
+		return errors.New("WebSocket 未连接")
+	}
+	myJID := ensureGoofishJID(stripGoofishDomain(c.MyID))
+	recallFeature := map[string]any{
+		"showRecallStatusSetting": 1,
+		"operatorType":            0,
+		"operatorUid":             myJID,
+		"code":                    "200",
+		"extension": map[string]string{
+			"originContentType": "1",
+			"textContent":       originText,
+		},
+	}
+	resp, err := c.CallLWP(ctx, "/r/MessageManager/recallMessageByFeature", nil, []any{
+		map[string]any{},
+		msgID,
+		recallFeature,
+	})
+	if err != nil {
+		resp, err = c.CallLWP(ctx, "/r/MessageManager/recallMessage", nil, []any{msgID})
+		if err != nil {
+			return err
+		}
+	}
+	if rejectErr := inspectLWPActionBodyError(resp["body"], "撤回消息"); rejectErr != nil {
+		return rejectErr
+	}
+	return nil
+}
+
+// MarkRead clears the conversation red point and marks incoming messages as read on Goofish LWP.
+func (c *XianyuLive) MarkRead(ctx context.Context, conversationID, lastMessageID string, unreadInMessageIDs []string) {
+	if !c.Connected() {
+		return
+	}
+	cidRaw := stripGoofishDomain(conversationID)
+	lastID := strings.TrimSpace(lastMessageID)
+	if cidRaw != "" && lastID != "" {
+		if _, err := c.CallLWP(ctx, "/r/Conversation/clearRedPoint", nil, []any{
+			[]any{
+				map[string]any{
+					"cid":       ensureGoofishJID(cidRaw),
+					"messageId": lastID,
+				},
+			},
+		}); err != nil {
+			slog.Debug("lwp clearRedPoint failed", "conversation_id", cidRaw, "err", err)
+		}
+	}
+	if len(unreadInMessageIDs) > 0 {
+		cleaned := make([]string, 0, len(unreadInMessageIDs))
+		for _, id := range unreadInMessageIDs {
+			if s := strings.TrimSpace(id); s != "" {
+				cleaned = append(cleaned, s)
+			}
+		}
+		if len(cleaned) > 0 {
+			if _, err := c.CallLWP(ctx, "/r/MessageStatus/read", nil, []any{cleaned}); err != nil {
+				slog.Debug("lwp mark messages read failed", "conversation_id", cidRaw, "err", err)
+			}
+		}
+	}
+}
+
 func extractSentMessageID(rawBody any) string {
 	var extractFromMap func(m map[string]any, depth int) string
 	extractFromMap = func(m map[string]any, depth int) string {
@@ -661,6 +897,13 @@ func extractSentMessageID(rawBody any) string {
 }
 
 func inspectSendTextBodyError(rawBody any) error {
+	return inspectLWPActionBodyError(rawBody, "发送消息")
+}
+
+func inspectLWPActionBodyError(rawBody any, actionLabel string) error {
+	if strings.TrimSpace(actionLabel) == "" {
+		actionLabel = "操作"
+	}
 	checkMap := func(m map[string]any) error {
 		if m == nil {
 			return nil
@@ -671,12 +914,12 @@ func inspectSendTextBodyError(rawBody any) error {
 		isFailCode := code != "" && code != "0" && code != "200" && codeUpper != "OK" && codeUpper != "SUCCESS"
 		if reason != "" || isFailCode {
 			if reason != "" && code != "" {
-				return fmt.Errorf("闲鱼拒绝发送消息: %s (%s)", reason, code)
+				return fmt.Errorf("闲鱼拒绝%s: %s (%s)", actionLabel, reason, code)
 			}
 			if reason != "" {
-				return fmt.Errorf("闲鱼拒绝发送消息: %s", reason)
+				return fmt.Errorf("闲鱼拒绝%s: %s", actionLabel, reason)
 			}
-			return fmt.Errorf("闲鱼拒绝发送消息: code=%s", code)
+			return fmt.Errorf("闲鱼拒绝%s: code=%s", actionLabel, code)
 		}
 		return nil
 	}
@@ -698,6 +941,8 @@ func (c *XianyuLive) writeJSON(ctx context.Context, conn *websocket.Conn, payloa
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	return conn.Write(writeCtx, websocket.MessageText, raw)
 }
 
@@ -707,6 +952,26 @@ func ensureGoofishJID(id string) string {
 		return id
 	}
 	return id + "@goofish"
+}
+
+func isLWPAuthProbeError(resp map[string]any, err error) bool {
+	if err == nil {
+		return false
+	}
+	if resp != nil {
+		code := asInt(resp["code"])
+		if code >= 400 && code < 500 {
+			return true
+		}
+		if code != 0 && code != 200 {
+			reason := strings.ToLower(firstNonEmpty(asString(resp["reason"]), mapStr(asMap(resp["headers"]), "reason")))
+			if containsAny(reason, []string{"auth", "token", "session", "login", "expired", "invalid", "unauth", "400", "401", "403"}) {
+				return true
+			}
+		}
+	}
+	errLower := strings.ToLower(err.Error())
+	return strings.Contains(errLower, "返回非 200") && containsAny(errLower, []string{"code=400", "code=401", "code=403", "auth", "token", "session"})
 }
 
 // ConnectionManager manages live LWP WebSocket connections for all enabled accounts.
@@ -719,20 +984,25 @@ type ConnectionManager struct {
 	WSURL         string
 	MTOPOpts      *MTOPOptions
 
-	mu      sync.Mutex
-	clients map[int64]*XianyuLive
-	cancels map[int64]context.CancelFunc
-	wg      sync.WaitGroup
+	mu         sync.Mutex
+	clients    map[int64]*XianyuLive
+	cancels    map[int64]context.CancelFunc
+	loopSeq    uint64
+	loopTokens map[int64]uint64
+	lastSeenAt map[int64]time.Time
+	wg         sync.WaitGroup
 }
 
 // NewConnectionManager creates a multi-account WebSocket connection manager.
 func NewConnectionManager(store *db.Store, guard *RiskGuard, onMessage func(ctx context.Context, accountDBID int64, frame map[string]any)) *ConnectionManager {
 	return &ConnectionManager{
-		store:     store,
-		guard:     guard,
-		onMessage: onMessage,
-		clients:   make(map[int64]*XianyuLive),
-		cancels:   make(map[int64]context.CancelFunc),
+		store:      store,
+		guard:      guard,
+		onMessage:  onMessage,
+		clients:    make(map[int64]*XianyuLive),
+		cancels:    make(map[int64]context.CancelFunc),
+		loopTokens: make(map[int64]uint64),
+		lastSeenAt: make(map[int64]time.Time),
 	}
 }
 
@@ -753,7 +1023,10 @@ func (m *ConnectionManager) StartAll(ctx context.Context) error {
 	if err != nil || !enabled {
 		return err
 	}
-	rows, err := m.store.DB.QueryContext(ctx, `SELECT id FROM accounts WHERE enabled = 1`)
+	rows, err := m.store.Reader().QueryContext(ctx, `
+		SELECT id FROM accounts
+		WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != ''
+	`)
 	if err != nil {
 		return err
 	}
@@ -792,15 +1065,30 @@ func (m *ConnectionManager) StartAccount(ctx context.Context, accountDBID int64)
 		m.mu.Unlock()
 		return nil
 	}
+	if m.loopTokens == nil {
+		m.loopTokens = make(map[int64]uint64)
+	}
+	m.loopSeq++
+	tok := m.loopSeq
 	loopCtx, cancel := context.WithCancel(context.Background())
 	m.cancels[accountDBID] = cancel
+	m.loopTokens[accountDBID] = tok
 	m.mu.Unlock()
 
 	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
+	go func(myTok uint64) {
+		defer func() {
+			m.mu.Lock()
+			if m.loopTokens[accountDBID] == myTok {
+				delete(m.cancels, accountDBID)
+				delete(m.loopTokens, accountDBID)
+				delete(m.clients, accountDBID)
+			}
+			m.mu.Unlock()
+			m.wg.Done()
+		}()
 		m.runLoop(loopCtx, accountDBID)
-	}()
+	}(tok)
 	return nil
 }
 
@@ -809,6 +1097,7 @@ func (m *ConnectionManager) StopAccount(ctx context.Context, accountDBID int64) 
 	m.mu.Lock()
 	cancel := m.cancels[accountDBID]
 	delete(m.cancels, accountDBID)
+	delete(m.loopTokens, accountDBID)
 	client := m.clients[accountDBID]
 	delete(m.clients, accountDBID)
 	m.mu.Unlock()
@@ -822,6 +1111,27 @@ func (m *ConnectionManager) StopAccount(ctx context.Context, accountDBID int64) 
 	m.setStatus(ctx, accountDBID, false, "")
 }
 
+// ForceReconnect tears down any existing WebSocket loop/client for accountDBID and restarts it
+// if the account is enabled and automation is turned on.
+func (m *ConnectionManager) ForceReconnect(ctx context.Context, accountDBID int64) {
+	if m == nil || accountDBID <= 0 {
+		return
+	}
+	m.StopAccount(ctx, accountDBID)
+	if m.store == nil || m.store.DB == nil {
+		return
+	}
+	var enabled bool
+	if err := m.store.Reader().QueryRowContext(ctx, `SELECT enabled FROM accounts WHERE id = ?`, accountDBID).Scan(&enabled); err != nil || !enabled {
+		return
+	}
+	autoOn, err := m.store.IsAutomationEnabled(ctx, false)
+	if err != nil || !autoOn {
+		return
+	}
+	_ = m.StartAccount(ctx, accountDBID)
+}
+
 // SetOnMessage updates the live WebSocket frame handler callback.
 func (m *ConnectionManager) SetOnMessage(fn func(ctx context.Context, accountDBID int64, frame map[string]any)) {
 	m.mu.Lock()
@@ -829,27 +1139,93 @@ func (m *ConnectionManager) SetOnMessage(fn func(ctx context.Context, accountDBI
 	m.mu.Unlock()
 }
 
+func isTransientLWPConnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "websocket 未连接") ||
+		strings.Contains(msg, "连接已断开") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "closed network connection") ||
+		strings.Contains(msg, "eof")
+}
+
+func (m *ConnectionManager) waitManagedClient(ctx context.Context, accountDBID int64) *XianyuLive {
+	m.mu.Lock()
+	existing := m.clients[accountDBID]
+	_, managed := m.cancels[accountDBID]
+	m.mu.Unlock()
+	if existing != nil && existing.Connected() {
+		return existing
+	}
+	if !managed || lwpReconnectWaitMax <= 0 {
+		return nil
+	}
+	step := lwpReconnectPollStep
+	if step <= 0 {
+		step = 100 * time.Millisecond
+	}
+	deadline := time.Now().Add(lwpReconnectWaitMax)
+	timer := time.NewTimer(step)
+	defer timer.Stop()
+	for {
+		m.mu.Lock()
+		existing = m.clients[accountDBID]
+		_, managed = m.cancels[accountDBID]
+		m.mu.Unlock()
+		if existing != nil && existing.Connected() {
+			return existing
+		}
+		if !managed || time.Now().After(deadline) {
+			return nil
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return nil
+		}
+		wait := step
+		if rem < wait {
+			wait = rem
+		}
+		timer.Reset(wait)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+		}
+	}
+}
+
 // WithClient executes fn with an active XianyuLive client for accountDBID.
-// Reuses the persistent managed client if connected; otherwise opens an ephemeral LWP connection.
+// Reuses the persistent managed client if connected (waiting briefly if mid-reconnect);
+// otherwise opens an ephemeral LWP connection.
 func (m *ConnectionManager) WithClient(ctx context.Context, accountDBID int64, fn func(ctx context.Context, cli *XianyuLive) error) error {
 	if fn == nil {
 		return nil
 	}
+	if existing := m.waitManagedClient(ctx, accountDBID); existing != nil {
+		err := fn(ctx, existing)
+		if err == nil || !isTransientLWPConnError(err) || ctx.Err() != nil {
+			return err
+		}
+		// Managed socket dropped mid-RPC; wait briefly for reconnect and retry once before opening ephemeral.
+		if retryCli := m.waitManagedClient(ctx, accountDBID); retryCli != nil {
+			return fn(ctx, retryCli)
+		}
+	}
+
 	m.mu.Lock()
-	existing := m.clients[accountDBID]
 	wsURL := m.WSURL
 	mtopOpts := m.MTOPOpts
 	m.mu.Unlock()
-
-	if existing != nil && existing.Connected() {
-		return fn(ctx, existing)
-	}
 
 	if m.store == nil || m.store.DB == nil {
 		return errors.New("账号 WebSocket 未连接")
 	}
 	var acctID, cookie string
-	err := m.store.DB.QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accountDBID).
+	err := m.store.Reader().QueryRowContext(ctx, `SELECT account_id, cookie FROM accounts WHERE id = ?`, accountDBID).
 		Scan(&acctID, &cookie)
 	if err != nil {
 		return fmt.Errorf("加载账号失败: %w", err)
@@ -858,7 +1234,9 @@ func (m *ConnectionManager) WithClient(ctx context.Context, accountDBID int64, f
 		return errors.New("账号未配置 Cookie")
 	}
 
-	cli, err := NewXianyuLive(acctID, cookie)
+	myID := firstNonEmpty(ExtractAccountID(cookie), acctID)
+	deviceID := EnsureAccountDeviceID(ctx, m.store, accountDBID, myID)
+	cli, err := NewXianyuLiveWithDevice(acctID, cookie, deviceID)
 	if err != nil {
 		return err
 	}
@@ -942,8 +1320,47 @@ func (m *ConnectionManager) SendText(ctx context.Context, accountDBID int64, con
 	return err
 }
 
+// RecallMessage recalls an outbound message over the active (or ephemeral) LWP connection for accountDBID.
+func (m *ConnectionManager) RecallMessage(ctx context.Context, accountDBID int64, conversationID, messageID, originText string) error {
+	return m.WithClient(ctx, accountDBID, func(cctx context.Context, cli *XianyuLive) error {
+		return cli.RecallMessage(cctx, conversationID, messageID, originText)
+	})
+}
+
+// TryMarkReadActive syncs conversation read status upstream ONLY when an active WebSocket client
+// is already connected for accountDBID (never opens an ephemeral connection).
+func (m *ConnectionManager) TryMarkReadActive(ctx context.Context, accountDBID int64, conversationID, lastMessageID string, unreadInMessageIDs []string) {
+	if m == nil || accountDBID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	existing := m.clients[accountDBID]
+	m.mu.Unlock()
+	if existing == nil || !existing.Connected() {
+		return
+	}
+	existing.MarkRead(ctx, conversationID, lastMessageID, unreadInMessageIDs)
+}
+
+func (m *ConnectionManager) shouldPersistLastSeen(accountDBID int64, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastSeenAt == nil {
+		m.lastSeenAt = make(map[int64]time.Time)
+	}
+	if prev, ok := m.lastSeenAt[accountDBID]; ok && now.Sub(prev) < lastSeenPersistCooldown {
+		return false
+	}
+	m.lastSeenAt[accountDBID] = now
+	return true
+}
+
 func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
-	delay := 5 * time.Second
+	initDelay := lwpInitialReconnectWait
+	if initDelay <= 0 {
+		initDelay = time.Second
+	}
+	delay := initDelay
 	for {
 		if ctx.Err() != nil {
 			return
@@ -953,7 +1370,7 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 		if m.store == nil || m.store.DB == nil {
 			return
 		}
-		err := m.store.DB.QueryRowContext(ctx, `SELECT account_id, cookie, enabled FROM accounts WHERE id = ?`, accountDBID).
+		err := m.store.Reader().QueryRowContext(ctx, `SELECT account_id, cookie, enabled FROM accounts WHERE id = ?`, accountDBID).
 			Scan(&acctID, &cookie, &enabled)
 		if err != nil || !enabled {
 			return
@@ -963,7 +1380,9 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 			return
 		}
 
-		client, err := NewXianyuLive(acctID, cookie)
+		myID := firstNonEmpty(ExtractAccountID(cookie), acctID)
+		deviceID := EnsureAccountDeviceID(ctx, m.store, accountDBID, myID)
+		client, err := NewXianyuLiveWithDevice(acctID, cookie, deviceID)
 		if err != nil {
 			m.setStatus(ctx, accountDBID, false, err.Error())
 			sleepWithCtx(ctx, 60*time.Second)
@@ -990,9 +1409,12 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 			}
 		}
 		client.OnMessage = func(cbCtx context.Context, frame map[string]any) {
-			if m.store != nil && m.store.DB != nil {
-				nowStr := db.FormatUTCTime(db.NowUTC())
-				_, _ = m.store.DB.ExecContext(cbCtx, `UPDATE accounts SET last_seen_at = ? WHERE id = ?`, nowStr, accountDBID)
+			nowUTC := db.NowUTC()
+			if m.store != nil && m.store.DB != nil && m.shouldPersistLastSeen(accountDBID, nowUTC) {
+				nowStr := db.FormatUTCTime(nowUTC)
+				if _, err := m.store.DB.ExecContext(cbCtx, `UPDATE accounts SET last_seen_at = ? WHERE id = ?`, nowStr, accountDBID); err != nil {
+					slog.Warn("update account last_seen_at failed", "account_id", accountDBID, "err", err)
+				}
 			}
 			m.mu.Lock()
 			cb := m.onMessage
@@ -1027,8 +1449,8 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 				if delay < 60*time.Second {
 					delay = 60 * time.Second
 				}
-			} else if time.Since(started) >= time.Minute {
-				delay = 5 * time.Second
+			} else if time.Since(started) >= 30*time.Second {
+				delay = initDelay
 			}
 			sleepWithCtx(ctx, delay)
 			delay *= 2
@@ -1036,10 +1458,10 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 				delay = 300 * time.Second
 			}
 		} else {
-			if time.Since(started) >= time.Minute {
-				delay = 5 * time.Second
+			if time.Since(started) >= 30*time.Second {
+				delay = initDelay
 			}
-			sleepWithCtx(ctx, 5*time.Second)
+			sleepWithCtx(ctx, initDelay)
 		}
 	}
 }
@@ -1056,22 +1478,28 @@ func (m *ConnectionManager) setStatus(ctx context.Context, accountDBID int64, co
 	}
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	if connected {
-		_, _ = m.store.DB.ExecContext(ctx, `
+		if _, err := m.store.DB.ExecContext(ctx, `
 			UPDATE accounts
 			SET ws_connected = 1, status = ?, cookie_status = 'valid', last_error = '', last_seen_at = ?, updated_at = ?
 			WHERE id = ?
-		`, status, nowStr, nowStr, accountDBID)
+		`, status, nowStr, nowStr, accountDBID); err != nil {
+			slog.Warn("update account ws connected status failed", "account_id", accountDBID, "err", err)
+		}
 	} else if errMsg != "" {
-		_, _ = m.store.DB.ExecContext(ctx, `
+		if _, err := m.store.DB.ExecContext(ctx, `
 			UPDATE accounts
 			SET ws_connected = 0, status = ?, last_error = ?, updated_at = ?
 			WHERE id = ?
-		`, status, truncateRunes(errMsg, 1000), nowStr, accountDBID)
+		`, status, truncateRunes(errMsg, 1000), nowStr, accountDBID); err != nil {
+			slog.Warn("update account ws error status failed", "account_id", accountDBID, "err", err)
+		}
 	} else {
-		_, _ = m.store.DB.ExecContext(ctx, `
+		if _, err := m.store.DB.ExecContext(ctx, `
 			UPDATE accounts
 			SET ws_connected = 0, status = ?, updated_at = ?
 			WHERE id = ?
-		`, status, nowStr, accountDBID)
+		`, status, nowStr, accountDBID); err != nil {
+			slog.Warn("update account ws offline status failed", "account_id", accountDBID, "err", err)
+		}
 	}
 }

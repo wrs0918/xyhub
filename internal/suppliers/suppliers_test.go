@@ -514,3 +514,163 @@ func TestReconcileSupplierOrders_ProdsellerManualOrderUSD(t *testing.T) {
 		t.Fatalf("second reconcile = (%+v, %v), want 0 new reconciliations", rec2, err)
 	}
 }
+
+func TestGenericHTTP_NestedSecretRedactionAndWrappedProduct(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/products":
+			_, _ = w.Write([]byte(`{
+				"products": [{
+					"id": "p-nested",
+					"name": "Nested Secret Product",
+					"price": 19.9,
+					"stock": 5,
+					"inStock": true,
+					"nested": {
+						"api_key": "top-secret-nested-key",
+						"secretToken": "top-secret-nested-tok",
+						"items": [{"password": "nested-array-password", "ok": "visible"}],
+						"note": "Authorization: Bearer sk-nested-inline-secret"
+					}
+				}]
+			}`))
+		case "/products/p-nested":
+			_, _ = w.Write([]byte(`{
+				"product": {
+					"id": "p-nested",
+					"name": "Wrapped Detail Product",
+					"price": 21.5,
+					"stock": 7,
+					"inStock": true,
+					"meta": {"cookie": "session=supersecretcookie", "region": "Global"}
+				}
+			}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	sup := &db.Supplier{
+		ID:      99,
+		Name:    "SecVendor",
+		Adapter: "generic_http",
+		BaseURL: srv.URL,
+		APIKey:  "sup-key-99",
+		ConfigJSON: `{
+			"currency": "CNY",
+			"catalog": {"path": "/products", "items_path": "products"},
+			"product": {"path": "/products/{upstream_sku}"}
+		}`,
+		Enabled: true,
+	}
+	adapter, err := BuildAdapter(sup, WithHTTPClient(srv.Client()), WithAllowPrivate(true))
+	if err != nil {
+		t.Fatalf("BuildAdapter: %v", err)
+	}
+
+	items, err := adapter.ListProducts(context.Background())
+	if err != nil {
+		t.Fatalf("ListProducts: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected 1 catalog item, got %d", len(items))
+	}
+	rawJSON, _ := json.Marshal(items[0].Raw)
+	rawStr := string(rawJSON)
+	for _, leak := range []string{"top-secret-nested-key", "top-secret-nested-tok", "nested-array-password", "sk-nested-inline-secret"} {
+		if strings.Contains(rawStr, leak) {
+			t.Fatalf("catalog Raw leaked nested secret %q: %s", leak, rawStr)
+		}
+	}
+	if !strings.Contains(rawStr, "visible") {
+		t.Fatalf("expected non-secret nested value to be preserved: %s", rawStr)
+	}
+
+	// Wrapped {"product": {...}} detail unwraps price/name/stock and strips nested cookie
+	det, err := adapter.GetProduct(context.Background(), "p-nested")
+	if err != nil {
+		t.Fatalf("GetProduct: %v", err)
+	}
+	if det.Name != "Wrapped Detail Product" || det.Price == nil || *det.Price != 21.5 || det.Stock == nil || *det.Stock != 7 {
+		t.Fatalf("GetProduct failed to unwrap product wrapper: %+v", det)
+	}
+	detRaw, _ := json.Marshal(det.Raw)
+	if strings.Contains(string(detRaw), "supersecretcookie") {
+		t.Fatalf("GetProduct Raw leaked nested cookie: %s", string(detRaw))
+	}
+}
+
+func TestWebhookDoubleBracesAndDryRunPreviewPlaceholders(t *testing.T) {
+	prod := &db.Product{
+		SKUCode:             "SKU-WH-DBL",
+		WebhookBodyTemplate: `{"order_no":"{{order_no}}","sku":"{sku_code}","amount":{{amount_cny}},"qty":{quantity}}`,
+	}
+	payload, err := BuildWebhookPayload(prod, WebhookRequest{
+		OrderNo:   "ORD-9988",
+		AmountCNY: 29.5,
+		Quantity:  2,
+	})
+	if err != nil {
+		t.Fatalf("BuildWebhookPayload: %v", err)
+	}
+	if payload["order_no"] != "ORD-9988" || payload["sku"] != "SKU-WH-DBL" {
+		t.Fatalf("double/single brace substitution failed: %+v", payload)
+	}
+
+	rendered := RenderDryRunPreview("您的兑换码：{{codes}}，订单号：{{order_no}}，数量：{quantity}", "SAMPLE-CODE-1")
+	if strings.Contains(rendered, "{{") || strings.Contains(rendered, "{quantity}") {
+		t.Fatalf("RenderDryRunPreview left unexpanded placeholders: %q", rendered)
+	}
+	if !strings.Contains(rendered, "SAMPLE-CODE-1") || !strings.Contains(rendered, "DRYRUN-ORDER-001") {
+		t.Fatalf("RenderDryRunPreview missing expanded values: %q", rendered)
+	}
+}
+
+func TestGenericHTTPMapProductNestedDeliveryObject(t *testing.T) {
+	sup := &db.Supplier{
+		ID:         7,
+		Name:       "NestedDeliveryVendor",
+		Adapter:    "generic_http",
+		BaseURL:    "https://example.com/v1",
+		ConfigJSON: `{"currency":"USD","fx":7.1}`,
+	}
+	adp, err := BuildAdapter(sup)
+	if err != nil {
+		t.Fatalf("BuildAdapter: %v", err)
+	}
+	ga := adp.(*GenericHTTPAdapter)
+
+	instantItem := map[string]any{
+		"id":                         "p1",
+		"name":                       "Instant Item",
+		"price":                      0.25,
+		"inStock":                    true,
+		"delivery":                   map[string]any{"type": "instant"},
+		"requiresEmailActivation":    false,
+		"requiresSupplierActivation": false,
+	}
+	p1 := ga.mapProduct(instantItem, nil, "")
+	if p1.DeliveryType != "instant" || p1.AutoDelivery == nil || !*p1.AutoDelivery {
+		t.Fatalf("expected DeliveryType=instant and AutoDelivery=true, got %+v", p1)
+	}
+
+	manualItem := map[string]any{
+		"id":                         "p2",
+		"name":                       "Email Activation Item",
+		"price":                      0.60,
+		"inStock":                    true,
+		"delivery":                   map[string]any{"type": "instant"},
+		"requiresEmailActivation":    true,
+		"requiresSupplierActivation": false,
+		"activationPrompt":           "Provide buyer email",
+	}
+	p2 := ga.mapProduct(manualItem, nil, "")
+	if p2.DeliveryType != "instant" || p2.AutoDelivery == nil || *p2.AutoDelivery {
+		t.Fatalf("expected AutoDelivery=false when requiresEmailActivation=true, got %+v", p2)
+	}
+	if p2.DeliveryInstructions != "Provide buyer email" {
+		t.Fatalf("expected activationPrompt extracted, got %q", p2.DeliveryInstructions)
+	}
+}

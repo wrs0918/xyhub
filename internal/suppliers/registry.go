@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -23,7 +25,88 @@ import (
 const (
 	// MaxResponseBytes caps upstream HTTP responses at 2MB.
 	MaxResponseBytes = 2 * 1024 * 1024
+	maxDrainBytes    = 64 * 1024
 )
+
+var (
+	blockedMetadataHosts = map[string]struct{}{
+		"metadata.google.internal": {},
+		"metadata":                 {},
+		"instance-data":            {},
+	}
+	sharedPublicTransport  = newPooledSupplierTransport(false)
+	sharedPrivateTransport = newPooledSupplierTransport(true)
+	sharedPublicClient     = &http.Client{Transport: sharedPublicTransport, CheckRedirect: noRedirectPolicy}
+	sharedPrivateClient    = &http.Client{Transport: sharedPrivateTransport, CheckRedirect: noRedirectPolicy}
+)
+
+func noRedirectPolicy(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func newPooledSupplierTransport(allowPrivate bool) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return &http.Transport{
+		Proxy:                 nil, // never inherit arbitrary env proxy on SSRF-guarded supplier calls
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if _, blocked := blockedMetadataHosts[strings.ToLower(strings.TrimSpace(host))]; blocked {
+				return nil, fmt.Errorf("%w: 禁止访问云元数据地址 %s", security.ErrSSRFBlocked, host)
+			}
+			if ip, err := netip.ParseAddr(host); err == nil {
+				if err := security.CheckIP(ip, allowPrivate, host); err != nil {
+					return nil, err
+				}
+				return dialer.DialContext(ctx, network, addr)
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				if err := security.CheckIP(ip, allowPrivate, host); err != nil {
+					return nil, err
+				}
+			}
+			for _, ip := range ips {
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+				if err == nil {
+					return conn, nil
+				}
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
+}
+
+func sharedSafeHTTPClient(allowPrivate bool) *http.Client {
+	if allowPrivate {
+		return sharedPrivateClient
+	}
+	return sharedPublicClient
+}
+
+func drainAndCloseBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	defer body.Close()
+	if _, err := io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes)); err != nil {
+		return
+	}
+}
 
 // BuildOption configures how a SupplierAdapter is constructed (primarily for testing).
 type BuildOption func(*buildOptions)
@@ -226,13 +309,11 @@ func (h *supplierHTTP) request(
 
 	client := h.customClient
 	if client == nil {
-		client = security.NewSafeHTTPClient(h.timeout, h.allowPrivate)
+		client = sharedSafeHTTPClient(h.allowPrivate)
 	} else {
-		// Copy client with redirects disabled so tests still enforce no-redirect policy.
+		// Copy client with redirects disabled so tests still enforce no-redirect policy while sharing customClient.Transport.
 		cp := *client
-		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
+		cp.CheckRedirect = noRedirectPolicy
 		if cp.Timeout <= 0 {
 			cp.Timeout = h.timeout
 		}
@@ -256,7 +337,7 @@ func (h *supplierHTTP) request(
 			Ambiguous: ambiguousOnFailure,
 		}
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseBody(resp.Body)
 
 	// Read up to MaxResponseBytes + 1 to detect oversize responses cleanly.
 	limited, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
@@ -301,7 +382,7 @@ var fullPlaceholderRe = regexp.MustCompile(`^\{([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za
 // ParseJSONMap parses a JSON object string into a map, returning an empty map on error.
 func ParseJSONMap(raw string) map[string]any {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || trimmed == "{}" {
 		return map[string]any{}
 	}
 	var out map[string]any

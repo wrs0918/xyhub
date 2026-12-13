@@ -92,7 +92,9 @@ func BuildWebhookPayload(product *db.Product, req WebhookRequest) (map[string]an
 	}
 	rendered := tmpl
 	for k, v := range subs {
-		rendered = strings.ReplaceAll(rendered, "{"+k+"}", jsonEscapeInline(v))
+		escaped := jsonEscapeInline(v)
+		rendered = strings.ReplaceAll(rendered, "{{"+k+"}}", escaped)
+		rendered = strings.ReplaceAll(rendered, "{"+k+"}", escaped)
 	}
 	var parsed map[string]any
 	dec := json.NewDecoder(strings.NewReader(rendered))
@@ -276,12 +278,10 @@ func CallWebhookSupplier(ctx context.Context, product *db.Product, req WebhookRe
 
 	client := bo.httpClient
 	if client == nil {
-		client = security.NewSafeHTTPClient(timeout, allowPriv)
+		client = sharedSafeHTTPClient(allowPriv)
 	} else {
 		cp := *client
-		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
+		cp.CheckRedirect = noRedirectPolicy
 		client = &cp
 	}
 
@@ -293,7 +293,7 @@ func CallWebhookSupplier(ctx context.Context, product *db.Product, req WebhookRe
 			Message:   fmt.Sprintf("外部货源请求失败: %s", security.Redact(err.Error(), secrets...)),
 		}
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseBody(resp.Body)
 
 	limited, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {

@@ -514,6 +514,23 @@ type LiveChatEvent struct {
 	OrderID        string         `json:"order_id"`
 	IsPaidEvent    bool           `json:"is_paid_event"`
 	AmountCNY      *float64       `json:"amount_cny"`
+	UnreadCount    *int           `json:"unread_count,omitempty"`
+	HasReadStatus  bool           `json:"has_read_status,omitempty"`
+}
+
+// LiveWSStateEvent represents a non-message LWP WebSocket state push event
+// such as peer read receipt (40103), message recall (40104), or self read/clearRedPoint (40004/40102).
+type LiveWSStateEvent struct {
+	Kind           string   `json:"kind"` // "peer_read" | "recall" | "self_read"
+	ConversationID string   `json:"conversation_id"`
+	MessageID      string   `json:"message_id,omitempty"`
+	MessageIDs     []string `json:"message_ids,omitempty"`
+	UnreadCount    int      `json:"unread_count,omitempty"`
+	SenderUID      string   `json:"sender_uid,omitempty"`
+	OperatorUID    string   `json:"operator_uid,omitempty"`
+	OriginText     string   `json:"origin_text,omitempty"`
+	CreateAtMS     int64    `json:"create_at_ms,omitempty"`
+	EventTimeMS    int64    `json:"event_time_ms,omitempty"`
 }
 
 // normalizeIMMessageID normalizes a Goofish IM message ID:
@@ -745,6 +762,10 @@ func NormalizeMessage(raw map[string]any, myIDs map[string]bool, role, peerID st
 		}
 	}
 
+	if direction == "system" && msgType == "withdraw" {
+		payload["recalled"] = true
+	}
+
 	return &NormalizedMessage{
 		ExternalID:  externalID,
 		Type:        msgType,
@@ -939,7 +960,8 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 		return nil
 	}
 
-	msgStatus := asInt(firstNonNil(rawUM["msgStatus"], msg["msgStatus"]))
+	msgStatus := asInt(firstNonNil(rawUM["msgStatus"], msg["msgStatus"], rawUM["4"]))
+	readStatus := asInt(firstNonNil(rawUM["readStatus"], rawUM["2"]))
 	payload := make(map[string]any)
 	text := ""
 	msgType := "unknown"
@@ -951,6 +973,50 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 		msgType = "withdraw"
 		ct = CTWithdraw
 		text = "[撤回了一条消息]"
+		payload["recalled"] = true
+		if senderID != "" {
+			if isMe {
+				payload["recalled_direction"] = "out"
+			} else {
+				payload["recalled_direction"] = "in"
+			}
+		}
+		if rf := asMap(firstNonNil(rawUM["recallFeature"], msg["recallFeature"], rawUM["5"])); rf != nil {
+			if opUID := stripGoofishDomain(firstNonEmpty(mapStr(rf, "operatorUid"), mapStr(rf, "4"))); opUID != "" {
+				payload["recalled_by"] = opUID
+			}
+			if rfExt := parseJSONMap(firstNonNil(rf["extension"], rf["5"])); rfExt != nil {
+				if originText := strings.TrimSpace(firstNonEmpty(mapStr(rfExt, "textContent"), mapStr(rfExt, "originText"))); originText != "" {
+					payload["origin_text"] = originText
+				}
+			}
+		}
+		// If origin_text is still empty, check if msg["content"] still carries decodable text.
+		if mapStr(payload, "origin_text") == "" {
+			if rawContent := asMap(msg["content"]); rawContent != nil {
+				eff := rawContent
+				innerCT := asInt(rawContent["contentType"])
+				if innerCT == 101 {
+					if customData := asMap(rawContent["custom"])["data"]; customData != nil {
+						if dec := decodeContentBlob(customData); len(dec) > 0 {
+							if nested := asMap(dec["content"]); nested != nil {
+								eff = nested
+							} else {
+								eff = dec
+							}
+							if eff["contentType"] != nil {
+								innerCT = asInt(eff["contentType"])
+							}
+						}
+					}
+				}
+				if innerCT == CTText {
+					if orig := strings.TrimSpace(mapStr(asMap(eff["text"]), "text")); orig != "" {
+						payload["origin_text"] = orig
+					}
+				}
+			}
+		}
 	} else {
 		content := asMap(msg["content"])
 		if content != nil && content["contentType"] != nil {
@@ -1045,6 +1111,25 @@ func NormalizeIMPaasMessage(rawUM map[string]any, myUID string) *NormalizedMessa
 			direction = "out"
 		} else {
 			direction = "in"
+		}
+	}
+
+	if direction == "out" || direction == "in" {
+		readSetting := asInt(firstNonNil(msg["msgReadStatusSetting"], msg["12"]))
+		recvCnt := asInt(firstNonNil(msg["receiverCount"], msg["7"]))
+		unreadRaw := firstNonNil(msg["unreadCount"], msg["8"])
+		if direction == "out" && readSetting != 2 {
+			if unreadRaw != nil {
+				payload["peer_read"] = asInt(unreadRaw) <= 0
+			} else if readSetting == 1 || recvCnt > 0 {
+				payload["peer_read"] = true
+			}
+		} else if direction == "in" && readSetting != 2 {
+			if readStatus == 2 {
+				payload["self_read"] = true
+			} else if rawUM["readStatus"] != nil || rawUM["2"] != nil || readSetting == 1 {
+				payload["self_read"] = false
+			}
 		}
 	}
 
@@ -1252,6 +1337,11 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 	}
 
 	for _, rawPkg := range packages {
+		if pm := asMap(rawPkg); pm != nil {
+			if ot := asInt(pm["objectType"]); ot != 0 && ot != 40000 {
+				continue
+			}
+		}
 		pkg := decodePackageEntry(rawPkg)
 		if pkg == nil {
 			continue
@@ -1344,6 +1434,29 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 
 		msgType := "text"
 		payload := make(map[string]any)
+		if pkgStatus := asInt(firstNonNil(pkg["4"], pkg["msgStatus"])); pkgStatus == 2 {
+			msgType = "withdraw"
+			payload["recalled"] = true
+			if text == "" {
+				text = "[撤回了一条消息]"
+			}
+		}
+		readSetting := asInt(firstNonNil(message["12"], message["msgReadStatusSetting"]))
+		recvCnt := asInt(firstNonNil(message["7"], message["receiverCount"]))
+		unreadRaw := firstNonNil(message["8"], message["unreadCount"])
+		var unreadPtr *int
+		hasReadStatus := false
+		if readSetting != 2 {
+			if unreadRaw != nil {
+				u := asInt(unreadRaw)
+				unreadPtr = &u
+				hasReadStatus = true
+			} else if readSetting == 1 || recvCnt > 0 {
+				u := 0
+				unreadPtr = &u
+				hasReadStatus = true
+			}
+		}
 		extraTexts := []string{mapStr(bizTag, "taskName"), mapStr(extJSON, "taskName")}
 		contentObj := asMap(message["6"])
 		outerCT := asInt(firstNonNil(contentObj["1"], contentObj["contentType"]))
@@ -1490,10 +1603,180 @@ func ExtractChatEvent(rawFrame any) *LiveChatEvent {
 				OrderID:        orderID,
 				IsPaidEvent:    isPaid,
 				AmountCNY:      amountCNY,
+				UnreadCount:    unreadPtr,
+				HasReadStatus:  hasReadStatus,
 			}
 		}
 	}
 	return nil
+}
+
+func decodeStateObjects(raw any) []map[string]any {
+	if raw == nil {
+		return nil
+	}
+	if slice, ok := raw.([]any); ok {
+		var out []map[string]any
+		for _, item := range slice {
+			if m := decodeContentBlob(item); len(m) > 0 {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	if m := decodeContentBlob(raw); len(m) > 0 {
+		return []map[string]any{m}
+	}
+	return nil
+}
+
+// ExtractWSStateEvents parses non-message LWP WebSocket push packages from syncPushPackage.data:
+//   - objectType 40103: MsgReadToSenderEventModel / MsgReadToSenderListEventModel (peer read receipt)
+//   - objectType 40104: MsgRecallEventModel (message recall)
+//   - objectType 40004 / 40102: ConvClearRedPoint / MsgReadToReader (self read across devices)
+func ExtractWSStateEvents(rawFrame any) []LiveWSStateEvent {
+	frame := normalizeRawFrame(rawFrame)
+	if frame == nil {
+		return nil
+	}
+	var packages []any
+	if body := asMap(frame["body"]); body != nil {
+		packages = asSlice(asMap(body["syncPushPackage"])["data"])
+	} else if spp := asMap(frame["syncPushPackage"]); spp != nil {
+		packages = asSlice(spp["data"])
+	}
+	if len(packages) == 0 {
+		return nil
+	}
+
+	var events []LiveWSStateEvent
+	for _, rawPkg := range packages {
+		pm := asMap(rawPkg)
+		if pm == nil {
+			continue
+		}
+		ot := asInt(pm["objectType"])
+		if ot != 40103 && ot != 40104 && ot != 40004 && ot != 40102 {
+			continue
+		}
+		objs := decodeStateObjects(pm["data"])
+		for _, obj := range objs {
+			switch ot {
+			case 40103:
+				// MsgReadToSenderListEventModel (events / "1" as slice) OR single MsgReadToSenderEventModel ("1" as messageId string)
+				var items []map[string]any
+				if evSlice := asSlice(obj["events"]); len(evSlice) > 0 {
+					for _, rawIt := range evSlice {
+						if it := asMap(rawIt); it != nil {
+							items = append(items, it)
+						}
+					}
+				} else if evSlice := asSlice(obj["1"]); len(evSlice) > 0 {
+					for _, rawIt := range evSlice {
+						if it := asMap(rawIt); it != nil {
+							items = append(items, it)
+						}
+					}
+				} else {
+					items = []map[string]any{obj}
+				}
+				for _, it := range items {
+					msgID := normalizeIMMessageID(firstNonNil(it["messageId"], it["1"]))
+					cid := stripGoofishDomain(firstNonEmpty(mapStr(it, "cid"), mapStr(it, "4")))
+					unread := asInt(firstNonNil(it["unreadCount"], it["3"]))
+					evMS := asInt64(firstNonNil(it["eventTime"], it["6"]))
+					if msgID != "" && unread <= 0 {
+						events = append(events, LiveWSStateEvent{
+							Kind:           "peer_read",
+							ConversationID: cid,
+							MessageID:      msgID,
+							UnreadCount:    unread,
+							EventTimeMS:    evMS,
+						})
+					}
+				}
+
+			case 40104:
+				msgID := normalizeIMMessageID(firstNonNil(obj["messageId"], obj["1"]))
+				cid := stripGoofishDomain(firstNonEmpty(mapStr(obj, "cid"), mapStr(obj, "2")))
+				opUID := stripGoofishDomain(firstNonEmpty(mapStr(obj, "operatorUid"), mapStr(obj, "4")))
+				evMS := asInt64(firstNonNil(obj["eventTime"], obj["5"]))
+				senderUID := stripGoofishDomain(firstNonEmpty(mapStr(obj, "senderUid"), mapStr(obj, "6")))
+				createMS := asInt64(firstNonNil(obj["createAt"], obj["7"]))
+				originText := ""
+				if rf := asMap(firstNonNil(obj["recallFeature"], obj["8"])); rf != nil {
+					if rfExt := parseJSONMap(firstNonNil(rf["extension"], rf["5"])); rfExt != nil {
+						originText = strings.TrimSpace(firstNonEmpty(mapStr(rfExt, "textContent"), mapStr(rfExt, "originText")))
+					}
+					if opUID == "" {
+						opUID = stripGoofishDomain(firstNonEmpty(mapStr(rf, "operatorUid"), mapStr(rf, "4")))
+					}
+				}
+				if msgID != "" || cid != "" {
+					events = append(events, LiveWSStateEvent{
+						Kind:           "recall",
+						ConversationID: cid,
+						MessageID:      msgID,
+						SenderUID:      senderUID,
+						OperatorUID:    opUID,
+						OriginText:     originText,
+						CreateAtMS:     createMS,
+						EventTimeMS:    evMS,
+					})
+				}
+
+			case 40004:
+				var items []map[string]any
+				if evSlice := asSlice(obj["events"]); len(evSlice) > 0 {
+					for _, rawIt := range evSlice {
+						if it := asMap(rawIt); it != nil {
+							items = append(items, it)
+						}
+					}
+				} else if evSlice := asSlice(obj["1"]); len(evSlice) > 0 {
+					for _, rawIt := range evSlice {
+						if it := asMap(rawIt); it != nil {
+							items = append(items, it)
+						}
+					}
+				} else {
+					items = []map[string]any{obj}
+				}
+				for _, it := range items {
+					cid := stripGoofishDomain(firstNonEmpty(mapStr(it, "cid"), mapStr(it, "1")))
+					msgID := normalizeIMMessageID(firstNonNil(it["messageId"], it["3"]))
+					evMS := asInt64(firstNonNil(it["eventTime"], it["4"]))
+					if cid != "" {
+						events = append(events, LiveWSStateEvent{
+							Kind:           "self_read",
+							ConversationID: cid,
+							MessageID:      msgID,
+							EventTimeMS:    evMS,
+						})
+					}
+				}
+
+			case 40102:
+				cid := stripGoofishDomain(firstNonEmpty(mapStr(obj, "cid"), mapStr(obj, "3")))
+				evMS := asInt64(firstNonNil(obj["eventTime"], obj["5"]))
+				var msgIDs []string
+				for _, rawID := range asSlice(firstNonNil(obj["messageIds"], obj["1"])) {
+					if id := normalizeIMMessageID(rawID); id != "" {
+						msgIDs = append(msgIDs, id)
+					}
+				}
+				if cid != "" || len(msgIDs) > 0 {
+					events = append(events, LiveWSStateEvent{
+						Kind:           "self_read",
+						ConversationID: cid,
+						MessageIDs:     msgIDs,
+						EventTimeMS:    evMS,
+					})
+				}
+			}
+		}
+	}
+	return events
 }
 
 // UpsertChatConversation persists a NormalizedSession to chat_conversations,
@@ -1505,21 +1788,22 @@ func UpsertChatConversation(ctx context.Context, store *db.Store, accountDBID in
 	s.ConversationID = stripGoofishDomain(s.ConversationID)
 	s.PeerID = stripGoofishDomain(s.PeerID)
 
+	rdb := store.Reader()
+
 	// 1. Resolve empty Role via platform_items / orders, defaulting to "seller".
 	if s.Role == "" {
 		var existingRole string
-		_ = store.DB.QueryRowContext(ctx, `SELECT role FROM chat_conversations WHERE account_id = ? AND conversation_id = ?`, accountDBID, s.ConversationID).Scan(&existingRole)
-		if existingRole != "" {
+		if qErr := rdb.QueryRowContext(ctx, `SELECT role FROM chat_conversations WHERE account_id = ? AND conversation_id = ?`, accountDBID, s.ConversationID).Scan(&existingRole); qErr == nil && existingRole != "" {
 			s.Role = existingRole
 		} else if s.ItemID != "" {
 			var found int
-			if err := store.DB.QueryRowContext(ctx, `SELECT 1 FROM platform_items WHERE account_id = ? AND item_id = ? LIMIT 1`, accountDBID, s.ItemID).Scan(&found); err == nil {
+			if err := rdb.QueryRowContext(ctx, `SELECT 1 FROM platform_items WHERE account_id = ? AND item_id = ? LIMIT 1`, accountDBID, s.ItemID).Scan(&found); err == nil {
 				s.Role = "seller"
 			}
 		}
 		if s.Role == "" && s.OrderNo != "" {
 			var found int
-			if err := store.DB.QueryRowContext(ctx, `SELECT 1 FROM orders WHERE account_id = ? AND order_no = ? LIMIT 1`, accountDBID, s.OrderNo).Scan(&found); err == nil {
+			if err := rdb.QueryRowContext(ctx, `SELECT 1 FROM orders WHERE account_id = ? AND order_no = ? LIMIT 1`, accountDBID, s.OrderNo).Scan(&found); err == nil {
 				s.Role = "seller"
 			}
 		}
@@ -1531,7 +1815,7 @@ func UpsertChatConversation(ctx context.Context, store *db.Store, accountDBID in
 	// 2. Enrich empty ItemTitle / ItemImage from platform_items or orders.
 	if (s.ItemTitle == "" || s.ItemImage == "") && s.ItemID != "" {
 		var piTitle, piImgs string
-		if err := store.DB.QueryRowContext(ctx, `SELECT title, image_urls_json FROM platform_items WHERE account_id = ? AND item_id = ? LIMIT 1`, accountDBID, s.ItemID).Scan(&piTitle, &piImgs); err == nil {
+		if err := rdb.QueryRowContext(ctx, `SELECT title, image_urls_json FROM platform_items WHERE account_id = ? AND item_id = ? LIMIT 1`, accountDBID, s.ItemID).Scan(&piTitle, &piImgs); err == nil {
 			if s.ItemTitle == "" && piTitle != "" {
 				s.ItemTitle = piTitle
 			}
@@ -1547,9 +1831,9 @@ func UpsertChatConversation(ctx context.Context, store *db.Store, accountDBID in
 		var oTitle, oImage, oNick, oOrderNo string
 		var qErr error
 		if s.OrderNo != "" {
-			qErr = store.DB.QueryRowContext(ctx, `SELECT item_title, item_image, buyer_nick, order_no FROM orders WHERE account_id = ? AND order_no = ? LIMIT 1`, accountDBID, s.OrderNo).Scan(&oTitle, &oImage, &oNick, &oOrderNo)
+			qErr = rdb.QueryRowContext(ctx, `SELECT item_title, item_image, buyer_nick, order_no FROM orders WHERE account_id = ? AND order_no = ? LIMIT 1`, accountDBID, s.OrderNo).Scan(&oTitle, &oImage, &oNick, &oOrderNo)
 		} else {
-			qErr = store.DB.QueryRowContext(ctx, `SELECT item_title, item_image, buyer_nick, order_no FROM orders WHERE account_id = ? AND buyer_id = ? ORDER BY id DESC LIMIT 1`, accountDBID, s.PeerID).Scan(&oTitle, &oImage, &oNick, &oOrderNo)
+			qErr = rdb.QueryRowContext(ctx, `SELECT item_title, item_image, buyer_nick, order_no FROM orders WHERE account_id = ? AND buyer_id = ? ORDER BY id DESC LIMIT 1`, accountDBID, s.PeerID).Scan(&oTitle, &oImage, &oNick, &oOrderNo)
 		}
 		if qErr == nil {
 			if s.ItemTitle == "" && oTitle != "" {
@@ -1632,6 +1916,12 @@ func BackfillOrderConversationID(ctx context.Context, store *db.Store, accountDB
 	}
 }
 
+// IsSyntheticExternalID reports whether extID is a locally synthesized placeholder ID
+// rather than a canonical Goofish/LWP server messageId.
+func IsSyntheticExternalID(extID string) bool {
+	return isSyntheticExternalID(extID)
+}
+
 func isSyntheticExternalID(extID string) bool {
 	s := strings.TrimSpace(extID)
 	for _, p := range []string{"manual-", "autoreply-", "live-", "lwp-", "fulfill-", "im-", "v-"} {
@@ -1711,7 +2001,8 @@ func hasConflictingMediaURLs(existingPayloadJSON string, incomingPayload map[str
 
 func mergeMessagePayloadJSON(existingPayload string, incoming map[string]any) string {
 	merged := make(map[string]any)
-	if prevMap := parseJSONMap(existingPayload); prevMap != nil {
+	prevMap := parseJSONMap(existingPayload)
+	if prevMap != nil {
 		for k, v := range prevMap {
 			if !isEmptyPayloadVal(v) {
 				merged[k] = v
@@ -1721,6 +2012,14 @@ func mergeMessagePayloadJSON(existingPayload string, incoming map[string]any) st
 	for k, v := range incoming {
 		if !isEmptyPayloadVal(v) {
 			merged[k] = v
+		}
+	}
+	// Monotonic state flags: never revert true -> false on stale echoes or out-of-order syncs.
+	if prevMap != nil {
+		for _, monoKey := range []string{"peer_read", "recalled", "self_read"} {
+			if asBool(prevMap[monoKey]) {
+				merged[monoKey] = true
+			}
 		}
 	}
 	if len(merged) == 0 {
@@ -1734,33 +2033,69 @@ func mergeMessagePayloadJSON(existingPayload string, incoming map[string]any) st
 }
 
 func updateMatchedChatMessage(ctx context.Context, store *db.Store, accountDBID, existingID int64, existingExtID, existingType, existingDir, existingContent, existingPayload string, m NormalizedMessage) error {
-	mergedPayload := mergeMessagePayloadJSON(existingPayload, m.Payload)
+	incomingPayload := m.Payload
+	if strings.HasPrefix(existingExtID, "fulfill-") && m.ExternalID != "" && !isSyntheticExternalID(m.ExternalID) {
+		cp := make(map[string]any, len(m.Payload)+1)
+		for k, v := range m.Payload {
+			cp[k] = v
+		}
+		cp["server_msg_id"] = m.ExternalID
+		incomingPayload = cp
+	}
+	isRecallUpdate := m.Type == "withdraw" || asBool(incomingPayload["recalled"])
+	if isRecallUpdate {
+		cp := make(map[string]any, len(incomingPayload)+1)
+		for k, v := range incomingPayload {
+			cp[k] = v
+		}
+		cp["recalled"] = true
+		incomingPayload = cp
+	}
+
+	mergedPayload := mergeMessagePayloadJSON(existingPayload, incomingPayload)
 
 	newExtID := existingExtID
 	if !strings.HasPrefix(existingExtID, "fulfill-") && m.ExternalID != "" && m.ExternalID != existingExtID && !isSyntheticExternalID(m.ExternalID) {
 		var conflictID int64
-		if err := store.DB.QueryRowContext(ctx, `SELECT id FROM messages WHERE account_id = ? AND external_id = ?`, accountDBID, m.ExternalID).Scan(&conflictID); err != nil || conflictID == 0 || conflictID == existingID {
+		if err := store.Reader().QueryRowContext(ctx, `SELECT id FROM messages WHERE account_id = ? AND external_id = ?`, accountDBID, m.ExternalID).Scan(&conflictID); err != nil || conflictID == 0 || conflictID == existingID {
 			newExtID = m.ExternalID
 		}
 	}
 
 	existingWeakType := existingType == "" || existingType == "unknown" || existingType == "tip"
-	upgradeToMedia := isMediaMsgType(m.Type) && (existingWeakType || isMediaPlaceholder(existingContent) || (m.Type == "audio" && existingType != "audio"))
+	upgradeToMedia := !isRecallUpdate && isMediaMsgType(m.Type) && (existingWeakType || isMediaPlaceholder(existingContent) || (m.Type == "audio" && existingType != "audio"))
 	newType := existingType
 	newDir := existingDir
-	if (existingWeakType && m.Type != "" && m.Type != "unknown") || upgradeToMedia {
-		newType = m.Type
-		if m.Direction != "" {
-			newDir = m.Direction
+	newContent := existingContent
+
+	if isRecallUpdate {
+		// Preserve already-captured original message content, type, and direction;
+		// only enrich if the existing row was empty or a withdraw placeholder and origin_text is available.
+		originText := strings.TrimSpace(mapStr(incomingPayload, "origin_text"))
+		if (strings.TrimSpace(existingContent) == "" || strings.TrimSpace(existingContent) == "[撤回了一条消息]") && originText != "" {
+			newContent = originText
+			if existingType == "" || existingType == "unknown" || existingType == "withdraw" {
+				newType = "text"
+			}
+			if rd := strings.TrimSpace(mapStr(incomingPayload, "recalled_direction")); (rd == "in" || rd == "out") && (existingDir == "" || existingDir == "system") {
+				newDir = rd
+			}
+		}
+	} else {
+		if (existingWeakType && m.Type != "" && m.Type != "unknown") || upgradeToMedia {
+			newType = m.Type
+			if m.Direction != "" {
+				newDir = m.Direction
+			}
+		}
+		if m.Content != "" && (strings.TrimSpace(existingContent) == "" || existingWeakType) {
+			newContent = m.Content
 		}
 	}
-	newContent := existingContent
-	if m.Content != "" && (strings.TrimSpace(existingContent) == "" || existingWeakType) {
-		newContent = m.Content
-	}
+
 	newPayload := existingPayload
 	trimmedOld := strings.TrimSpace(existingPayload)
-	if mergedPayload != "{}" && (trimmedOld == "" || trimmedOld == "{}" || existingWeakType || upgradeToMedia || mergedPayload != trimmedOld) {
+	if mergedPayload != "{}" && (trimmedOld == "" || trimmedOld == "{}" || existingWeakType || upgradeToMedia || isRecallUpdate || mergedPayload != trimmedOld) {
 		newPayload = mergedPayload
 	}
 	if strings.TrimSpace(newPayload) == "" {
@@ -1902,6 +2237,45 @@ func UpsertChatMessage(ctx context.Context, store *db.Store, accountDBID int64, 
 		}
 	}
 
+	// 2b. Recalled message fallback: if a local row still had a synthetic ID (e.g. manual-/autoreply-)
+	// before recall synced, match by (conversation_id, recalled_direction, ±10s window) and mark recalled
+	// instead of inserting a duplicate "[撤回了一条消息]" row.
+	isRecallMsg := m.Type == "withdraw" || asBool(m.Payload["recalled"])
+	if isRecallMsg && strings.TrimSpace(m.SessionID) != "" {
+		winStart := db.FormatUTCTime(created.Add(-10 * time.Second))
+		winEnd := db.FormatUTCTime(created.Add(10 * time.Second))
+		recalledDir := strings.TrimSpace(mapStr(m.Payload, "recalled_direction"))
+		originText := strings.TrimSpace(mapStr(m.Payload, "origin_text"))
+		rows, qErr := store.Reader().QueryContext(ctx, `
+			SELECT id, external_id, COALESCE(msg_type, ''), COALESCE(direction, ''), COALESCE(content, ''), COALESCE(payload_json, ''), COALESCE(source, '')
+			FROM messages
+			WHERE account_id = ? AND conversation_id = ? AND direction IN ('in', 'out')
+			  AND created_at BETWEEN ? AND ?
+			ORDER BY id ASC
+		`, accountDBID, m.SessionID, winStart, winEnd)
+		if qErr == nil {
+			var candidates []msgMatchRow
+			for rows.Next() {
+				var r msgMatchRow
+				if rows.Scan(&r.id, &r.externalID, &r.msgType, &r.direction, &r.content, &r.payloadJSON, &r.source) == nil {
+					candidates = append(candidates, r)
+				}
+			}
+			_ = rows.Close()
+			for _, cand := range candidates {
+				if recalledDir != "" && cand.direction != recalledDir {
+					continue
+				}
+				if (originText != "" && strings.TrimSpace(cand.content) == originText) || isEchoSyntheticExternalID(cand.externalID) {
+					if uErr := updateMatchedChatMessage(ctx, store, accountDBID, cand.id, cand.externalID, cand.msgType, cand.direction, cand.content, cand.payloadJSON, m); uErr != nil {
+						return false, uErr
+					}
+					return false, nil
+				}
+			}
+		}
+	}
+
 	// 3. Insert new message row.
 	payloadStr := mergeMessagePayloadJSON("", m.Payload)
 	res, err := store.DB.ExecContext(ctx, `
@@ -1910,11 +2284,11 @@ func UpsertChatMessage(ctx context.Context, store *db.Store, accountDBID int64, 
 		 handled, created_at, msg_type, source, payload_json, sender_nick, platform_version)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(account_id, external_id) DO UPDATE SET
-			direction = excluded.direction,
-			msg_type = excluded.msg_type,
-			content = CASE WHEN excluded.content != '' THEN excluded.content ELSE messages.content END,
+			direction = CASE WHEN excluded.msg_type = 'withdraw' AND messages.direction IN ('in', 'out') THEN messages.direction ELSE excluded.direction END,
+			msg_type = CASE WHEN excluded.msg_type = 'withdraw' AND messages.msg_type NOT IN ('', 'unknown', 'tip', 'withdraw') THEN messages.msg_type ELSE excluded.msg_type END,
+			content = CASE WHEN excluded.msg_type = 'withdraw' AND TRIM(COALESCE(messages.content, '')) NOT IN ('', '[撤回了一条消息]') THEN messages.content WHEN excluded.content != '' THEN excluded.content ELSE messages.content END,
 			payload_json = CASE WHEN TRIM(COALESCE(excluded.payload_json, '')) NOT IN ('', '{}') THEN excluded.payload_json ELSE messages.payload_json END
-		WHERE messages.msg_type IN ('unknown', 'tip') OR TRIM(COALESCE(messages.payload_json, '')) IN ('', '{}')
+		WHERE messages.msg_type IN ('unknown', 'tip') OR TRIM(COALESCE(messages.payload_json, '')) IN ('', '{}') OR excluded.msg_type = 'withdraw'
 	`, accountDBID, m.ExternalID, m.SessionID, m.SenderID, m.SenderNick, m.ItemID, m.Direction, m.Content,
 		db.FormatUTCTime(created), m.Type, incomingSource, payloadStr, m.SenderNick, m.Version)
 	if err != nil {
@@ -2037,19 +2411,31 @@ func DeduplicateChatMessages(ctx context.Context, store *db.Store, accountDBID i
 				keepIdx, dropIdx = i, j
 			}
 
-			// Preserve cached transcript from dropped row if kept row lacks one.
+			// Preserve cached transcript, recall, peer_read, and server_msg_id from dropped row if kept row lacks them.
 			if dropMap := parseJSONMap(all[dropIdx].payloadJSON); dropMap != nil {
-				if tr := strings.TrimSpace(asString(dropMap["transcript"])); tr != "" {
-					keepMap := parseJSONMap(all[keepIdx].payloadJSON)
-					if keepMap == nil {
-						keepMap = make(map[string]any)
+				keepMap := parseJSONMap(all[keepIdx].payloadJSON)
+				if keepMap == nil {
+					keepMap = make(map[string]any)
+				}
+				changed := false
+				if tr := strings.TrimSpace(asString(dropMap["transcript"])); tr != "" && strings.TrimSpace(asString(keepMap["transcript"])) == "" {
+					keepMap["transcript"] = tr
+					changed = true
+				}
+				if srvID := strings.TrimSpace(asString(dropMap["server_msg_id"])); srvID != "" && strings.TrimSpace(asString(keepMap["server_msg_id"])) == "" {
+					keepMap["server_msg_id"] = srvID
+					changed = true
+				}
+				for _, monoKey := range []string{"recalled", "peer_read", "self_read"} {
+					if asBool(dropMap[monoKey]) && !asBool(keepMap[monoKey]) {
+						keepMap[monoKey] = true
+						changed = true
 					}
-					if strings.TrimSpace(asString(keepMap["transcript"])) == "" {
-						keepMap["transcript"] = tr
-						if b, mErr := json.Marshal(keepMap); mErr == nil && len(b) > 0 {
-							all[keepIdx].payloadJSON = string(b)
-							transcriptPatch[all[keepIdx].id] = string(b)
-						}
+				}
+				if changed {
+					if b, mErr := json.Marshal(keepMap); mErr == nil && len(b) > 0 {
+						all[keepIdx].payloadJSON = string(b)
+						transcriptPatch[all[keepIdx].id] = string(b)
 					}
 				}
 			}
@@ -2060,6 +2446,56 @@ func DeduplicateChatMessages(ctx context.Context, store *db.Store, accountDBID i
 			if dropIdx == i {
 				break
 			}
+		}
+	}
+
+	// Collapse any redundant system withdraw row ("[撤回了一条消息]") when an adjacent real message
+	// within ±5s in the same conversation matches its recalled_direction / origin_text / already-recalled state.
+	for i := 0; i < len(all); i++ {
+		if all[i].deleted || !all[i].hasTime || (all[i].msgType != "withdraw" && all[i].content != "[撤回了一条消息]") {
+			continue
+		}
+		wdMap := parseJSONMap(all[i].payloadJSON)
+		wdDir := strings.TrimSpace(mapStr(wdMap, "recalled_direction"))
+		wdOrigin := strings.TrimSpace(mapStr(wdMap, "origin_text"))
+		for j := 0; j < len(all); j++ {
+			if j == i || all[j].deleted || !all[j].hasTime || all[j].conversationID != all[i].conversationID {
+				continue
+			}
+			if all[j].direction != "in" && all[j].direction != "out" {
+				continue
+			}
+			diff := all[i].createdAt.Sub(all[j].createdAt)
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 5*time.Second {
+				continue
+			}
+			if wdDir != "" && all[j].direction != wdDir {
+				continue
+			}
+			targetMap := parseJSONMap(all[j].payloadJSON)
+			matched := asBool(targetMap["recalled"]) ||
+				(wdOrigin != "" && strings.TrimSpace(all[j].content) == wdOrigin) ||
+				isEchoSyntheticExternalID(all[j].externalID)
+			if !matched {
+				continue
+			}
+			if targetMap == nil {
+				targetMap = make(map[string]any)
+			}
+			if !asBool(targetMap["recalled"]) {
+				targetMap["recalled"] = true
+				if b, mErr := json.Marshal(targetMap); mErr == nil && len(b) > 0 {
+					all[j].payloadJSON = string(b)
+					transcriptPatch[all[j].id] = string(b)
+				}
+			}
+			all[i].deleted = true
+			toDelete = append(toDelete, all[i].id)
+			affectedConvs[all[i].conversationID] = true
+			break
 		}
 	}
 
@@ -2081,6 +2517,251 @@ func DeduplicateChatMessages(ctx context.Context, store *db.Store, accountDBID i
 		`, accountDBID, cid, accountDBID, cid)
 	}
 	return len(toDelete)
+}
+
+// ApplyWSStateEvents applies live WebSocket state events (40103 peer_read, 40104 recall,
+// 40004/40102 self_read) to SQLite while respecting single-writer cursor safety.
+func ApplyWSStateEvents(ctx context.Context, store *db.Store, accountDBID int64, myUID string, events []LiveWSStateEvent) {
+	if store == nil || store.DB == nil || accountDBID <= 0 || len(events) == 0 {
+		return
+	}
+	reader := store.Reader()
+	myClean := stripGoofishDomain(myUID)
+	nowUTC := db.NowUTC()
+	nowStr := db.FormatUTCTime(nowUTC)
+
+	type rowTarget struct {
+		id             int64
+		conversationID string
+		payloadJSON    string
+		createdAt      string
+	}
+
+	for _, ev := range events {
+		switch ev.Kind {
+		case "peer_read":
+			if ev.MessageID == "" || ev.UnreadCount > 0 {
+				continue
+			}
+			readAtStr := nowStr
+			if t := MSToTime(ev.EventTimeMS); t != nil {
+				readAtStr = db.FormatUTCTime(*t)
+			}
+			likeSrv := `%"server_msg_id":"` + ev.MessageID + `"%`
+			rows, err := reader.QueryContext(ctx, `
+				SELECT id, conversation_id, COALESCE(payload_json, '{}'), COALESCE(created_at, '')
+				FROM messages
+				WHERE account_id = ?
+				  AND (external_id = ? OR (external_id LIKE 'fulfill-%' AND payload_json LIKE ?))
+			`, accountDBID, ev.MessageID, likeSrv)
+			var targets []rowTarget
+			if err == nil {
+				for rows.Next() {
+					var r rowTarget
+					if rows.Scan(&r.id, &r.conversationID, &r.payloadJSON, &r.createdAt) == nil {
+						targets = append(targets, r)
+					}
+				}
+				_ = rows.Close()
+			}
+			if len(targets) == 0 {
+				continue
+			}
+			var maxCreatedAt string
+			convID := ev.ConversationID
+			for _, t := range targets {
+				merged := mergeMessagePayloadJSON(t.payloadJSON, map[string]any{
+					"peer_read":    true,
+					"peer_read_at": readAtStr,
+				})
+				_, _ = store.DB.ExecContext(ctx, `UPDATE messages SET payload_json = ? WHERE id = ?`, merged, t.id)
+				if convID == "" {
+					convID = t.conversationID
+				}
+				if t.createdAt > maxCreatedAt {
+					maxCreatedAt = t.createdAt
+				}
+			}
+			// In 1:1 chat, reading message N implies earlier unread outbound messages were also viewed.
+			if convID != "" && maxCreatedAt != "" {
+				eRows, eErr := reader.QueryContext(ctx, `
+					SELECT id, COALESCE(payload_json, '{}')
+					FROM messages
+					WHERE account_id = ? AND conversation_id = ? AND direction = 'out'
+					  AND created_at <= ? AND payload_json LIKE '%"peer_read":false%'
+				`, accountDBID, convID, maxCreatedAt)
+				var earlier []rowTarget
+				if eErr == nil {
+					for eRows.Next() {
+						var r rowTarget
+						if eRows.Scan(&r.id, &r.payloadJSON) == nil {
+							earlier = append(earlier, r)
+						}
+					}
+					_ = eRows.Close()
+				}
+				for _, r := range earlier {
+					merged := mergeMessagePayloadJSON(r.payloadJSON, map[string]any{
+						"peer_read":    true,
+						"peer_read_at": readAtStr,
+					})
+					_, _ = store.DB.ExecContext(ctx, `UPDATE messages SET payload_json = ? WHERE id = ?`, merged, r.id)
+				}
+			}
+
+		case "recall":
+			recalledAtStr := nowStr
+			if t := MSToTime(ev.EventTimeMS); t != nil {
+				recalledAtStr = db.FormatUTCTime(*t)
+			}
+			patch := map[string]any{
+				"recalled":    true,
+				"recalled_at": recalledAtStr,
+			}
+			if ev.OperatorUID != "" {
+				patch["recalled_by"] = ev.OperatorUID
+			}
+			if ev.OriginText != "" {
+				patch["origin_text"] = ev.OriginText
+			}
+			isMe := myClean != "" && (ev.SenderUID == myClean || (ev.SenderUID == "" && ev.OperatorUID == myClean))
+			if ev.SenderUID != "" || ev.OperatorUID != "" {
+				if isMe {
+					patch["recalled_direction"] = "out"
+				} else {
+					patch["recalled_direction"] = "in"
+				}
+			}
+
+			var targets []rowTarget
+			if ev.MessageID != "" {
+				likeSrv := `%"server_msg_id":"` + ev.MessageID + `"%`
+				rows, err := reader.QueryContext(ctx, `
+					SELECT id, conversation_id, COALESCE(payload_json, '{}'), COALESCE(created_at, '')
+					FROM messages
+					WHERE account_id = ?
+					  AND (external_id = ? OR (external_id LIKE 'fulfill-%' AND payload_json LIKE ?))
+				`, accountDBID, ev.MessageID, likeSrv)
+				if err == nil {
+					for rows.Next() {
+						var r rowTarget
+						if rows.Scan(&r.id, &r.conversationID, &r.payloadJSON, &r.createdAt) == nil {
+							targets = append(targets, r)
+						}
+					}
+					_ = rows.Close()
+				}
+			}
+			// Fallback: match within ±5s of CreateAtMS in the same conversation.
+			if len(targets) == 0 && ev.ConversationID != "" && ev.CreateAtMS > 0 {
+				if ct := MSToTime(ev.CreateAtMS); ct != nil {
+					winStart := db.FormatUTCTime(ct.Add(-5 * time.Second))
+					winEnd := db.FormatUTCTime(ct.Add(5 * time.Second))
+					wantDir := "in"
+					if isMe {
+						wantDir = "out"
+					}
+					rows, err := reader.QueryContext(ctx, `
+						SELECT id, conversation_id, COALESCE(payload_json, '{}'), COALESCE(created_at, '')
+						FROM messages
+						WHERE account_id = ? AND conversation_id = ? AND direction = ?
+						  AND created_at BETWEEN ? AND ?
+						ORDER BY id DESC LIMIT 1
+					`, accountDBID, ev.ConversationID, wantDir, winStart, winEnd)
+					if err == nil {
+						for rows.Next() {
+							var r rowTarget
+							if rows.Scan(&r.id, &r.conversationID, &r.payloadJSON, &r.createdAt) == nil {
+								targets = append(targets, r)
+							}
+						}
+						_ = rows.Close()
+					}
+				}
+			}
+
+			convID := ev.ConversationID
+			var targetCreatedAt string
+			if len(targets) > 0 {
+				for _, t := range targets {
+					merged := mergeMessagePayloadJSON(t.payloadJSON, patch)
+					_, _ = store.DB.ExecContext(ctx, `UPDATE messages SET payload_json = ? WHERE id = ?`, merged, t.id)
+					if convID == "" {
+						convID = t.conversationID
+					}
+					if t.createdAt > targetCreatedAt {
+						targetCreatedAt = t.createdAt
+					}
+				}
+			} else if convID != "" && ev.MessageID != "" {
+				msgTime := nowUTC
+				if ct := MSToTime(ev.CreateAtMS); ct != nil {
+					msgTime = *ct
+				}
+				targetCreatedAt = db.FormatUTCTime(msgTime)
+				_, _ = UpsertChatMessage(ctx, store, accountDBID, NormalizedMessage{
+					ExternalID: ev.MessageID,
+					SessionID:  convID,
+					SenderID:   firstNonEmpty(ev.SenderUID, ev.OperatorUID),
+					Direction:  "system",
+					Content:    "[撤回了一条消息]",
+					Type:       "withdraw",
+					Payload:    patch,
+					CreatedAt:  &msgTime,
+				}, "live")
+			}
+
+			if convID != "" {
+				var latestID int64
+				var latestCreatedAt string
+				_ = reader.QueryRowContext(ctx, `
+					SELECT id, COALESCE(created_at, '') FROM messages
+					WHERE account_id = ? AND conversation_id = ?
+					ORDER BY created_at DESC, id DESC LIMIT 1
+				`, accountDBID, convID).Scan(&latestID, &latestCreatedAt)
+				isLatest := false
+				for _, t := range targets {
+					if t.id == latestID {
+						isLatest = true
+						break
+					}
+				}
+				if !isLatest && targetCreatedAt != "" && (latestCreatedAt == "" || targetCreatedAt >= latestCreatedAt) {
+					isLatest = true
+				}
+				if isLatest {
+					_, _ = store.DB.ExecContext(ctx, `
+						UPDATE chat_conversations
+						SET last_message = '[撤回了一条消息]', updated_at = ?
+						WHERE account_id = ? AND conversation_id = ?
+					`, nowStr, accountDBID, convID)
+				}
+			}
+
+		case "self_read":
+			if ev.ConversationID != "" {
+				_, _ = store.DB.ExecContext(ctx, `
+					UPDATE chat_conversations
+					SET unread_count = 0, last_read_at = ?, updated_at = ?
+					WHERE account_id = ? AND conversation_id = ?
+				`, nowStr, nowStr, accountDBID, ev.ConversationID)
+			}
+			for _, mid := range ev.MessageIDs {
+				if mid == "" {
+					continue
+				}
+				var id int64
+				var payloadJSON string
+				if err := reader.QueryRowContext(ctx, `
+					SELECT id, COALESCE(payload_json, '{}') FROM messages
+					WHERE account_id = ? AND external_id = ?
+				`, accountDBID, mid).Scan(&id, &payloadJSON); err == nil && id > 0 {
+					merged := mergeMessagePayloadJSON(payloadJSON, map[string]any{"self_read": true})
+					_, _ = store.DB.ExecContext(ctx, `UPDATE messages SET payload_json = ? WHERE id = ?`, merged, id)
+				}
+			}
+		}
+	}
 }
 
 // DeduplicateAllChatMessages runs DeduplicateChatMessages across all accounts present in messages.
@@ -2279,7 +2960,12 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 		buyerAvatar  string
 	}
 	prevMap := make(map[string]prevConvInfo)
-	if pRows, pErr := store.DB.QueryContext(ctx, `SELECT conversation_id, platform_version, sort_index, message_count, buyer_nick, buyer_avatar FROM chat_conversations WHERE account_id = ?`, accountDBID); pErr == nil {
+	func() {
+		pRows, pErr := store.Reader().QueryContext(ctx, `SELECT conversation_id, platform_version, sort_index, message_count, buyer_nick, buyer_avatar FROM chat_conversations WHERE account_id = ?`, accountDBID)
+		if pErr != nil {
+			return
+		}
+		defer pRows.Close()
 		for pRows.Next() {
 			var cid, bnick, bavatar string
 			var ver, sortIdx int64
@@ -2288,8 +2974,8 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 				prevMap[cid] = prevConvInfo{version: ver, sortIndex: sortIdx, messageCount: mCnt, buyerNick: bnick, buyerAvatar: bavatar}
 			}
 		}
-		_ = pRows.Close()
-	}
+		_ = pRows.Err()
+	}()
 
 	maxConvPages := 1
 	convPageSize := 30

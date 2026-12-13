@@ -67,7 +67,7 @@ func StartQRLogin(ctx context.Context, opts *QROptions) (*QRStartResult, error) 
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = newPooledHTTPClient(20 * time.Second)
 	}
 	genURL := opts.GenerateURL
 	if genURL == "" {
@@ -97,7 +97,7 @@ func StartQRLogin(ctx context.Context, opts *QROptions) (*QRStartResult, error) 
 	if err != nil {
 		return nil, fmt.Errorf("获取闲鱼登录二维码失败：%w", err)
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseBody(resp.Body)
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("获取闲鱼登录二维码失败：HTTP %d", resp.StatusCode)
 	}
@@ -185,7 +185,7 @@ func PollQRLogin(ctx context.Context, state *QRLoginState, opts *QROptions) *QRP
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = newPooledHTTPClient(20 * time.Second)
 	}
 	queryURL := opts.QueryURL
 	if queryURL == "" {
@@ -223,7 +223,7 @@ func PollQRLogin(ctx context.Context, state *QRLoginState, opts *QROptions) *QRP
 	if err != nil {
 		return &QRPollResult{Status: "error", Message: fmt.Sprintf("轮询请求失败：%v", err)}
 	}
-	defer resp.Body.Close()
+	defer drainAndCloseBody(resp.Body)
 	if resp.StatusCode >= 400 {
 		return &QRPollResult{Status: "error", Message: fmt.Sprintf("轮询请求失败：HTTP %d", resp.StatusCode)}
 	}
@@ -302,25 +302,9 @@ func PollQRLogin(ctx context.Context, state *QRLoginState, opts *QROptions) *QRP
 			ssoURLs = ssoURLs[:5]
 		}
 		for _, ssoURL := range ssoURLs {
-			if strings.HasPrefix(ssoURL, "//") {
-				ssoURL = "https:" + ssoURL
-			}
-			if !strings.HasPrefix(ssoURL, "http://") && !strings.HasPrefix(ssoURL, "https://") {
-				continue
-			}
-			ssoReq, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ssoURL, nil)
-			if reqErr != nil {
-				continue
-			}
-			ssoReq.Header.Set("User-Agent", DefaultUserAgent)
-			ssoReq.Header.Set("Referer", "https://www.goofish.com/")
-			if currentCookie != "" {
-				ssoReq.Header.Set("Cookie", currentCookie)
-			}
-			if ssoResp, doErr := client.Do(ssoReq); doErr == nil {
-				currentCookie = MergeCookieString(currentCookie, ExtractCookiesFromResponse(ssoResp))
-				_, _ = io.Copy(io.Discard, ssoResp.Body)
-				_ = ssoResp.Body.Close()
+			ssoCookies := fetchSSORedirectCookies(ctx, client, ssoURL, currentCookie)
+			if len(ssoCookies) > 0 {
+				currentCookie = MergeCookieString(currentCookie, ssoCookies)
 			}
 		}
 

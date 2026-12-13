@@ -67,7 +67,7 @@ func RecordOrderUpstreamCost(
 	costCNY = ConvertToCNY(costAmount, curr, fxRate)
 
 	var orderStatus string
-	if qErr := store.DB.QueryRowContext(ctx, `SELECT status FROM orders WHERE id = ?`, orderID).Scan(&orderStatus); qErr != nil {
+	if qErr := store.Reader().QueryRowContext(ctx, `SELECT status FROM orders WHERE id = ?`, orderID).Scan(&orderStatus); qErr != nil {
 		return 0, fmt.Errorf("order %d not found: %w", orderID, qErr)
 	}
 
@@ -212,8 +212,7 @@ func ReconcileSupplierOrders(
 	if histProvider, ok := adapter.(OrderHistoryProvider); ok {
 		fetched, histErr := histProvider.ListOrders(ctx, 200)
 		if histErr != nil {
-			var se *types.SupplierError
-			if errors.As(histErr, &se) && se.Code == "unsupported" {
+			if se, ok := errors.AsType[*types.SupplierError](histErr); ok && se != nil && se.Code == "unsupported" {
 				res.Warnings = append(res.Warnings, se.Message)
 			} else {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("拉取上游订单历史失败: %v", histErr))
@@ -226,34 +225,10 @@ func ReconcileSupplierOrders(
 
 	// 2. Match upstream orders to local orders missing cost_cny.
 	if len(upOrders) > 0 {
-		rows, qErr := store.DB.QueryContext(ctx, `
-			SELECT o.id, o.order_no, o.product_id, COALESCE(p.name, ''), COALESCE(p.upstream_sku, ''),
-			       p.supplier_id, COALESCE(o.item_title, ''), COALESCE(o.quantity, 1), o.status,
-			       COALESCE(o.paid_at, o.order_created_at, o.created_at),
-			       f.cost_cny, COALESCE(f.external_order_id, '')
-			FROM orders o
-			LEFT JOIN products p ON p.id = o.product_id
-			LEFT JOIN fulfillments f ON f.order_id = o.id
-			WHERE LOWER(o.status) NOT IN ('unpaid', 'pending_payment', '待付款', 'closed', '已关闭', '交易关闭', 'cancelled', 'canceled')
-			  AND (f.cost_cny IS NULL OR f.cost_cny <= 0)
-			ORDER BY COALESCE(o.paid_at, o.order_created_at, o.created_at) DESC, o.id DESC
-			LIMIT 500
-		`)
-		if qErr == nil {
-			var candidates []localOrderCandidate
-			for rows.Next() {
-				var c localOrderCandidate
-				var tsStr sql.NullString
-				if rows.Scan(
-					&c.OrderID, &c.OrderNo, &c.ProductID, &c.ProductName, &c.UpstreamSKU,
-					&c.SupplierID, &c.ItemTitle, &c.Quantity, &c.Status,
-					&tsStr, &c.ExistingCost, &c.ExternalOrderID,
-				) == nil {
-					c.OrderTime, _ = db.ParseNullUTCTime(tsStr)
-					candidates = append(candidates, c)
-				}
-			}
-			_ = rows.Close()
+		candidates, qErr := loadLocalReconcileCandidates(ctx, store.Reader())
+		if qErr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("查询本地待对账订单失败: %v", qErr))
+		} else {
 
 			usedLocal := make(map[int64]bool)
 			usedUpstream := make(map[string]bool)
@@ -375,63 +350,117 @@ func ReconcileSupplierOrders(
 	}
 
 	// 3. Refresh products.upstream_cost_cny for products bound to this supplier.
-	pRows, pErr := store.DB.QueryContext(ctx, `
-		SELECT id, upstream_sku, name FROM products WHERE supplier_id = ? AND TRIM(upstream_sku) != ''
-	`, sup.ID)
-	if pErr == nil {
-		type prodRef struct {
-			ID          int64
-			UpstreamSKU string
-			Name        string
-		}
-		var boundProds []prodRef
-		for pRows.Next() {
-			var pr prodRef
-			if pRows.Scan(&pr.ID, &pr.UpstreamSKU, &pr.Name) == nil {
-				boundProds = append(boundProds, pr)
-			}
-		}
-		_ = pRows.Close()
-
-		if len(boundProds) > 0 {
-			catalogMap := make(map[string]types.UpstreamProduct)
-			if adapter.Capabilities().Catalog {
-				if prods, cErr := adapter.ListProducts(ctx); cErr == nil {
-					for _, up := range prods {
-						if up.SKU != "" {
-							catalogMap[strings.ToLower(strings.TrimSpace(up.SKU))] = up
-						}
+	boundProds, pErr := loadSupplierBoundProducts(ctx, store.Reader(), sup.ID)
+	if pErr != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("查询关联商品规则失败: %v", pErr))
+	} else if len(boundProds) > 0 {
+		catalogMap := make(map[string]types.UpstreamProduct)
+		if adapter.Capabilities().Catalog {
+			if prods, cErr := adapter.ListProducts(ctx); cErr == nil {
+				for _, up := range prods {
+					if up.SKU != "" {
+						catalogMap[strings.ToLower(strings.TrimSpace(up.SKU))] = up
 					}
 				}
 			}
-			nowStr := db.FormatUTCTime(db.NowUTC())
-			for _, bp := range boundProds {
-				var upPtr *types.UpstreamProduct
-				if found, ok := catalogMap[strings.ToLower(strings.TrimSpace(bp.UpstreamSKU))]; ok {
-					upPtr = &found
-				} else if adapter.Capabilities().PriceLookup {
-					if looked, gErr := adapter.GetProduct(ctx, bp.UpstreamSKU); gErr == nil {
-						upPtr = looked
-					}
+		}
+		nowStr := db.FormatUTCTime(db.NowUTC())
+		for _, bp := range boundProds {
+			var upPtr *types.UpstreamProduct
+			if found, ok := catalogMap[strings.ToLower(strings.TrimSpace(bp.UpstreamSKU))]; ok {
+				upPtr = &found
+			} else if adapter.Capabilities().PriceLookup {
+				if looked, gErr := adapter.GetProduct(ctx, bp.UpstreamSKU); gErr == nil {
+					upPtr = looked
 				}
-				if upPtr != nil && upPtr.Price != nil && *upPtr.Price > 0 {
-					uCurr := upPtr.Currency
-					if uCurr == "" {
-						uCurr = currency
-					}
-					costCNY := ConvertToCNY(*upPtr.Price, uCurr, fxRate)
-					if _, uErr := store.DB.ExecContext(ctx, `
-						UPDATE products
-						SET upstream_cost_cny = ?, upstream_stock = COALESCE(?, upstream_stock),
-						    upstream_checked_at = ?, updated_at = ?
-						WHERE id = ?
-					`, costCNY, upPtr.Stock, nowStr, nowStr, bp.ID); uErr == nil {
-						res.ProductsUpdated++
-					}
+			}
+			if upPtr != nil && upPtr.Price != nil && *upPtr.Price > 0 {
+				uCurr := upPtr.Currency
+				if uCurr == "" {
+					uCurr = currency
+				}
+				costCNY := ConvertToCNY(*upPtr.Price, uCurr, fxRate)
+				if _, uErr := store.DB.ExecContext(ctx, `
+					UPDATE products
+					SET upstream_cost_cny = ?, upstream_stock = COALESCE(?, upstream_stock),
+					    upstream_checked_at = ?, updated_at = ?
+					WHERE id = ?
+				`, costCNY, upPtr.Stock, nowStr, nowStr, bp.ID); uErr == nil {
+					res.ProductsUpdated++
 				}
 			}
 		}
 	}
 
 	return res, nil
+}
+
+type supplierBoundProdRef struct {
+	ID          int64
+	UpstreamSKU string
+	Name        string
+}
+
+func loadLocalReconcileCandidates(ctx context.Context, rdb *sql.DB) ([]localOrderCandidate, error) {
+	rows, err := rdb.QueryContext(ctx, `
+		SELECT o.id, o.order_no, o.product_id, COALESCE(p.name, ''), COALESCE(p.upstream_sku, ''),
+		       p.supplier_id, COALESCE(o.item_title, ''), COALESCE(o.quantity, 1), o.status,
+		       COALESCE(o.paid_at, o.order_created_at, o.created_at),
+		       f.cost_cny, COALESCE(f.external_order_id, '')
+		FROM orders o
+		LEFT JOIN products p ON p.id = o.product_id
+		LEFT JOIN fulfillments f ON f.order_id = o.id
+		WHERE LOWER(o.status) NOT IN ('unpaid', 'pending_payment', '待付款', 'closed', '已关闭', '交易关闭', 'cancelled', 'canceled')
+		  AND (f.cost_cny IS NULL OR f.cost_cny <= 0)
+		ORDER BY COALESCE(o.paid_at, o.order_created_at, o.created_at) DESC, o.id DESC
+		LIMIT 500
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("query local reconcile candidates: %w", err)
+	}
+	defer rows.Close()
+
+	var candidates []localOrderCandidate
+	for rows.Next() {
+		var c localOrderCandidate
+		var tsStr sql.NullString
+		if err := rows.Scan(
+			&c.OrderID, &c.OrderNo, &c.ProductID, &c.ProductName, &c.UpstreamSKU,
+			&c.SupplierID, &c.ItemTitle, &c.Quantity, &c.Status,
+			&tsStr, &c.ExistingCost, &c.ExternalOrderID,
+		); err != nil {
+			return nil, fmt.Errorf("scan local reconcile candidate: %w", err)
+		}
+		if parsedTS, pErr := db.ParseNullUTCTime(tsStr); pErr == nil {
+			c.OrderTime = parsedTS
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate local reconcile candidates: %w", err)
+	}
+	return candidates, nil
+}
+
+func loadSupplierBoundProducts(ctx context.Context, rdb *sql.DB, supplierID int64) ([]supplierBoundProdRef, error) {
+	pRows, err := rdb.QueryContext(ctx, `
+		SELECT id, upstream_sku, name FROM products WHERE supplier_id = ? AND TRIM(upstream_sku) != ''
+	`, supplierID)
+	if err != nil {
+		return nil, fmt.Errorf("query supplier bound products: %w", err)
+	}
+	defer pRows.Close()
+
+	var boundProds []supplierBoundProdRef
+	for pRows.Next() {
+		var pr supplierBoundProdRef
+		if err := pRows.Scan(&pr.ID, &pr.UpstreamSKU, &pr.Name); err != nil {
+			return nil, fmt.Errorf("scan supplier bound product: %w", err)
+		}
+		boundProds = append(boundProds, pr)
+	}
+	if err := pRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate supplier bound products: %w", err)
+	}
+	return boundProds, nil
 }

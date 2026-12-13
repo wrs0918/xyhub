@@ -57,11 +57,9 @@ func NewAmapInputTipsService(apiKey string) *AmapInputTipsService {
 		k = DefaultAmapKey
 	}
 	return &AmapInputTipsService{
-		APIKey:  k,
-		BaseURL: AmapInputTipsURL,
-		HTTPClient: &http.Client{
-			Timeout: 20 * time.Second,
-		},
+		APIKey:     k,
+		BaseURL:    AmapInputTipsURL,
+		HTTPClient: newPooledHTTPClient(20 * time.Second),
 	}
 }
 
@@ -84,7 +82,7 @@ func (s *AmapInputTipsService) Search(ctx context.Context, keywords, city string
 	}
 	client := s.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = newPooledHTTPClient(20 * time.Second)
 	}
 
 	q := url.Values{}
