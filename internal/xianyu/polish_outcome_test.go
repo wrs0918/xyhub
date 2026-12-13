@@ -71,3 +71,25 @@ func TestPolishBusinessOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestFriendlyPolishError(t *testing.T) {
+	msg, already := friendlyPolishError([]string{"FAIL_BIZ_IDLEITEM_POLISH_AGAIN::宝贝已经擦亮过了，请刷新一下~"}, "")
+	if !already || !strings.Contains(msg, "今天已经擦亮过了") {
+		t.Fatalf("POLISH_AGAIN: got msg=%q already=%v", msg, already)
+	}
+
+	msg2, already2 := friendlyPolishError([]string{"RGV587_ERROR::SM::哎哟喂,被挤爆啦"}, "")
+	if already2 || !strings.Contains(msg2, "滑块") {
+		t.Fatalf("RGV587: got msg=%q already=%v", msg2, already2)
+	}
+
+	msg3, already3 := friendlyPolishError([]string{"FAIL_SYS_SESSION_EXPIRED::Session过期"}, "")
+	if already3 || !strings.Contains(msg3, "登录已过期") {
+		t.Fatalf("SESSION_EXPIRED: got msg=%q already=%v", msg3, already3)
+	}
+
+	msg4, already4 := friendlyPolishError([]string{"FAIL_BIZ_CUSTOM::商品状态不支持"}, "FAIL_BIZ_CUSTOM::商品状态不支持")
+	if already4 || !strings.Contains(msg4, "FAIL_BIZ_CUSTOM::商品状态不支持") {
+		t.Fatalf("unknown code: got msg=%q already=%v", msg4, already4)
+	}
+}

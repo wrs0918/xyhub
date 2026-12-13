@@ -1053,7 +1053,7 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 				res := xianyu.PolishItem(ctx, t.cookie, t.itemID, &xianyu.MTOPOptions{
 					OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, t.accID),
 				})
-				if res.Success {
+				if res.Success || res.AlreadyPolished {
 					nowStr := db.FormatUTCTime(db.NowUTC())
 					if _, uErr := s.Store.DB.ExecContext(ctx, `
 						UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?

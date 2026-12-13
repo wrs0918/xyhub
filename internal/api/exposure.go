@@ -389,14 +389,16 @@ func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Reques
 			rawRet = res.Raw.Ret
 			rawData = res.Raw.Data
 		}
-		if res.Success {
+		if res.Success || res.AlreadyPolished {
 			polished++
 			nowStr := db.FormatUTCTime(db.NowUTC())
 			_, _ = s.Store.DB.ExecContext(ctx, `
 				UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?
 			`, nowStr, nowStr, c.ItemID, c.AccountID)
 			msg := res.Message
-			if msg == "" {
+			if res.AlreadyPolished {
+				msg = "今日已擦亮"
+			} else if msg == "" {
 				msg = "擦亮成功"
 			}
 			results = append(results, polishResult{

@@ -131,9 +131,35 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
       if (res.polished > 0 && res.failed === 0) {
         toast.success(`已擦亮 ${res.polished} 件在售商品`)
       } else if (res.polished > 0) {
-        toast.warning(`擦亮完成：成功 ${res.polished} 件，失败 ${res.failed} 件`)
+        const titleMap = new Map(
+          (insightsQuery.data?.items ?? []).map((it) => [it.item_id, it.title])
+        )
+        const failDesc = (res.results ?? [])
+          .filter((r) => !r.success)
+          .slice(0, 3)
+          .map((r) => {
+            const label = titleMap.get(r.item_id)?.slice(0, 18) || r.item_id
+            return `「${label}」：${r.message || '擦亮失败'}`
+          })
+          .join('；')
+        toast.warning(`擦亮完成：成功 ${res.polished} 件，失败 ${res.failed} 件`, {
+          description: failDesc || undefined,
+        })
       } else if (res.failed > 0) {
-        toast.error(`擦亮失败 ${res.failed} 件，请检查闲鱼账号状态`)
+        const titleMap = new Map(
+          (insightsQuery.data?.items ?? []).map((it) => [it.item_id, it.title])
+        )
+        const failDesc = (res.results ?? [])
+          .filter((r) => !r.success)
+          .slice(0, 3)
+          .map((r) => {
+            const label = titleMap.get(r.item_id)?.slice(0, 18) || r.item_id
+            return `「${label}」：${r.message || '擦亮失败'}`
+          })
+          .join('；')
+        toast.error(`擦亮失败 ${res.failed} 件`, {
+          description: failDesc || '请检查商品状态或稍后重试',
+        })
       } else {
         toast.info('今日在售商品均已擦亮')
       }

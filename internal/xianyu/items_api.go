@@ -665,6 +665,26 @@ func polishBusinessOutcomeDepth(data map[string]any, depth int) (bool, string) {
 	return true, ""
 }
 
+func friendlyPolishError(ret []string, fallback string) (string, bool) {
+	joined := strings.Join(ret, "; ")
+	upper := strings.ToUpper(joined)
+	if strings.Contains(upper, "FAIL_BIZ_IDLEITEM_POLISH_AGAIN") ||
+		strings.Contains(joined, "已经擦亮") ||
+		strings.Contains(joined, "已擦亮") ||
+		strings.Contains(fallback, "已经擦亮") ||
+		strings.Contains(fallback, "已擦亮") {
+		return "今天已经擦亮过了（闲鱼每件商品每天只能擦亮一次）", true
+	}
+	if strings.Contains(upper, "RGV587") || strings.Contains(joined, "滑块") || strings.Contains(fallback, "滑块") {
+		return "触发闲鱼风控滑块验证，请在「账号管理」用托管浏览器完成验证后再试", false
+	}
+	if strings.Contains(upper, "FAIL_SYS_SESSION_EXPIRED") || strings.Contains(upper, "SESSION_EXPIRED") {
+		return "闲鱼登录已过期，请重新扫码登录", false
+	}
+	rawMsg := strings.TrimSpace(firstNonEmpty(fallback, joined, "未知错误"))
+	return "商品擦亮失败：" + rawMsg, false
+}
+
 // PolishItem polishes ("擦亮") an online item via mtop.taobao.idle.item.polish.
 func PolishItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions) *ItemMutationResult {
 	cleanID := strings.TrimSpace(itemID)
@@ -686,18 +706,36 @@ func PolishItem(ctx context.Context, cookie, itemID string, opts *MTOPOptions) *
 
 	if res.Success {
 		if ok, bizMsg := polishBusinessOutcome(res.Data); !ok {
+			msg, already := friendlyPolishError(res.Ret, firstNonEmpty(bizMsg, "业务返回未成功"))
 			return &ItemMutationResult{
-				Success: false,
-				Message: "商品擦亮失败：" + firstNonEmpty(bizMsg, "业务返回未成功"),
-				Raw:     res,
+				Success:         false,
+				AlreadyPolished: already,
+				Message:         msg,
+				Raw:             res,
 			}
 		}
 		return &ItemMutationResult{Success: true, Message: "商品擦亮成功", Raw: res}
 	}
+	if res.SessionExpired {
+		return &ItemMutationResult{
+			Success: false,
+			Message: "闲鱼登录已过期，请重新扫码登录",
+			Raw:     res,
+		}
+	}
+	if res.RGV587 || res.RiskBlocked {
+		return &ItemMutationResult{
+			Success: false,
+			Message: "触发闲鱼风控滑块验证，请在「账号管理」用托管浏览器完成验证后再试",
+			Raw:     res,
+		}
+	}
+	msg, already := friendlyPolishError(res.Ret, res.Error)
 	return &ItemMutationResult{
-		Success: false,
-		Message: "商品擦亮失败：" + firstNonEmpty(res.Error, "未知错误"),
-		Raw:     res,
+		Success:         false,
+		AlreadyPolished: already,
+		Message:         msg,
+		Raw:             res,
 	}
 }
 

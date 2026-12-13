@@ -389,6 +389,8 @@ export interface PolishBatchResultItem {
   item_id: string
   success: boolean
   message: string
+  ret?: string[]
+  data?: Record<string, unknown>
 }
 
 export interface PolishBatchResponse {

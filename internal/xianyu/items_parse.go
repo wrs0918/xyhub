@@ -51,6 +51,7 @@ type ItemDetailResult struct {
 // ItemMutationResult is returned by EditOnlineItem, ShelveItem, UnshelveItem, PolishItem, DeleteItem.
 type ItemMutationResult struct {
 	Success           bool        `json:"success"`
+	AlreadyPolished   bool        `json:"already_polished,omitempty"`
 	Message           string      `json:"message"`
 	UploadedImageURLs []string    `json:"uploaded_image_urls,omitempty"`
 	Raw               *MTOPResult `json:"-"`

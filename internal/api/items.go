@@ -383,6 +383,12 @@ func (s *Server) handlePolishItem(w http.ResponseWriter, r *http.Request) {
 	res := xianyu.PolishItem(ctx, cookie, itemID, &xianyu.MTOPOptions{
 		OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
 	})
+	if res.AlreadyPolished {
+		nowStr := db.FormatUTCTime(db.NowUTC())
+		_, _ = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?`, nowStr, nowStr, itemID, accID)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "今日已擦亮（闲鱼每天限一次）"})
+		return
+	}
 	if !res.Success {
 		writeError(w, http.StatusBadGateway, res.Message)
 		return
