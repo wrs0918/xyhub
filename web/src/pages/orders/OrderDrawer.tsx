@@ -1,27 +1,21 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
-  DollarSign,
   Eye,
   EyeOff,
-  History,
   Loader2,
   Lock,
   MessageCircle,
   MessageSquareHeart,
-  PackageCheck,
   RefreshCw,
   Scale,
   Send,
   ShieldAlert,
   Star,
-  Truck,
   Unlock,
-  Wrench,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -50,15 +44,6 @@ import type {
 } from '@/types/index'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { Input } from '@/components/ui/input'
-import { Skeleton } from '@/components/ui/skeleton'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import {
   Sheet,
   SheetContent,
@@ -70,15 +55,14 @@ import { EvidencePackDialog } from './EvidencePackDialog'
 import {
   classifyOrderTab,
   diagnoseOrderError,
-  formatLogActorLabel,
-  formatLogEventLabel,
-  getConciseErrorTag,
   getFulfillmentStatusMeta,
-  parseLogMetadata,
   type ErrorCategoryDiagnosis,
   type OpenChatTarget,
 } from './orderHelpers'
 import { OrderNudgeDialog } from './OrderNudgeDialog'
+import { OrderDiagnosisPanel } from './OrderDiagnosisPanel'
+import { OrderLogsTimeline } from './OrderLogsTimeline'
+import { OrderAdvancedPanel } from './OrderAdvancedPanel'
 
 export {
   classifyOrderForTab,
@@ -799,145 +783,22 @@ export function OrderDrawer({
                 </div>
               </section>
 
-              {/* SECTION 2: Structured Error Diagnosis Card */}
-              {showDiagnosticCard && (
-                <section
-                  aria-label="异常诊断"
-                  className={cn(
-                    'rounded-lg border border-l-2 p-3.5 space-y-2.5 text-xs',
-                    fsLower === 'failed'
-                      ? 'border-rose-200/90 border-l-rose-500 bg-rose-50/60 dark:border-rose-500/30 dark:border-l-rose-400 dark:bg-rose-500/10'
-                      : 'border-amber-200/90 border-l-amber-500 bg-amber-50/70 dark:border-amber-500/30 dark:border-l-amber-400 dark:bg-amber-500/10'
-                  )}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-semibold text-foreground">
-                      <AlertTriangle
-                        className={cn(
-                          'size-3.5 shrink-0',
-                          fsLower === 'failed'
-                            ? 'text-rose-700 dark:text-rose-400'
-                            : 'text-amber-700 dark:text-amber-400'
-                        )}
-                      />
-                      <span>{diagnosis?.title || fulfillmentMeta?.label || '履约异常'}</span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {diagnosis && (
-                        <StatusBadge
-                          tone={diagnosis.retryable ? 'warning' : 'danger'}
-                          label={diagnosis.retryable ? '可自动重试' : '需修复后补发'}
-                        />
-                      )}
-                      {diagnosis && diagnosis.retryCount > 0 && (
-                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
-                          重试 {diagnosis.retryCount} 次
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <p className="leading-relaxed text-muted-foreground">
-                    {diagnosis?.guidance || fulfillmentMeta?.stageSummary}
-                  </p>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {diagnosis?.ctaLabel && diagnosis?.ctaKind && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="default"
-                          className="h-7 px-2.5 text-xs"
-                          onClick={() => handleDiagnosisFixAction(diagnosis.ctaKind)}
-                        >
-                          <Wrench className="size-3" />
-                          {diagnosis.ctaLabel}
-                        </Button>
-                      )}
-
-                      {diagnosis?.category === 'IM_SEND_REJECTED' && canOpenChat && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="h-7 px-2.5 text-xs"
-                          onClick={handleOpenBuyerChat}
-                        >
-                          <MessageCircle className="size-3" />
-                          手动私信
-                        </Button>
-                      )}
-
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="h-7 px-2.5 text-xs"
-                        disabled={isFulfillDisabled}
-                        onClick={() => handleRequestLiveFulfill(true)}
-                      >
-                        {isLiveFulfillBusy ? (
-                          <Loader2 className="size-3 animate-spin" />
-                        ) : (
-                          <RefreshCw className="size-3" />
-                        )}
-                        立即补发
-                      </Button>
-                    </div>
-
-                    {(diagnosis?.category || diagnosis?.rawDetail) && (
-                      <button
-                        type="button"
-                        onClick={() => setShowDiagRaw((v) => !v)}
-                        className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
-                      >
-                        {showDiagRaw ? (
-                          <ChevronDown className="size-3" />
-                        ) : (
-                          <ChevronRight className="size-3" />
-                        )}
-                        技术错误码
-                      </button>
-                    )}
-                  </div>
-
-                  {showDiagRaw && (diagnosis?.category || diagnosis?.rawDetail) && (
-                    <div className="rounded border border-border bg-background/90 px-2.5 py-2 font-mono text-[11px] text-muted-foreground space-y-0.5 break-all">
-                      {diagnosis?.category && (
-                        <div>
-                          分类：{diagnosis.category}
-                          {diagnosis.code && diagnosis.code !== diagnosis.category
-                            ? ` (${diagnosis.code})`
-                            : ''}
-                          {diagnosis.failedStage ? ` · 阶段 ${diagnosis.failedStage}` : ''}
-                        </div>
-                      )}
-                      {diagnosis?.rawDetail && <div>详情：{diagnosis.rawDetail}</div>}
-                    </div>
-                  )}
-                </section>
-              )}
-
-              {/* Dry-run / Action Result Preview */}
-              {dryRunResult && (
-                <div className="rounded-lg border border-border bg-muted/25 p-3 text-xs space-y-1.5">
-                  <div className="flex items-center justify-between font-medium">
-                    <span>{dryRunResult.dry_run ? '模拟预览结果' : '执行结果'}</span>
-                    <StatusBadge
-                      tone={dryRunResult.ok ? 'success' : 'danger'}
-                      label={dryRunResult.ok ? '成功' : '异常'}
-                    />
-                  </div>
-                  <p className="text-muted-foreground">{dryRunResult.message}</p>
-                  {dryRunResult.preview && (
-                    <pre className="max-h-36 overflow-auto rounded border border-border bg-background p-2 font-mono text-[11px]">
-                      {JSON.stringify(dryRunResult.preview, null, 2)}
-                    </pre>
-                  )}
-                </div>
-              )}
+              {/* SECTION 2: Structured Error Diagnosis Card & Dry-run Preview */}
+              <OrderDiagnosisPanel
+                showDiagnosticCard={showDiagnosticCard}
+                fsLower={fsLower}
+                diagnosis={diagnosis}
+                fulfillmentMeta={fulfillmentMeta}
+                canOpenChat={canOpenChat}
+                isFulfillDisabled={isFulfillDisabled}
+                isLiveFulfillBusy={isLiveFulfillBusy}
+                showDiagRaw={showDiagRaw}
+                onToggleDiagRaw={() => setShowDiagRaw((v) => !v)}
+                onDiagnosisFixAction={handleDiagnosisFixAction}
+                onOpenBuyerChat={handleOpenBuyerChat}
+                onRequestLiveFulfill={() => handleRequestLiveFulfill(true)}
+                dryRunResult={dryRunResult}
+              />
 
               {/* SECTION 3: Horizontal 4-Step Progress Bar (锁货 → 私信 → 发货 → 核销) */}
               <section
@@ -1150,348 +1011,73 @@ export function OrderDrawer({
               </section>
 
               {/* SECTION 4: Full-Link Operation Log Timeline */}
-              <section
-                aria-label="全链路操作日志"
-                className="rounded-lg border border-border bg-card p-3.5 space-y-3 text-xs"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold text-foreground tabular-nums">
-                    全链路操作日志 ({logs.length})
-                  </h3>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                    disabled={orderLogsQuery.isFetching}
-                    onClick={() => void orderLogsQuery.refetch()}
-                  >
-                    <RefreshCw
-                      className={cn('size-3', orderLogsQuery.isFetching && 'animate-spin')}
-                    />
-                    刷新
-                  </Button>
-                </div>
-
-                {/* Compact Platform Milestone Strip */}
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border pb-2.5 text-[11px] text-muted-foreground">
-                  {order.order_created_at && (
-                    <span>
-                      拍下{' '}
-                      <span className="font-mono text-foreground tabular-nums">
-                        {formatDateTime(order.order_created_at)}
-                      </span>
-                    </span>
-                  )}
-                  {order.paid_at && (
-                    <span>
-                      付款{' '}
-                      <span className="font-mono text-foreground tabular-nums">
-                        {formatDateTime(order.paid_at)}
-                      </span>
-                    </span>
-                  )}
-                  {order.shipped_at && (
-                    <span>
-                      发货{' '}
-                      <span className="font-mono text-foreground tabular-nums">
-                        {formatDateTime(order.shipped_at)}
-                      </span>
-                    </span>
-                  )}
-                  {order.completed_at && (
-                    <span>
-                      收货{' '}
-                      <span className="font-mono text-foreground tabular-nums">
-                        {formatDateTime(order.completed_at)}
-                      </span>
-                    </span>
-                  )}
-                </div>
-
-                {orderLogsQuery.isLoading ? (
-                  <div className="space-y-2 py-1">
-                    <Skeleton className="h-11 w-full rounded-md" />
-                    <Skeleton className="h-11 w-full rounded-md" />
-                  </div>
-                ) : logs.length === 0 ? (
-                  <div className="flex items-center gap-2 py-4 text-muted-foreground">
-                    <History className="size-3.5 shrink-0" />
-                    <span>暂无操作日志记录</span>
-                  </div>
-                ) : (
-                  <ol className="relative ml-2 space-y-3 border-l border-border pl-4">
-                    {logs.map((log) => {
-                      const statusNorm = (log.status || 'ok').toLowerCase()
-                      const dotCls =
-                        statusNorm === 'error'
-                          ? 'bg-rose-500'
-                          : statusNorm === 'warn'
-                            ? 'bg-amber-500'
-                            : 'bg-emerald-500'
-                      const metaObj = parseLogMetadata(log.metadata_json)
-                      const isMetaOpen = Boolean(expandedLogIds[log.id])
-                      const errTag = log.error_category
-                        ? getConciseErrorTag(log.error_category)
-                        : null
-
-                      return (
-                        <li key={log.id} className="relative space-y-1">
-                          <span
-                            aria-hidden="true"
-                            className={cn(
-                              'absolute -left-[20.5px] top-1.5 size-2 rounded-full ring-2 ring-card',
-                              dotCls
-                            )}
-                          />
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-medium text-foreground">
-                                {formatLogEventLabel(log.event_type)}
-                              </span>
-                              <Badge
-                                variant="secondary"
-                                className="h-4 px-1.5 text-[10px] font-normal"
-                              >
-                                {formatLogActorLabel(log.actor)}
-                              </Badge>
-                              {log.duration_ms > 0 && (
-                                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
-                                  {log.duration_ms}ms
-                                </span>
-                              )}
-                              {errTag && (
-                                <StatusBadge
-                                  tone="danger"
-                                  label={errTag}
-                                  className="px-1.5 py-0 text-[10px]"
-                                />
-                              )}
-                            </div>
-                            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                              {formatDateTime(log.created_at)}
-                            </span>
-                          </div>
-
-                          {log.summary && (
-                            <p
-                              className={cn(
-                                'leading-relaxed break-words',
-                                statusNorm === 'error'
-                                  ? 'font-medium text-rose-700 dark:text-rose-300'
-                                  : 'text-muted-foreground'
-                              )}
-                            >
-                              {log.summary}
-                            </p>
-                          )}
-
-                          {(metaObj || log.error_category) && (
-                            <div>
-                              <button
-                                type="button"
-                                aria-expanded={isMetaOpen}
-                                onClick={() =>
-                                  setExpandedLogIds((prev) => ({
-                                    ...prev,
-                                    [log.id]: !prev[log.id],
-                                  }))
-                                }
-                                className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
-                              >
-                                {isMetaOpen ? (
-                                  <ChevronDown className="size-3" />
-                                ) : (
-                                  <ChevronRight className="size-3" />
-                                )}
-                                {isMetaOpen ? '收起参数' : '详情参数'}
-                              </button>
-                              {isMetaOpen && (
-                                <pre className="mt-1 max-h-36 overflow-auto rounded-md border border-border bg-muted/35 p-2 font-mono text-[11px] text-foreground">
-                                  {JSON.stringify(
-                                    {
-                                      ...(log.error_category
-                                        ? {
-                                            error_category: log.error_category,
-                                            ...(log.error_code
-                                              ? { error_code: log.error_code }
-                                              : {}),
-                                          }
-                                        : {}),
-                                      ...(metaObj ?? {}),
-                                    },
-                                    null,
-                                    2
-                                  )}
-                                </pre>
-                              )}
-                            </div>
-                          )}
-                        </li>
-                      )
-                    })}
-                  </ol>
-                )}
-              </section>
+              <OrderLogsTimeline
+                order={order}
+                logs={logs}
+                isLoading={orderLogsQuery.isLoading}
+                isFetching={orderLogsQuery.isFetching}
+                expandedLogIds={expandedLogIds}
+                onToggleLogExpanded={(logId) =>
+                  setExpandedLogIds((prev) => ({ ...prev, [logId]: !prev[logId] }))
+                }
+                onRefetch={() => void orderLogsQuery.refetch()}
+              />
 
               {/* SECTION 5: Collapsible Cost & Advanced Controls */}
-              <div className="rounded-lg border border-border bg-card">
-                <button
-                  type="button"
-                  aria-expanded={showAdvancedOps}
-                  onClick={() => setShowAdvancedOps((prev) => !prev)}
-                  className="flex min-h-10 w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer"
-                >
-                  <span>成本记账与调试操作</span>
-                  {showAdvancedOps ? (
-                    <ChevronDown className="size-4 shrink-0" />
-                  ) : (
-                    <ChevronRight className="size-4 shrink-0" />
-                  )}
-                </button>
-
-                {showAdvancedOps && (
-                  <div className="space-y-3.5 border-t border-border p-3.5 text-xs">
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-8 text-xs"
-                        disabled={isDryRunFulfillBusy}
-                        onClick={() => {
-                          void runLocked(dryRunFulfillLockKey, async () => {
-                            try {
-                              await fulfillMutation.mutateAsync({
-                                id: order.id,
-                                dry_run: true,
-                              })
-                            } catch {
-                              // handled by onError
-                            }
-                          })
-                        }}
-                      >
-                        {isDryRunFulfillBusy ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <PackageCheck className="size-3.5" />
-                        )}
-                        {isDryRunFulfillBusy ? '测试中…' : '模拟发货预览'}
-                      </Button>
-
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-8 text-xs"
-                        disabled={isShipDisabled}
-                        onClick={() => {
-                          void runLocked(shipLockKey, async () => {
-                            try {
-                              await shipMutation.mutateAsync({
-                                id: order.id,
-                                dry_run: false,
-                              })
-                            } catch {
-                              // handled by onError
-                            }
-                          })
-                        }}
-                      >
-                        {isShipBusy ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <Truck className="size-3.5" />
-                        )}
-                        {isShipped || isCompleted || isPendingRate
-                          ? '平台已发货'
-                          : isShipBusy
-                            ? '标记中…'
-                            : '仅标记平台发货'}
-                      </Button>
-                    </div>
-
-                    <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
-                      <div className="flex items-center justify-between">
-                        <span className="font-medium text-foreground">进货成本录入</span>
-                        <span className="font-mono tabular-nums text-muted-foreground">
-                          {savedCostCny != null && savedCostCny > 0
-                            ? formatPrice(savedCostCny)
-                            : '未记录'}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Select
-                          value={costCurrency}
-                          onValueChange={(v) => setCostCurrency(v as 'USD' | 'CNY')}
-                        >
-                          <SelectTrigger aria-label="成本币种" className="h-8 w-[88px] text-xs">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="CNY">CNY ¥</SelectItem>
-                            <SelectItem value="USD">USD $</SelectItem>
-                          </SelectContent>
-                        </Select>
-                        <Input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          aria-label="进货成本金额"
-                          value={costInput}
-                          onChange={(e) => setCostInput(e.target.value)}
-                          placeholder={costCurrency === 'USD' ? '0.95' : '6.80'}
-                          className="h-8 font-mono text-xs"
-                        />
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="h-8 shrink-0 text-xs"
-                          disabled={isCostBusy}
-                          onClick={() => {
-                            if (isLocked(costLockKey)) return
-                            const val = Number(costInput)
-                            if (!Number.isFinite(val) || val < 0 || costInput.trim() === '') {
-                              toast.error('请输入有效的成本金额')
-                              return
-                            }
-                            void runLocked(costLockKey, async () => {
-                              try {
-                                await costMutation.mutateAsync({
-                                  id: order.id,
-                                  cost: val,
-                                  currency: costCurrency,
-                                  upstream_order_id: upstreamOrderIdInput.trim() || undefined,
-                                })
-                              } catch {
-                                // handled by onError
-                              }
-                            })
-                          }}
-                        >
-                          {isCostBusy ? (
-                            <Loader2 className="size-3.5 animate-spin" />
-                          ) : (
-                            <DollarSign className="size-3.5" />
-                          )}
-                          保存
-                        </Button>
-                      </div>
-                      <Input
-                        aria-label="上游采购单号"
-                        spellCheck={false}
-                        autoComplete="off"
-                        value={upstreamOrderIdInput}
-                        onChange={(e) => setUpstreamOrderIdInput(e.target.value)}
-                        placeholder="上游采购单号（选填）"
-                        className="h-8 font-mono text-xs"
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
+              <OrderAdvancedPanel
+                showAdvancedOps={showAdvancedOps}
+                onToggleAdvancedOps={() => setShowAdvancedOps((prev) => !prev)}
+                isDryRunFulfillBusy={isDryRunFulfillBusy}
+                onDryRunFulfill={() => {
+                  void runLocked(dryRunFulfillLockKey, async () => {
+                    try {
+                      await fulfillMutation.mutateAsync({ id: order.id, dry_run: true })
+                    } catch {
+                      // handled by onError
+                    }
+                  })
+                }}
+                isShipDisabled={isShipDisabled}
+                isShipBusy={isShipBusy}
+                isAlreadyPlatformShipped={isShipped || isCompleted || isPendingRate}
+                onShipOnly={() => {
+                  void runLocked(shipLockKey, async () => {
+                    try {
+                      await shipMutation.mutateAsync({ id: order.id, dry_run: false })
+                    } catch {
+                      // handled by onError
+                    }
+                  })
+                }}
+                savedCostCny={savedCostCny}
+                costCurrency={costCurrency}
+                onCostCurrencyChange={setCostCurrency}
+                costInput={costInput}
+                onCostInputChange={setCostInput}
+                upstreamOrderIdInput={upstreamOrderIdInput}
+                onUpstreamOrderIdInputChange={setUpstreamOrderIdInput}
+                isCostBusy={isCostBusy}
+                onSaveCost={() => {
+                  if (isLocked(costLockKey)) return
+                  const val = Number(costInput)
+                  if (!Number.isFinite(val) || val < 0 || costInput.trim() === "") {
+                    toast.error("请输入有效的成本金额")
+                    return
+                  }
+                  void runLocked(costLockKey, async () => {
+                    try {
+                      await costMutation.mutateAsync({
+                        id: order.id,
+                        cost: val,
+                        currency: costCurrency,
+                        upstream_order_id: upstreamOrderIdInput.trim() || undefined,
+                      })
+                    } catch {
+                      // handled by onError
+                    }
+                  })
+                }}
+              />
             </div>
           )}
         </SheetContent>

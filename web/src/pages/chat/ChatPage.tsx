@@ -6,7 +6,6 @@ import {
   ArrowLeft,
   Bot,
   CheckCheck,
-  Eye,
   FileText,
   History,
   Loader2,
@@ -17,28 +16,23 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
-  Search,
   Send,
-  ShoppingBag,
   Square,
   User,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, apiClient, buildChatMediaUrl, buildQuery } from '@/lib/api'
+import { api, apiClient, buildChatMediaUrl } from '@/lib/api'
 import {
   cn,
   errorMessage,
   formatDateTime,
-  formatPrice,
   parseApiDate,
 } from '@/lib/utils'
-import type { ChatMessagePayload, ChatMessageRecord, OrderRecord } from '@/types/index'
+import type { OrderRecord } from '@/types/index'
 import { useActionLock } from '@/hooks/useActionLock'
 import { useRealtimeConnected } from '@/hooks/useRealtimeEvents'
 import { CopyableText } from '@/components/common/CopyableText'
-import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
 import { StatusBadge } from '@/components/common/StatusBadge'
-import { getOrderStatusToneMeta } from '@/lib/status-tokens'
 import { SectionSubNav } from '@/components/common/SectionSubNav'
 import { EmptyState } from '@/components/common/EmptyState'
 import { ImageLightbox } from '@/components/common/ImageLightbox'
@@ -50,56 +44,28 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Switch } from '@/components/ui/switch'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AutoReplyPage } from './AutoReplyPage'
 import type { OpenChatTarget } from '../orders/orderHelpers'
+import {
+  dedupMessages,
+  fetchConversationMessages,
+  fetchConversations,
+  isLikelyAudioUrl,
+  parseTimestampMs,
+  QUICK_REPLIES,
+  type NormalizedConversation,
+  type NormalizedMessage,
+} from './chatHelpers'
+import { ChatConversationList } from './ChatConversationList'
+import { ChatSidePanel } from './ChatSidePanel'
 
 const OrderDrawer = lazy(() =>
   import('../orders/OrderDrawer').then((m) => ({ default: m.OrderDrawer }))
 )
-
-interface NormalizedConversation {
-  key: string
-  localId: number | null
-  accountId: number
-  conversationId: string
-  buyerId: string
-  buyerNick: string
-  buyerAvatar: string
-  itemTitle: string
-  itemImage: string
-  itemPrice: number | null
-  lastMessage: string
-  lastMessageAt: string
-  unreadCount: number
-  orderNo: string
-  role: string
-  aiPausedUntil: string | null
-}
-
-interface NormalizedMessage {
-  key: string
-  id: number | null
-  direction: 'in' | 'out' | 'system'
-  sender: string
-  content: string
-  createdAt: string
-  msgType: string
-  payload?: ChatMessagePayload
-  auto?: boolean
-  orderNo?: string
-}
 
 export interface ChatPageProps {
   accounts?: unknown[]
@@ -107,285 +73,6 @@ export interface ChatPageProps {
   view?: 'chat' | 'rules'
   initialConversation?: { accountId: number; conversationId: string }
   onOpenOrder?: (orderNo: string) => void
-}
-
-interface ConversationsPage {
-  items: NormalizedConversation[]
-  total: number
-}
-
-interface ConversationMessagesPage {
-  items: NormalizedMessage[]
-  hasMore: boolean
-  nextBefore: number | null
-}
-
-const QUICK_REPLIES = [
-  {
-    label: '有货秒发',
-    text: '您好，在售商品均有现货，拍下付款后系统会自动发出。',
-  },
-  {
-    label: '查收记录',
-    text: '您好，发货内容已自动发送到当前聊天窗口，请向上翻阅查收。',
-  },
-  {
-    label: '一口价说明',
-    text: '您好，店内商品均为实价微利销售，暂不支持议价，直接拍下即可自动发货。',
-  },
-  {
-    label: '售后说明',
-    text: '您好，如使用中遇到任何问题请直接留言并附上截图，看到后会第一时间协助处理。',
-  },
-  {
-    label: '提醒收货',
-    text: '您好，如商品使用正常，麻烦抽空确认收货，感谢支持。',
-  },
-] as const
-
-function parseTimestampMs(raw: string): number {
-  if (!raw) return Number.NaN
-  const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T')
-  return Date.parse(normalized)
-}
-
-function payloadRichness(msg: NormalizedMessage): number {
-  let score = msg.orderNo ? 1 : 0
-  if (!msg.payload) return score
-  if (msg.payload.recalled === true) score += 3
-  if (msg.payload.peer_read === true) score += 2
-  else if (typeof msg.payload.peer_read === 'boolean') score += 1
-  for (const val of Object.values(msg.payload)) {
-    if (Array.isArray(val)) {
-      if (val.length > 0) score += 2
-    } else if (val !== undefined && val !== null && val !== '' && val !== false) {
-      score += 1
-    }
-  }
-  return score
-}
-
-function pickPreferredMessage(
-  a: NormalizedMessage,
-  b: NormalizedMessage
-): NormalizedMessage {
-  const scoreA = payloadRichness(a)
-  const scoreB = payloadRichness(b)
-  if (scoreA !== scoreB) {
-    return scoreA > scoreB ? a : b
-  }
-  if (a.id !== null && b.id !== null) {
-    return a.id <= b.id ? a : b
-  }
-  return a.id !== null ? a : b
-}
-
-const AUDIO_EXT_RE = /\.(amr|wav|mp3|m4a|aac|ogg|opus|3gp|3gpp|spx|silk|flac)(?:[?#]|$)/i
-
-function isLikelyAudioUrl(raw?: string): boolean {
-  return Boolean(raw && AUDIO_EXT_RE.test(raw.trim()))
-}
-
-function getMediaUrlFingerprint(msg: NormalizedMessage): string {
-  const u = msg.payload?.audio_url || msg.payload?.urls?.[0] || ''
-  return u.trim()
-}
-
-function dedupMessages(list: NormalizedMessage[]): NormalizedMessage[] {
-  const seenIds = new Set<number>()
-  const uniqueById: NormalizedMessage[] = []
-  for (const msg of list) {
-    if (msg.id !== null) {
-      if (seenIds.has(msg.id)) continue
-      seenIds.add(msg.id)
-    }
-    uniqueById.push(msg)
-  }
-
-  const result: NormalizedMessage[] = []
-  for (const msg of uniqueById) {
-    const prev = result[result.length - 1]
-    if (
-      prev &&
-      prev.direction === msg.direction &&
-      prev.content === msg.content
-    ) {
-      const prevMedia = getMediaUrlFingerprint(prev)
-      const currMedia = getMediaUrlFingerprint(msg)
-      const distinctMedia = Boolean(prevMedia && currMedia && prevMedia !== currMedia)
-      const prevTs = parseTimestampMs(prev.createdAt)
-      const currTs = parseTimestampMs(msg.createdAt)
-      if (
-        !distinctMedia &&
-        !Number.isNaN(prevTs) &&
-        !Number.isNaN(currTs) &&
-        Math.abs(currTs - prevTs) <= 5000
-      ) {
-        result[result.length - 1] = pickPreferredMessage(prev, msg)
-        continue
-      }
-    }
-    result.push(msg)
-  }
-  return result
-}
-
-async function fetchConversations(
-  accountId?: number,
-  limit = 200
-): Promise<ConversationsPage> {
-  try {
-    const raw = await api<Record<string, unknown>>(
-      `/chat/conversations${buildQuery({ account_id: accountId, limit })}`
-    )
-    const list = Array.isArray(raw)
-      ? raw
-      : Array.isArray(raw?.items)
-        ? (raw.items as Record<string, unknown>[])
-        : []
-    const items: NormalizedConversation[] = list.map((c, idx) => {
-      const accId = Number(c.account_id ?? 0)
-      const convId = String(c.conversation_id ?? c.session_id ?? c.id ?? idx)
-      const localId = typeof c.id === 'number' ? c.id : null
-      return {
-        key: `${accId}:${convId}`,
-        localId,
-        accountId: accId,
-        conversationId: convId,
-        buyerId: String(c.buyer_id ?? c.peer_user_id ?? ''),
-        buyerNick: String(c.buyer_nick ?? c.peer_nick ?? c.buyer_id ?? '闲鱼买家'),
-        buyerAvatar: String(c.buyer_avatar ?? ''),
-        itemTitle: String(c.item_title ?? ''),
-        itemImage: String(c.item_image ?? ''),
-        itemPrice:
-          typeof c.item_price === 'number' ? c.item_price : null,
-        lastMessage: String(c.last_message ?? c.last_content ?? ''),
-        lastMessageAt: String(c.last_message_at ?? c.updated_at ?? ''),
-        unreadCount: Number(c.unread_count ?? 0),
-        orderNo: String(c.order_no ?? ''),
-        role: String(c.role ?? ''),
-        aiPausedUntil:
-          typeof c.ai_paused_until === 'string' && c.ai_paused_until.trim()
-            ? c.ai_paused_until.trim()
-            : null,
-      }
-    })
-    const total =
-      !Array.isArray(raw) && typeof raw?.total === 'number'
-        ? raw.total
-        : items.length
-    return { items, total }
-  } catch {
-    const msgs = await apiClient.listMessages({ account_id: accountId, limit })
-    const map = new Map<string, NormalizedConversation>()
-    for (const m of msgs) {
-      const key = `${m.account_id}:${m.conversation_id}`
-      const existing = map.get(key)
-      if (!existing) {
-        map.set(key, {
-          key,
-          localId: null,
-          accountId: m.account_id,
-          conversationId: m.conversation_id,
-          buyerId: m.direction === 'in' ? m.sender_id : '',
-          buyerNick: m.direction === 'in' ? m.sender_id : `会话 ${m.conversation_id.slice(0, 8)}`,
-          buyerAvatar: '',
-          itemTitle: '',
-          itemImage: '',
-          itemPrice: null,
-          lastMessage: m.content,
-          lastMessageAt: m.created_at,
-          unreadCount: m.direction === 'in' && !m.handled ? 1 : 0,
-          orderNo: '',
-          role: '',
-          aiPausedUntil: null,
-        })
-      }
-    }
-    const items = Array.from(map.values())
-    return { items, total: items.length }
-  }
-}
-
-async function fetchConversationMessages(
-  conv: NormalizedConversation,
-  opts?: { sync?: boolean; before?: number; limit?: number }
-): Promise<ConversationMessagesPage> {
-  const limit = opts?.limit ?? 100
-  if (conv.localId !== null) {
-    try {
-      const qs = buildQuery({
-        limit,
-        sync: opts?.sync ? 1 : undefined,
-        before: opts?.before,
-      })
-      const raw = await api<Record<string, unknown>>(
-        `/chat/conversations/${conv.localId}/messages${qs}`
-      )
-      const list = Array.isArray(raw)
-        ? raw
-        : Array.isArray(raw?.items)
-          ? (raw.items as Record<string, unknown>[])
-          : []
-      const items: NormalizedMessage[] = list.map((m, idx) => {
-        const dir = String(m.direction ?? 'in')
-        const card = (m.card ?? m.extra) as Record<string, unknown> | undefined
-        const payload = (
-          m.payload && typeof m.payload === 'object' ? m.payload : undefined
-        ) as ChatMessagePayload | undefined
-        const orderNo =
-          typeof payload?.order_no === 'string' && payload.order_no
-            ? payload.order_no
-            : card && typeof card.order_no === 'string' && card.order_no
-              ? card.order_no
-              : undefined
-        return {
-          key: String(m.id ?? `${idx}-${m.created_at}`),
-          id: typeof m.id === 'number' ? m.id : null,
-          direction: dir === 'out' ? 'out' : dir === 'system' ? 'system' : 'in',
-          sender: String(m.sender_nick ?? m.sender_id ?? ''),
-          content: String(m.content ?? ''),
-          createdAt: String(m.created_at ?? ''),
-          msgType: String(m.msg_type ?? 'text'),
-          payload,
-          auto: Boolean(m.auto ?? m.is_auto),
-          orderNo,
-        }
-      })
-      const hasMore = Boolean(!Array.isArray(raw) && raw?.has_more)
-      const nextBeforeRaw = !Array.isArray(raw) ? raw?.next_before : null
-      const nextBefore =
-        typeof nextBeforeRaw === 'number' && Number.isFinite(nextBeforeRaw)
-          ? nextBeforeRaw
-          : null
-      return { items, hasMore, nextBefore }
-    } catch (err) {
-      if (opts?.before !== undefined) {
-        throw err
-      }
-    }
-  }
-  const msgs: ChatMessageRecord[] = await apiClient.listMessages({
-    account_id: conv.accountId,
-    conversation_id: conv.conversationId,
-    limit,
-  })
-  return {
-    items: msgs
-      .slice()
-      .reverse()
-      .map((m) => ({
-        key: String(m.id),
-        id: m.id,
-        direction: m.direction === 'out' ? 'out' : 'in',
-        sender: m.sender_id,
-        content: m.content,
-        createdAt: m.created_at,
-        msgType: 'text',
-      })),
-    hasMore: false,
-    nextBefore: null,
-  }
 }
 
 export function ChatPage(props: ChatPageProps = {}) {
@@ -1140,196 +827,40 @@ function ChatWorkspace(props: ChatPageProps) {
         )}
       >
         {/* LEFT PANE: Session List */}
-        <div
-          className={cn(
-            'flex min-h-0 min-w-0 flex-col overflow-hidden md:col-span-5 md:border-r md:border-border lg:col-span-3',
-            mobileShowThread ? 'hidden md:flex' : 'flex'
-          )}
-        >
-          <div className="space-y-2 border-b border-border p-2.5">
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                aria-label="搜索买家、商品或聊天内容"
-                autoComplete="off"
-                value={searchText}
-                onChange={(e) => setSearchText(e.target.value)}
-                placeholder="搜索买家、商品或内容…"
-                className="h-8 pl-8 text-xs"
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <Select
-                value={accountFilter}
-                onValueChange={(val) => {
-                  setAccountFilter(val)
-                  setConvLimit(200)
-                }}
-              >
-                <SelectTrigger
-                  aria-label="按闲鱼账号筛选会话"
-                  className="h-8 min-w-0 flex-1 text-xs"
-                >
-                  <SelectValue placeholder="全部账号" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">全部账号</SelectItem>
-                  {accounts.map((acc) => (
-                    <SelectItem key={acc.id} value={String(acc.id)}>
-                      {acc.nickname || acc.account_id}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
-                <Switch
-                  checked={unreadOnly}
-                  onCheckedChange={setUnreadOnly}
-                  aria-label="仅看未读会话"
-                />
-                仅未读
-              </label>
-            </div>
-
-            <div className="grid grid-cols-3 gap-1 rounded-md bg-muted/55 p-0.5 text-[11px]">
-              {(
-                [
-                  { value: 'all', label: '全部' },
-                  { value: 'seller', label: '买家咨询' },
-                  { value: 'buyer', label: '我的买单' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => setRoleFilter(opt.value)}
-                  className={cn(
-                    'h-7 rounded-[5px] px-1.5 text-center font-medium transition-colors cursor-pointer',
-                    roleFilter === opt.value
-                      ? 'bg-card font-semibold text-primary shadow-2xs dark:bg-primary/20 dark:text-blue-200'
-                      : 'text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <ScrollArea className="min-h-0 w-full flex-1">
-            {conversationsQuery.isLoading ? (
-              <div className="space-y-2 p-2.5">
-                {Array.from({ length: 7 }).map((_, i) => (
-                  <Skeleton key={i} className="h-14 w-full rounded-md" />
-                ))}
-              </div>
-            ) : filteredConversations.length === 0 ? (
-              <div className="p-6 text-center text-xs text-muted-foreground">
-                暂无匹配的会话
-              </div>
-            ) : (
-              <div className="w-full min-w-0 divide-y divide-border/70">
-                {filteredConversations.map((conv) => {
-                  const isActive = activeConv?.key === conv.key
-                  const convPause = getConvAiPauseInfo(conv)
-                  return (
-                    <button
-                      key={conv.key}
-                      type="button"
-                      onClick={() => {
-                        setSelectedKey(conv.key)
-                        setMobileShowThread(true)
-                        void handleMarkRead(conv)
-                      }}
-                      className={cn(
-                        'flex min-h-[60px] w-full max-w-full min-w-0 items-start gap-2.5 overflow-hidden border-l-2 px-3 py-2.5 text-left transition-colors cursor-pointer',
-                        isActive
-                          ? 'border-l-primary bg-primary/[0.07] dark:border-l-blue-400 dark:bg-primary/15'
-                          : 'border-l-transparent hover:bg-muted/45'
-                      )}
-                    >
-                      {conv.buyerAvatar && !brokenAvatars[conv.key] ? (
-                        <img
-                          src={buildChatMediaUrl(conv.buyerAvatar)}
-                          alt={conv.buyerNick}
-                          onError={() =>
-                            setBrokenAvatars((prev) => ({ ...prev, [conv.key]: true }))
-                          }
-                          className="size-8 shrink-0 rounded-full bg-muted object-cover"
-                        />
-                      ) : (
-                        <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                          <User className="size-3.5" />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex min-w-0 items-center justify-between gap-1">
-                          <div className="flex min-w-0 items-center gap-1">
-                            <span className="truncate text-xs font-medium text-foreground">
-                              {conv.buyerNick}
-                            </span>
-                            {conv.role === 'buyer' && (
-                              <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
-                                买单
-                              </span>
-                            )}
-                            {isConvAiActive(conv) && convPause.isPaused && (
-                              <span className="shrink-0 rounded bg-amber-500/14 px-1 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
-                                人工
-                              </span>
-                            )}
-                          </div>
-                          <RelativeTimeTicker
-                            value={conv.lastMessageAt}
-                            className="shrink-0 text-[10px] text-muted-foreground tabular-nums"
-                          />
-                        </div>
-                        {conv.itemTitle && (
-                          <div className="truncate text-[11px] text-muted-foreground">
-                            {conv.itemTitle}
-                          </div>
-                        )}
-                        <div className="flex min-w-0 items-center justify-between gap-2">
-                          <span className="truncate text-xs text-muted-foreground">
-                            {conv.lastMessage || '（无文本内容）'}
-                          </span>
-                          {conv.unreadCount > 0 && (
-                            <Badge
-                              variant="destructive"
-                              className="h-4 min-w-4 shrink-0 px-1 text-[10px] tabular-nums"
-                            >
-                              {conv.unreadCount}
-                            </Badge>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-                  )
-                })}
-                {conversationsTotal > conversations.length && convLimit < 500 && (
-                  <div className="p-2 text-center">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="h-7 w-full text-xs"
-                      disabled={conversationsQuery.isFetching}
-                      onClick={() =>
-                        setConvLimit((prev) => Math.min(500, prev + 200))
-                      }
-                    >
-                      {conversationsQuery.isFetching && (
-                        <Loader2 className="size-3 animate-spin" />
-                      )}
-                      加载更多（{conversations.length} / {conversationsTotal}）
-                    </Button>
-                  </div>
-                )}
-              </div>
-            )}
-          </ScrollArea>
-        </div>
+        <ChatConversationList
+          mobileShowThread={mobileShowThread}
+          searchText={searchText}
+          onSearchTextChange={setSearchText}
+          accountFilter={accountFilter}
+          onAccountFilterChange={(val) => {
+            setAccountFilter(val)
+            setConvLimit(200)
+          }}
+          accounts={accounts}
+          unreadOnly={unreadOnly}
+          onUnreadOnlyChange={setUnreadOnly}
+          roleFilter={roleFilter}
+          onRoleFilterChange={setRoleFilter}
+          isLoading={conversationsQuery.isLoading}
+          isFetching={conversationsQuery.isFetching}
+          conversations={conversations}
+          filteredConversations={filteredConversations}
+          conversationsTotal={conversationsTotal}
+          convLimit={convLimit}
+          onLoadMore={() => setConvLimit((prev) => Math.min(500, prev + 200))}
+          activeConvKey={activeConv?.key ?? null}
+          brokenAvatars={brokenAvatars}
+          onMarkAvatarBroken={(key) =>
+            setBrokenAvatars((prev) => ({ ...prev, [key]: true }))
+          }
+          getConvAiPauseInfo={getConvAiPauseInfo}
+          isConvAiActive={isConvAiActive}
+          onSelectConversation={(conv) => {
+            setSelectedKey(conv.key)
+            setMobileShowThread(true)
+            void handleMarkRead(conv)
+          }}
+        />
 
         {/* CENTER PANE: Message Thread & Composer */}
         <div
@@ -1926,144 +1457,12 @@ function ChatWorkspace(props: ChatPageProps) {
         </div>
 
         {/* RIGHT PANE: Buyer Orders & Quick Replies */}
-        <div className="hidden min-h-0 min-w-0 flex-col overflow-hidden lg:col-span-3 lg:flex">
-          <div className="border-b border-border px-3.5 py-2.5 text-xs font-semibold text-foreground">
-            买家订单与快捷话术
-          </div>
-          <ScrollArea className="min-h-0 w-full flex-1">
-            {!activeConv ? (
-              <div className="w-full min-w-0 p-4 py-8 text-center text-xs text-muted-foreground">
-                选择会话后查看关联订单与快捷话术
-              </div>
-            ) : (
-              <div className="w-full min-w-0 space-y-4 p-3.5">
-                {/* Item Context */}
-                {activeConv.itemTitle && (
-                  <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-2.5">
-                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                      <ShoppingBag className="size-3" />
-                      咨询商品
-                    </div>
-                    <div className="flex gap-2.5">
-                      {activeConv.itemImage && (
-                        <img
-                          src={buildChatMediaUrl(activeConv.itemImage)}
-                          alt={activeConv.itemTitle}
-                          className="size-11 shrink-0 rounded bg-muted object-cover"
-                        />
-                      )}
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="line-clamp-2 text-xs font-medium text-foreground">
-                          {activeConv.itemTitle}
-                        </div>
-                        {activeConv.itemPrice !== null && (
-                          <div className="text-xs font-semibold text-foreground tabular-nums">
-                            {formatPrice(activeConv.itemPrice)}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Buyer Related Orders */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
-                    <span>关联订单 ({relatedOrders.length})</span>
-                  </div>
-                  {relatedOrders.length === 0 ? (
-                    <div className="rounded-md border border-dashed border-border py-4 text-center text-xs text-muted-foreground">
-                      该买家暂无订单
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {relatedOrders.map((order) => {
-                        const ordTone = getOrderStatusToneMeta(order)
-                        return (
-                          <div
-                            key={order.id}
-                            className="space-y-1.5 rounded-md border border-border bg-card p-2.5 text-xs"
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <CopyableText
-                                value={order.order_no}
-                                label="订单号"
-                                truncateMaxWidth="max-w-[124px]"
-                                className="text-muted-foreground"
-                              />
-                              <StatusBadge
-                                tone={ordTone.tone}
-                                label={ordTone.shortLabel}
-                                dot={ordTone.dot}
-                                className="px-1.5 py-0 text-[10px]"
-                              />
-                            </div>
-                            <div className="line-clamp-1 font-medium text-foreground">
-                              {order.item_title}
-                            </div>
-                            {(order.sku_spec || order.quantity > 1) && (
-                              <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                                {order.sku_spec && (
-                                  <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
-                                    {order.sku_spec}
-                                  </span>
-                                )}
-                                {order.quantity > 1 && (
-                                  <span className="rounded bg-amber-500/14 px-1.5 py-0.5 font-mono font-medium text-amber-800 dark:text-amber-300 tabular-nums">
-                                    × {order.quantity}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                            <div className="flex items-center justify-between pt-0.5">
-                              <span className="font-semibold text-foreground tabular-nums">
-                                {formatPrice(order.amount_cny ?? order.amount)}
-                              </span>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                                onClick={() => setDrawerOrderSnapshot(order)}
-                              >
-                                详情
-                                <Eye className="size-3" />
-                              </Button>
-                            </div>
-                          </div>
-                        )
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                {/* Quick Replies Panel */}
-                <div className="space-y-2 border-t border-border pt-3">
-                  <div className="text-xs font-medium text-muted-foreground">
-                    快捷话术
-                  </div>
-                  <div className="space-y-1.5">
-                    {QUICK_REPLIES.map((qr) => (
-                      <button
-                        key={qr.label}
-                        type="button"
-                        onClick={() => handleApplyQuickReply(qr.text)}
-                        className="flex w-full flex-col gap-0.5 rounded-md border border-border bg-muted/20 px-2.5 py-2 text-left transition-colors hover:bg-accent/50 cursor-pointer"
-                      >
-                        <span className="text-xs font-medium text-foreground">
-                          {qr.label}
-                        </span>
-                        <span className="line-clamp-2 text-[11px] leading-snug text-muted-foreground">
-                          {qr.text}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-          </ScrollArea>
-        </div>
+        <ChatSidePanel
+          activeConv={activeConv}
+          relatedOrders={relatedOrders}
+          onOpenOrderDrawer={setDrawerOrderSnapshot}
+          onApplyQuickReply={handleApplyQuickReply}
+        />
       </div>
 
       {drawerOrder && (
