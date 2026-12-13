@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -35,14 +35,19 @@ import type { OrderRecord } from '@/types/index'
 import { RelativeTimeTicker } from '@/components/common/RelativeTimeTicker'
 import { StatCard } from '@/components/common/StatCard'
 import { StatusBadge } from '@/components/common/StatusBadge'
-import { QrLoginDialog } from '@/pages/accounts/QrLoginDialog'
 import {
   getConciseErrorTag,
   getFulfillmentStatusMeta,
   getOrderPriorityMeta,
-  OrderDrawer,
   type OpenChatTarget,
-} from '@/pages/orders/OrderDrawer'
+} from '@/pages/orders/orderHelpers'
+
+const QrLoginDialog = lazy(() =>
+  import('@/pages/accounts/QrLoginDialog').then((m) => ({ default: m.QrLoginDialog }))
+)
+const OrderDrawer = lazy(() =>
+  import('@/pages/orders/OrderDrawer').then((m) => ({ default: m.OrderDrawer }))
+)
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import {
@@ -107,44 +112,37 @@ export function DashboardPage() {
   const dashboardQuery = useQuery({
     queryKey: ['dashboard'],
     queryFn: () => apiClient.dashboard(),
-    refetchInterval: sseConnected ? 120_000 : 30_000,
   })
 
   const accountsQuery = useQuery({
     queryKey: ['accounts'],
     queryFn: () => apiClient.listAccounts(),
-    refetchInterval: sseConnected ? 120_000 : 60_000,
   })
 
   const profitQuery = useQuery({
     queryKey: ['analytics-profit', periodDays],
     queryFn: () => apiClient.getProfitAnalytics({ days: periodDays }),
-    retry: 1,
   })
 
   const watchdogQuery = useQuery({
     queryKey: ['watchdog-status'],
     queryFn: () => apiClient.getWatchdogStatus(),
-    retry: 1,
   })
 
   const refundOrdersQuery = useQuery({
     queryKey: ['orders-refunding-preview'],
     queryFn: () => apiClient.listOrders({ status: 'refund', limit: 20 }),
-    retry: 1,
   })
 
   const recentOrdersQuery = useQuery({
     queryKey: ['orders', 'dashboard-recent'],
     queryFn: () => apiClient.listOrders({ sort: 'abnormal_first', limit: 8 }),
     refetchInterval: sseConnected ? 120_000 : 30_000,
-    retry: 1,
   })
 
   const itemsQuery = useQuery({
     queryKey: ['items'],
     queryFn: () => apiClient.listItems(),
-    retry: 1,
   })
 
   const enableAutomationMutation = useMutation({
@@ -1529,23 +1527,31 @@ export function DashboardPage() {
       </div>
 
       {/* In-Place Order Drawer for zero-navigation inspection from Dashboard */}
-      <OrderDrawer
-        order={drawerOrder}
-        open={Boolean(drawerOrder)}
-        onOpenChange={(open) => !open && setDrawerOrderSnapshot(null)}
-        onOpenChat={handleOpenChatFromDrawer}
-      />
+      {drawerOrder && (
+        <Suspense fallback={null}>
+          <OrderDrawer
+            order={drawerOrder}
+            open={Boolean(drawerOrder)}
+            onOpenChange={(open) => !open && setDrawerOrderSnapshot(null)}
+            onOpenChat={handleOpenChatFromDrawer}
+          />
+        </Suspense>
+      )}
 
       {/* Embedded QR Login Dialog for 1-click recovery from Dashboard */}
-      <QrLoginDialog
-        open={qrOpen}
-        onOpenChange={setQrOpen}
-        onSuccess={(msg) => {
-          toast.success(msg || '闲鱼账号扫码登录成功')
-          void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
-          void queryClient.invalidateQueries({ queryKey: ['accounts'] })
-        }}
-      />
+      {qrOpen && (
+        <Suspense fallback={null}>
+          <QrLoginDialog
+            open={qrOpen}
+            onOpenChange={setQrOpen}
+            onSuccess={(msg) => {
+              toast.success(msg || '闲鱼账号扫码登录成功')
+              void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+              void queryClient.invalidateQueries({ queryKey: ['accounts'] })
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

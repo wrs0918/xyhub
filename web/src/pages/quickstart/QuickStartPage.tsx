@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -19,7 +19,9 @@ import { StatusBadge } from '@/components/common/StatusBadge'
 import { useOnboarding } from '@/hooks/useOnboarding'
 import { apiClient } from '@/lib/api'
 import { cn, errorMessage } from '@/lib/utils'
-import { QrLoginDialog } from '@/pages/accounts/QrLoginDialog'
+const QrLoginDialog = lazy(() =>
+  import('@/pages/accounts/QrLoginDialog').then((m) => ({ default: m.QrLoginDialog }))
+)
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { Switch } from '@/components/ui/switch'
@@ -56,7 +58,7 @@ export function QuickStartPage() {
   const [qrOpen, setQrOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
 
-  const onboarding = useOnboarding()
+  const onboarding = useOnboarding({ forceFetch: true })
   const {
     step1Done,
     step2Done,
@@ -528,16 +530,20 @@ export function QuickStartPage() {
       </section>
 
       {/* Embedded QR Login Dialog */}
-      <QrLoginDialog
-        open={qrOpen}
-        onOpenChange={setQrOpen}
-        onSuccess={(msg) => {
-          toast.success(msg || '闲鱼账号绑定成功')
-          void queryClient.invalidateQueries({ queryKey: ['accounts'] })
-          void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
-          void queryClient.invalidateQueries({ queryKey: ['items'] })
-        }}
-      />
+      {qrOpen && (
+        <Suspense fallback={null}>
+          <QrLoginDialog
+            open={qrOpen}
+            onOpenChange={setQrOpen}
+            onSuccess={(msg) => {
+              toast.success(msg || '闲鱼账号绑定成功')
+              void queryClient.invalidateQueries({ queryKey: ['accounts'] })
+              void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+              void queryClient.invalidateQueries({ queryKey: ['items'] })
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

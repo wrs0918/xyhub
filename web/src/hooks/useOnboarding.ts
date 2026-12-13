@@ -19,6 +19,7 @@ export interface OnboardingStepStatus {
 
 export interface UseOnboardingOptions {
   enabled?: boolean
+  forceFetch?: boolean
 }
 
 export interface UseOnboardingResult {
@@ -76,6 +77,7 @@ function writeOnboardingLatch(completed: boolean): void {
 
 export function useOnboarding(options?: UseOnboardingOptions): UseOnboardingResult {
   const enabled = options?.enabled ?? true
+  const forceFetch = options?.forceFetch ?? false
   const navigate = useNavigate()
   const [isLatched, setIsLatched] = React.useState<boolean>(() => readOnboardingLatch())
 
@@ -101,31 +103,33 @@ export function useOnboarding(options?: UseOnboardingOptions): UseOnboardingResu
     }
   }, [])
 
+  const shouldFetch = enabled && (forceFetch || !isLatched)
+
   const accountsQuery = useQuery({
     queryKey: ['accounts'],
     queryFn: apiClient.listAccounts,
-    enabled,
+    enabled: shouldFetch,
     staleTime: 15_000,
   })
 
   const productsQuery = useQuery({
     queryKey: ['products'],
     queryFn: apiClient.listProducts,
-    enabled,
+    enabled: shouldFetch,
     staleTime: 15_000,
   })
 
   const itemsQuery = useQuery({
     queryKey: ['items'],
     queryFn: () => apiClient.listItems(),
-    enabled,
+    enabled: shouldFetch,
     staleTime: 15_000,
   })
 
   const settingsQuery = useQuery({
     queryKey: ['settings'],
     queryFn: apiClient.getSettings,
-    enabled,
+    enabled: shouldFetch,
     staleTime: 15_000,
   })
 
@@ -202,8 +206,8 @@ export function useOnboarding(options?: UseOnboardingOptions): UseOnboardingResu
     itemsQuery.isLoading ||
     settingsQuery.isLoading
 
-  // If already latched in localStorage, we immediately know onboarding is completed (zero sidebar flash)
-  const isLoading = isLatched ? false : queriesInitialLoading
+  // If already latched in localStorage (and not force-fetching), we immediately know onboarding is completed (zero sidebar flash)
+  const isLoading = isLatched && !forceFetch ? false : queriesInitialLoading
   const isCompleted = isLatched || allStepsDone
 
   const steps = React.useMemo<OnboardingStepStatus[]>(

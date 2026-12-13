@@ -25,7 +25,9 @@ import { useActionLock } from '@/hooks/useActionLock'
 import { useOnboarding } from '@/hooks/useOnboarding'
 import { useRealtimeEvents } from '@/hooks/useRealtimeEvents'
 import { CommandPalette, type CommandNavTarget } from '@/components/common/CommandPalette'
-import { QrLoginDialog } from '@/pages/accounts/QrLoginDialog'
+const QrLoginDialog = React.lazy(() =>
+  import('@/pages/accounts/QrLoginDialog').then((m) => ({ default: m.QrLoginDialog }))
+)
 import { buildQrSvgPath, encodeQrMatrix } from '@/utils/qrcode'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -411,15 +413,19 @@ function ProtectedLayout() {
         onOpenQrLogin={() => setQrOpen(true)}
       />
 
-      <QrLoginDialog
-        open={qrOpen}
-        onOpenChange={setQrOpen}
-        onSuccess={(msg) => {
-          toast.success(msg)
-          void qc.invalidateQueries({ queryKey: ['accounts'] })
-          void qc.invalidateQueries({ queryKey: ['dashboard'] })
-        }}
-      />
+      {qrOpen && (
+        <React.Suspense fallback={null}>
+          <QrLoginDialog
+            open={qrOpen}
+            onOpenChange={setQrOpen}
+            onSuccess={(msg) => {
+              toast.success(msg)
+              void qc.invalidateQueries({ queryKey: ['accounts'] })
+              void qc.invalidateQueries({ queryKey: ['dashboard'] })
+            }}
+          />
+        </React.Suspense>
+      )}
 
       <Dialog
         open={reloginModal.open}

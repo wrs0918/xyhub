@@ -16,6 +16,36 @@ export default defineConfig({
       '@': srcPath,
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (
+            id.includes('/react/') ||
+            id.includes('/react-dom/') ||
+            id.includes('/react-router') ||
+            id.includes('/scheduler/')
+          ) {
+            return 'vendor-react'
+          }
+          if (id.includes('/@tanstack/')) {
+            return 'vendor-query'
+          }
+          if (id.includes('/@radix-ui/') || id.includes('/cmdk/') || id.includes('/sonner/')) {
+            return 'vendor-ui'
+          }
+          if (id.includes('/lucide-react/')) {
+            return 'vendor-icons'
+          }
+          if (id.includes('/qrcode/')) {
+            return 'vendor-qrcode'
+          }
+          return undefined
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       '/api': apiTarget,

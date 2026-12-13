@@ -71,7 +71,9 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { BrowserKeeperDialog } from './BrowserKeeperDialog'
-import { QrLoginDialog } from './QrLoginDialog'
+const QrLoginDialog = React.lazy(() =>
+  import('./QrLoginDialog').then((m) => ({ default: m.QrLoginDialog }))
+)
 
 const INLINE_CAPABILITY_SWITCHES: Array<{
   key: keyof Pick<Account, 'auto_delivery' | 'auto_reply' | 'auto_polish' | 'auto_rate'>
@@ -1043,7 +1045,7 @@ export function AccountsPage() {
           className="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-muted/30 transition-colors cursor-pointer rounded-lg"
         >
           <span className="text-xs font-medium text-muted-foreground">
-            高级接入方式 (CookieCloud / 手动 Cookie)
+            高级登录方式（浏览器同步 / 手动粘贴登录凭证）
           </span>
           {advancedOpen ? (
             <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
@@ -1069,7 +1071,7 @@ export function AccountsPage() {
                 }}
               >
                 <Cloud className="size-3.5" />
-                CookieCloud 浏览器同步
+                浏览器扩展同步登录
               </Button>
               <Button
                 type="button"
@@ -1104,15 +1106,19 @@ export function AccountsPage() {
       </div>
 
       {/* QR Login Dialog */}
-      <QrLoginDialog
-        open={qrOpen}
-        onOpenChange={setQrOpen}
-        onSuccess={(msg) => {
-          toast.success(msg)
-          void qc.invalidateQueries({ queryKey: ['accounts'] })
-          void qc.invalidateQueries({ queryKey: ['dashboard'] })
-        }}
-      />
+      {qrOpen && (
+        <React.Suspense fallback={null}>
+          <QrLoginDialog
+            open={qrOpen}
+            onOpenChange={setQrOpen}
+            onSuccess={(msg) => {
+              toast.success(msg)
+              void qc.invalidateQueries({ queryKey: ['accounts'] })
+              void qc.invalidateQueries({ queryKey: ['dashboard'] })
+            }}
+          />
+        </React.Suspense>
+      )}
 
       {/* Persistent Chromium Browser Keeper Dialog */}
       <BrowserKeeperDialog

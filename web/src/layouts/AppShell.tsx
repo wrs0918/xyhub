@@ -825,7 +825,7 @@ export function AppShell({
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="h-7 px-2.5 text-xs"
+                      className="min-h-11 sm:min-h-0 sm:h-7 px-3 sm:px-2.5 text-xs"
                       disabled={isKeepaliveLocked}
                       onClick={() => {
                         void runLocked('shell:keepalive', async () => {
@@ -846,7 +846,7 @@ export function AppShell({
                       type="button"
                       size="sm"
                       variant="default"
-                      className="h-7 px-2.5 text-xs"
+                      className="min-h-11 sm:min-h-0 sm:h-7 px-3 sm:px-2.5 text-xs"
                       onClick={onOpenQrRecovery}
                     >
                       <QrCode className="size-3" />
@@ -859,7 +859,7 @@ export function AppShell({
                       size="sm"
                       variant="outline"
                       disabled={isMobileReloginLocked}
-                      className="h-7 px-2.5 text-xs"
+                      className="min-h-11 sm:min-h-0 sm:h-7 px-3 sm:px-2.5 text-xs"
                       onClick={() => {
                         const firstAcc = offlineAccounts[0]
                         if (!firstAcc) return
