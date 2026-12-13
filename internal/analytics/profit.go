@@ -155,12 +155,12 @@ SELECT
 FROM orders o
 LEFT JOIN fulfillments f ON f.order_id = o.id
 LEFT JOIN products p ON p.id = o.product_id
-WHERE LOWER(o.status) NOT IN ('unpaid', 'pending_payment', '待付款', 'closed', '已关闭', '交易关闭', 'cancelled', 'canceled', 'unknown')
+WHERE LOWER(o.status) NOT IN ('unpaid', 'pending_pay', 'pending_payment', '待付款', 'closed', '已关闭', '交易关闭', 'cancelled', 'canceled', 'unknown')
   %s
 GROUP BY channel_key, sku_code, product_name
 `, timeFilter)
 
-	rows, err := store.DB.QueryContext(ctx, query, args...)
+	rows, err := store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("compute profit query: %w", err)
 	}
@@ -235,9 +235,13 @@ GROUP BY channel_key, sku_code, product_name
 		// Accumulate SKU bucket
 		sku, ok := skuMap[skuCode]
 		if !ok {
+			displayName := productName
+			if skuCode == "UNBOUND" {
+				displayName = "未绑定商品"
+			}
 			sku = &SKUProfitBreakdown{
 				SKUCode:     skuCode,
-				ProductName: productName,
+				ProductName: displayName,
 			}
 			skuMap[skuCode] = sku
 		}

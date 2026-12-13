@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"path/filepath"
 	"testing"
 	"testing/quick"
 	"time"
@@ -330,5 +331,49 @@ func TestProperty_SKUProfitAndMarginInvariants(t *testing.T) {
 	}
 	if err := quick.Check(prop, cfg); err != nil {
 		t.Fatalf("SKU profit property failed: %v", err)
+	}
+}
+
+// #16: ComputeProfit must exclude 'pending_pay' orders and label UNBOUND bucket consistently as "未绑定商品".
+func TestComputeProfit_ExcludesPendingPayAndNormalizesUnboundName(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "profit_pending_pay.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	res, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO accounts (account_id, nickname, cookie, enabled, created_at, updated_at)
+		VALUES ('acc-p16', 'Shop', 'c=1', 1, ?, ?)
+	`, nowStr, nowStr)
+	accID, _ := res.LastInsertId()
+
+	// pending_pay order must NOT be counted in revenue or order count.
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO orders (account_id, order_no, product_id, item_title, amount, quantity, status, channel, paid_at, created_at, updated_at)
+		VALUES (?, 'ORD-PP-1', NULL, 'Unpaid Item', 999.0, 1, 'pending_pay', 'xianyu', NULL, ?, ?)
+	`, accID, nowStr, nowStr)
+
+	// Two paid UNBOUND orders with different titles must aggregate under UNBOUND with ProductName == "未绑定商品".
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO orders (account_id, order_no, product_id, item_title, amount, quantity, status, channel, paid_at, created_at, updated_at)
+		VALUES (?, 'ORD-UB-1', NULL, 'Random Title A', 20.0, 1, 'paid', 'xianyu', ?, ?, ?)
+	`, accID, nowStr, nowStr, nowStr)
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO orders (account_id, order_no, product_id, item_title, amount, quantity, status, channel, paid_at, created_at, updated_at)
+		VALUES (?, 'ORD-UB-2', NULL, 'Random Title B', 30.0, 1, 'paid', 'xianyu', ?, ?, ?)
+	`, accID, nowStr, nowStr, nowStr)
+
+	rep, err := ComputeProfit(ctx, store, 30, 7.2)
+	if err != nil {
+		t.Fatalf("ComputeProfit: %v", err)
+	}
+	if rep.OrderCount != 2 || !almostEqual(rep.GrossRevenueCNY, 50.0) {
+		t.Fatalf("expected pending_pay excluded (2 orders, 50.0 CNY), got count=%d rev=%.2f", rep.OrderCount, rep.GrossRevenueCNY)
+	}
+	if len(rep.BySKU) != 1 || rep.BySKU[0].SKUCode != "UNBOUND" || rep.BySKU[0].ProductName != "未绑定商品" {
+		t.Fatalf("expected UNBOUND bucket labeled '未绑定商品', got %+v", rep.BySKU)
 	}
 }
