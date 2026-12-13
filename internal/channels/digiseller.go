@@ -21,6 +21,8 @@ import (
 
 const DefaultDigisellerAPIBase = "https://api.digiseller.com/api"
 
+var sharedDigisellerHTTPClient = security.NewSafeHTTPClient(15*time.Second, false)
+
 // DigisellerClient wraps the Digiseller / GGSel Partner API with a mockable HTTPClient.
 type DigisellerClient struct {
 	BaseURL    string
@@ -52,7 +54,7 @@ func (c *DigisellerClient) httpClient() *http.Client {
 	if c != nil && c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return security.NewSafeHTTPClient(15*time.Second, false)
+	return sharedDigisellerHTTPClient
 }
 
 func (c *DigisellerClient) now() time.Time {
