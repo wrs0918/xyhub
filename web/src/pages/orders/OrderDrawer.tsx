@@ -51,7 +51,6 @@ import type {
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
   Select,
@@ -331,7 +330,7 @@ export function OrderDrawer({
   )
   const stockLockState = (order?.stock_lock_state || 'none').trim().toLowerCase()
   const canReleaseLockedStock = Boolean(
-    order && stockLockState === 'locked' && !Boolean(order.msg_sent)
+    order && stockLockState === 'locked' && !order.msg_sent
   )
 
   const progressSteps = useMemo(() => {
@@ -803,7 +802,6 @@ export function OrderDrawer({
               {/* SECTION 2: Structured Error Diagnosis Card */}
               {showDiagnosticCard && (
                 <section
-                  role="region"
                   aria-label="异常诊断"
                   className={cn(
                     'rounded-lg border border-l-2 p-3.5 space-y-2.5 text-xs',

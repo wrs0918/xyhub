@@ -402,7 +402,7 @@ export function getOrderPriorityMeta(
   if (cat === 'refund' && !isRefundedTerminal) {
     return { tier: 2, tone: 'danger', isOverduePaid: false }
   }
-  if (!isTerminal && !Boolean(order.is_history) && cat === 'pending_ship' && (fs === 'pending' || !fs)) {
+  if (!isTerminal && !order.is_history && cat === 'pending_ship' && (fs === 'pending' || !fs)) {
     const paidMs = parseApiTimestampMs(order.paid_at || order.order_created_at)
     const isOverduePaid = paidMs > 0 && nowMs - paidMs >= 120_000
     return { tier: 3, tone: 'warning', isOverduePaid }
