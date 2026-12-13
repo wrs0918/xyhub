@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,6 +50,17 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	head := make([]byte, 512)
+	n, readErr := io.ReadFull(file, head)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		writeError(w, http.StatusBadRequest, "读取上传文件失败")
+		return
+	}
+	if n == 0 || !matchesUploadMagic(ext, head[:n]) {
+		writeError(w, http.StatusBadRequest, "文件内容与扩展名不匹配，请上传真实的图片或视频文件")
+		return
+	}
+
 	uploadsDir := s.Cfg.UploadsDir
 	if strings.TrimSpace(uploadsDir) == "" {
 		uploadsDir = filepath.Join(s.Cfg.DataDir, "uploads")
@@ -63,8 +76,9 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer dst.Close()
 
-	written, err := io.Copy(dst, io.LimitReader(file, 64<<20))
+	written, err := io.Copy(dst, io.LimitReader(io.MultiReader(bytes.NewReader(head[:n]), file), 64<<20))
 	if err != nil {
+		_ = os.Remove(dstPath)
 		writeError(w, http.StatusInternalServerError, "写入文件失败")
 		return
 	}
@@ -78,6 +92,34 @@ func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
 		"filename":   filename,
 		"size":       written,
 	})
+}
+
+func matchesUploadMagic(ext string, head []byte) bool {
+	if len(head) == 0 {
+		return false
+	}
+	detected := strings.ToLower(strings.TrimSpace(http.DetectContentType(head)))
+	switch ext {
+	case ".jpg", ".jpeg":
+		return detected == "image/jpeg" || (len(head) >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF)
+	case ".png":
+		return detected == "image/png" || bytes.HasPrefix(head, []byte("\x89PNG\r\n\x1a\n"))
+	case ".gif":
+		return detected == "image/gif" || bytes.HasPrefix(head, []byte("GIF87a")) || bytes.HasPrefix(head, []byte("GIF89a"))
+	case ".webp":
+		return detected == "image/webp" || (len(head) >= 12 && bytes.Equal(head[0:4], []byte("RIFF")) && bytes.Equal(head[8:12], []byte("WEBP")))
+	case ".mp4", ".mov", ".m4v":
+		if len(head) >= 8 {
+			box := string(head[4:8])
+			switch box {
+			case "ftyp", "moov", "mdat", "wide", "free", "pnot":
+				return true
+			}
+		}
+		return strings.HasPrefix(detected, "video/")
+	default:
+		return false
+	}
 }
 
 func (s *Server) handleXianyuCategories(w http.ResponseWriter, r *http.Request) {

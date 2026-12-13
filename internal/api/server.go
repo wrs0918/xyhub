@@ -310,16 +310,16 @@ func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 
-	// Static uploads & listing images
+	// Static uploads & listing images (directory listing disabled, nosniff enforced)
 	uploadsDir := s.Cfg.UploadsDir
 	if strings.TrimSpace(uploadsDir) == "" {
 		uploadsDir = filepath.Join(s.Cfg.DataDir, "uploads")
 	}
 	_ = os.MkdirAll(uploadsDir, 0o755)
-	r.Handle("/uploads/*", http.StripPrefix("/uploads/", http.FileServer(http.Dir(uploadsDir))))
+	r.Handle("/uploads/*", noSniffStaticHandler("/uploads/", uploadsDir))
 	listingImgDir := filepath.Join(s.Cfg.DataDir, "listing_images")
 	_ = os.MkdirAll(listingImgDir, 0o755)
-	r.Handle("/listing_images/*", http.StripPrefix("/listing_images/", http.FileServer(http.Dir(listingImgDir))))
+	r.Handle("/listing_images/*", noSniffStaticHandler("/listing_images/", listingImgDir))
 
 	// Streamable HTTP MCP endpoint
 	if s.MCPHandler != nil {
@@ -672,6 +672,35 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeError(w http.ResponseWriter, status int, detail string) {
 	writeJSON(w, status, map[string]string{"detail": detail})
+}
+
+type noListingFS struct {
+	fs http.FileSystem
+}
+
+func (n noListingFS) Open(name string) (http.File, error) {
+	f, err := n.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return nil, os.ErrNotExist
+	}
+	return f, nil
+}
+
+func noSniffStaticHandler(prefix, dir string) http.Handler {
+	fileSrv := http.StripPrefix(prefix, http.FileServer(noListingFS{fs: http.Dir(dir)}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		fileSrv.ServeHTTP(w, r)
+	})
 }
 
 func writeInternalError(w http.ResponseWriter, r *http.Request, op string, err error) {

@@ -220,8 +220,8 @@ func TestReloginTokenLifecycleAndHealthStatus(t *testing.T) {
 		t.Fatalf("missing token status = %d, want 404", missRec.Code)
 	}
 
-	// Mark token used -> 410 Gone
-	_, _ = srv.Store.DB.ExecContext(ctx, `UPDATE relogin_tokens SET status = 'used' WHERE token = ?`, tok)
+	// Mark token used -> 410 Gone (token is stored as sha256(tok) in DB)
+	_, _ = srv.Store.DB.ExecContext(ctx, `UPDATE relogin_tokens SET status = 'used' WHERE account_id = ?`, acc1ID)
 	usedRec := doJSON(t, router, http.MethodGet, "/api/public/relogin/"+tok, nil, nil)
 	if usedRec.Code != http.StatusGone {
 		t.Fatalf("used token status = %d, want 410", usedRec.Code)

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wrs0918/xyhub/internal/config"
 	"github.com/wrs0918/xyhub/internal/db"
@@ -260,5 +263,123 @@ func TestTrustedProxiesClientIPAndHTTPS(t *testing.T) {
 	}
 	if !srv.isHTTPSRequest(reqTrusted) {
 		t.Fatal("trusted peer X-Forwarded-Proto: https should be respected")
+	}
+}
+
+func TestStaticUploadsNoListingNoSniffAndMagicBytes(t *testing.T) {
+	srv, router, cfg := newHardeningTestServer(t)
+	headers := map[string]string{"Authorization": "Bearer " + cfg.APIToken}
+
+	// Put a file in uploads and listing_images
+	_ = os.MkdirAll(srv.Cfg.UploadsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(srv.Cfg.UploadsDir, "hello.txt"), []byte("hello"), 0o644)
+	listingDir := filepath.Join(srv.Cfg.DataDir, "listing_images")
+	_ = os.MkdirAll(listingDir, 0o755)
+	_ = os.WriteFile(filepath.Join(listingDir, "pic.png"), []byte("\x89PNG\r\n\x1a\n"), 0o644)
+
+	// Directory listing must return 404
+	for _, dirPath := range []string{"/uploads/", "/listing_images/"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, dirPath, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s expected 404 (no listing), got %d", dirPath, rec.Code)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("GET %s expected nosniff header, got %q", dirPath, got)
+		}
+	}
+
+	// Valid file returns 200 with nosniff
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/listing_images/pic.png", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("GET /listing_images/pic.png code=%d nosniff=%q", rec.Code, rec.Header().Get("X-Content-Type-Options"))
+	}
+
+	uploadFile := func(filename string, content []byte) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, err := mw.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write(content)
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/media/upload", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		r := httptest.NewRecorder()
+		router.ServeHTTP(r, req)
+		return r
+	}
+
+	// Spoofed HTML disguised as .png must be rejected
+	badRec := uploadFile("evil.png", []byte("<html><script>alert(1)</script></html>"))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("spoofed .png expected 400, got %d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// Real PNG header succeeds
+	pngHeader := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89")
+	okRec := uploadFile("good.png", pngHeader)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid .png expected 200, got %d body=%s", okRec.Code, okRec.Body.String())
+	}
+}
+
+func TestReloginTokenHardening(t *testing.T) {
+	srv, router, cfg := newHardeningTestServer(t)
+	headers := map[string]string{"Authorization": "Bearer " + cfg.APIToken}
+	ctx := context.Background()
+
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	res, err := srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO accounts (account_id, nickname, cookie, seller_type, enabled, created_at, updated_at)
+		VALUES ('relogin_acc', '重登测试号', 'unb=1', 'personal', 1, ?, ?)
+	`, nowStr, nowStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accID, _ := res.LastInsertId()
+
+	// 1. Created relogin token must be stored as sha256(token), not plaintext
+	rec := doTestJSON(t, router, http.MethodPost, "/api/accounts/1/relogin-link", nil, headers)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create relogin link = %d %s", rec.Code, rec.Body.String())
+	}
+	var linkResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &linkResp)
+
+	var storedToken string
+	if err := srv.Store.DB.QueryRowContext(ctx, `SELECT token FROM relogin_tokens WHERE account_id = ?`, accID).Scan(&storedToken); err != nil {
+		t.Fatal(err)
+	}
+	if storedToken == linkResp.Token || storedToken != hashReloginToken(linkResp.Token) {
+		t.Fatalf("expected sha256 stored token, got %q (plain=%q)", storedToken, linkResp.Token)
+	}
+
+	// 2. Corrupted expires_at must fail-closed with 410 Gone
+	_, _ = srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO relogin_tokens (token, account_id, qr_session_json, status, expires_at, created_at)
+		VALUES (?, ?, '', 'pending', 'not-a-valid-timestamp', ?)
+	`, hashReloginToken("corrupt_exp_tok"), accID, nowStr)
+	rec = doTestJSON(t, router, http.MethodGet, "/api/public/relogin/corrupt_exp_tok", nil, nil)
+	if rec.Code != http.StatusGone {
+		t.Fatalf("corrupted expires_at expected 410, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Legacy unexpired plaintext token remains compatible
+	futureStr := db.FormatUTCTime(db.NowUTC().Add(time.Hour))
+	_, _ = srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO relogin_tokens (token, account_id, qr_session_json, status, expires_at, created_at)
+		VALUES ('legacy_plain_token_1234567890ab', ?, '', 'pending', ?, ?)
+	`, accID, futureStr, nowStr)
+	rec = doTestJSON(t, router, http.MethodGet, "/api/public/relogin/legacy_plain_token_1234567890ab", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy plaintext token expected 200, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
