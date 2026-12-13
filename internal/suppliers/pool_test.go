@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/security"
 	"github.com/wrs0918/xyhub/internal/types"
 )
 
@@ -164,4 +166,95 @@ func TestSupplierHTTP_SharedConnectionPoolReuseAndConfig(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type errReadCloser struct{}
+
+func (errReadCloser) Read([]byte) (int, error) { return 0, errors.New("stream reset by peer") }
+func (errReadCloser) Close() error             { return nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCallWebhookSupplier_AmbiguousOnBodyReadErrorAnd5xx(t *testing.T) {
+	prod := &db.Product{
+		ID:         301,
+		SKUCode:    "WH-AMB",
+		Name:       "Webhook Ambiguous Test",
+		WebhookURL: "http://127.0.0.1:9999/webhook",
+	}
+
+	// 1. Body read error with DryRun=false => Ambiguous=true
+	readErrClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       errReadCloser{},
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	_, err := CallWebhookSupplier(context.Background(), prod, WebhookRequest{OrderNo: "ORD-READ-1", DryRun: false},
+		WithHTTPClient(readErrClient), WithAllowPrivate(true))
+	var se *types.SupplierError
+	if !errors.As(err, &se) || se.Code != "network" || !se.Ambiguous {
+		t.Fatalf("expected Ambiguous=true network error on body read failure (DryRun=false), got %#v", err)
+	}
+
+	// 2. Body read error with DryRun=true => Ambiguous=false
+	se = nil
+	_, err = CallWebhookSupplier(context.Background(), prod, WebhookRequest{OrderNo: "ORD-READ-2", DryRun: true},
+		WithHTTPClient(readErrClient), WithAllowPrivate(true))
+	if !errors.As(err, &se) || se.Code != "network" || se.Ambiguous {
+		t.Fatalf("expected Ambiguous=false network error on body read failure (DryRun=true), got %#v", err)
+	}
+
+	// 3. HTTP 502 with DryRun=false => Ambiguous=true; HTTP 400 => Ambiguous=false
+	statusClient := func(code int) *http.Client {
+		return &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: code,
+					Body:       io.NopCloser(http.NoBody),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}
+	}
+	se = nil
+	_, err = CallWebhookSupplier(context.Background(), prod, WebhookRequest{OrderNo: "ORD-502", DryRun: false},
+		WithHTTPClient(statusClient(http.StatusBadGateway)), WithAllowPrivate(true))
+	if !errors.As(err, &se) || se.StatusCode != 502 || !se.Ambiguous {
+		t.Fatalf("expected Ambiguous=true on HTTP 502 (DryRun=false), got %#v", err)
+	}
+
+	se = nil
+	_, err = CallWebhookSupplier(context.Background(), prod, WebhookRequest{OrderNo: "ORD-502-DRY", DryRun: true},
+		WithHTTPClient(statusClient(http.StatusBadGateway)), WithAllowPrivate(true))
+	if !errors.As(err, &se) || se.StatusCode != 502 || se.Ambiguous {
+		t.Fatalf("expected Ambiguous=false on HTTP 502 (DryRun=true), got %#v", err)
+	}
+
+	se = nil
+	_, err = CallWebhookSupplier(context.Background(), prod, WebhookRequest{OrderNo: "ORD-400", DryRun: false},
+		WithHTTPClient(statusClient(http.StatusBadRequest)), WithAllowPrivate(true))
+	if !errors.As(err, &se) || se.StatusCode != 400 || se.Ambiguous {
+		t.Fatalf("expected Ambiguous=false on HTTP 400, got %#v", err)
+	}
+}
+
+func TestSupplierTransport_BlocksFQDNMetadataTrailingDot(t *testing.T) {
+	tr := newPooledSupplierTransport(false)
+	for _, host := range []string{
+		"metadata.google.internal.:80",
+		"METADATA.GOOGLE.INTERNAL..:80",
+		"metadata.:80",
+		"instance-data.:80",
+	} {
+		_, err := tr.DialContext(context.Background(), "tcp", host)
+		if !errors.Is(err, security.ErrSSRFBlocked) {
+			t.Fatalf("expected ErrSSRFBlocked for %q, got %v", host, err)
+		}
+	}
 }

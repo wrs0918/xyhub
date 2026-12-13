@@ -297,7 +297,11 @@ func CallWebhookSupplier(ctx context.Context, product *db.Product, req WebhookRe
 
 	limited, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
-		return nil, &types.SupplierError{Code: "network", Message: "读取外部货源响应失败"}
+		return nil, &types.SupplierError{
+			Code:      "network",
+			Ambiguous: !req.DryRun,
+			Message:   "读取外部货源响应失败",
+		}
 	}
 	if len(limited) > MaxResponseBytes {
 		return nil, &types.SupplierError{Code: "lookup_failed", StatusCode: resp.StatusCode, Message: "外部货源响应体过大(>2MB)，已拒绝"}
@@ -330,7 +334,12 @@ func CallWebhookSupplier(ctx context.Context, product *db.Product, req WebhookRe
 		if detail != "" {
 			msg += "：" + detail
 		}
-		return nil, &types.SupplierError{Code: "purchase_failed", StatusCode: resp.StatusCode, Message: msg}
+		return nil, &types.SupplierError{
+			Code:       "purchase_failed",
+			StatusCode: resp.StatusCode,
+			Ambiguous:  !req.DryRun && resp.StatusCode >= 500,
+			Message:    msg,
+		}
 	}
 
 	content, err := ExtractWebhookContent(rawData, product.WebhookResponseField)
