@@ -151,4 +151,56 @@ func TestMCPAuthInitializeListAndCall(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("tools/call profit_analytics = %d: %s", rec.Code, rec.Body.String())
 	}
+
+	// 7. tools/call: manage_item must NOT fake-succeed for shelve/unsupported actions
+	for _, act := range []string{"shelve", "unshelve", "polish", "bogus"} {
+		rec = postRPC(t, h, cfg.APIToken, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      10,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "manage_item",
+				"arguments": map[string]any{"action": act, "item_id": "missing_item_999"},
+			},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("manage_item(%s) HTTP = %d", act, rec.Code)
+		}
+		var rpcResp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &rpcResp)
+		if !rpcResp.Result.IsError {
+			t.Fatalf("manage_item(%s) expected isError=true, got body=%s", act, rec.Body.String())
+		}
+	}
+
+	// 8. tools/call: manage_supplier create rejects SSRF base_url
+	for _, badURL := range []string{"http://127.0.0.1:8080/api", "http://169.254.169.254/latest/meta-data"} {
+		rec = postRPC(t, h, cfg.APIToken, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      11,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "manage_supplier",
+				"arguments": map[string]any{
+					"action":   "create",
+					"name":     "EvilSup",
+					"adapter":  "generic_http",
+					"base_url": badURL,
+				},
+			},
+		})
+		var rpcResp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &rpcResp)
+		if !rpcResp.Result.IsError {
+			t.Fatalf("manage_supplier create with %q expected SSRF isError=true, got body=%s", badURL, rec.Body.String())
+		}
+	}
 }

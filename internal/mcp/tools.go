@@ -13,6 +13,7 @@ import (
 	"github.com/wrs0918/xyhub/internal/compliance"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/fulfillment"
+	"github.com/wrs0918/xyhub/internal/security"
 	"github.com/wrs0918/xyhub/internal/suppliers"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
@@ -467,9 +468,13 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 		return map[string]any{"items": out}, nil
 
 	case "manage_item":
-		act := argStr(args, "action")
-		itemID := argStr(args, "item_id")
-		if act == "bind" {
+		act := strings.ToLower(strings.TrimSpace(argStr(args, "action")))
+		itemID := strings.TrimSpace(argStr(args, "item_id"))
+		if itemID == "" {
+			return nil, fmt.Errorf("item_id 不能为空")
+		}
+		switch act {
+		case "bind":
 			pid := argInt64(args, "product_id", 0)
 			var pVal any = pid
 			if pid <= 0 {
@@ -477,8 +482,47 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 			}
 			_, err := h.Store.DB.ExecContext(ctx, `UPDATE platform_items SET product_id = ?, updated_at = ? WHERE item_id = ?`, pVal, db.FormatUTCTime(db.NowUTC()), itemID)
 			return map[string]any{"ok": err == nil, "item_id": itemID, "product_id": pVal}, err
+		case "shelve", "unshelve", "polish":
+			accID := argInt64(args, "account_id", 0)
+			if accID <= 0 {
+				_ = rdb.QueryRowContext(ctx, `SELECT account_id FROM platform_items WHERE item_id = ? ORDER BY id DESC LIMIT 1`, itemID).Scan(&accID)
+			}
+			if accID <= 0 {
+				return nil, fmt.Errorf("未找到商品 %s 对应的闲鱼账号", itemID)
+			}
+			var cookie string
+			if err := rdb.QueryRowContext(ctx, `SELECT COALESCE(cookie, '') FROM accounts WHERE id = ?`, accID).Scan(&cookie); err != nil || strings.TrimSpace(cookie) == "" {
+				return nil, fmt.Errorf("账号 #%d 缺少可用 Cookie，无法执行 %s", accID, act)
+			}
+			mtopOpts := &xianyu.MTOPOptions{
+				OnCookieUpdate: xianyu.MakeCookieUpdater(h.Store, accID),
+			}
+			var res *xianyu.ItemMutationResult
+			switch act {
+			case "shelve":
+				res = xianyu.ShelveItem(ctx, cookie, itemID, mtopOpts)
+			case "unshelve":
+				res = xianyu.UnshelveItem(ctx, cookie, itemID, mtopOpts)
+			case "polish":
+				res = xianyu.PolishItem(ctx, cookie, itemID, mtopOpts)
+			}
+			if res == nil || !res.Success {
+				msg := "闲鱼接口执行失败"
+				if res != nil && strings.TrimSpace(res.Message) != "" {
+					msg = res.Message
+				}
+				return nil, fmt.Errorf("%s", msg)
+			}
+			nowStr := db.FormatUTCTime(db.NowUTC())
+			if act == "shelve" {
+				_, _ = h.Store.DB.ExecContext(ctx, `UPDATE platform_items SET status = 'on_sale', updated_at = ? WHERE item_id = ?`, nowStr, itemID)
+			} else if act == "unshelve" {
+				_, _ = h.Store.DB.ExecContext(ctx, `UPDATE platform_items SET status = 'off_shelf', updated_at = ? WHERE item_id = ?`, nowStr, itemID)
+			}
+			return map[string]any{"ok": true, "action": act, "item_id": itemID, "message": res.Message}, nil
+		default:
+			return nil, fmt.Errorf("不支持的 manage_item 操作: %q（仅支持 bind/shelve/unshelve/polish）", act)
 		}
-		return map[string]any{"ok": true, "action": act, "item_id": itemID}, nil
 
 	case "list_products":
 		rows, err := rdb.QueryContext(ctx, `SELECT id, sku_code, name, default_price_cny, delivery_mode, active FROM products ORDER BY id DESC`)
@@ -531,11 +575,25 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 		act := argStr(args, "action")
 		switch act {
 		case "create":
+			name := strings.TrimSpace(argStr(args, "name"))
+			if name == "" {
+				return nil, fmt.Errorf("供货商名称不能为空")
+			}
+			adapter := strings.TrimSpace(argStr(args, "adapter"))
+			if adapter == "" {
+				adapter = "generic_http"
+			}
+			baseURL := strings.TrimSpace(argStr(args, "base_url"))
+			if baseURL != "" {
+				if _, err := security.AssertURLAllowed(ctx, baseURL, false); err != nil {
+					return nil, err
+				}
+			}
 			nowStr := db.FormatUTCTime(db.NowUTC())
 			res, err := h.Store.DB.ExecContext(ctx, `
 				INSERT INTO suppliers (name, adapter, base_url, api_key, config_json, enabled, created_at, updated_at)
 				VALUES (?, ?, ?, ?, '{}', 1, ?, ?)
-			`, argStr(args, "name"), argStr(args, "adapter"), argStr(args, "base_url"), argStr(args, "api_key"), nowStr, nowStr)
+			`, name, adapter, baseURL, strings.TrimSpace(argStr(args, "api_key")), nowStr, nowStr)
 			if err != nil {
 				return nil, err
 			}
