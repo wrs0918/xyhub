@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -28,7 +29,11 @@ const (
 
 	defaultTakeoverPauseMinutes = 30
 	defaultRateLimitPerMin      = 6
+	defaultMaxDailyPerConv      = 30
+	defaultMaxDailyGlobal       = 500
+	defaultMaxConsecutiveAuto   = 8
 	maxConversationHistoryTurns = 12
+	maxKeywordRegexCacheEntries = 256
 )
 
 // AICSConfig holds runtime configuration for AI Smart Customer Service & Bargaining Guardrails.
@@ -45,6 +50,9 @@ type AICSConfig struct {
 	MaxDiscountPct       float64      `json:"ai_cs_max_discount_pct"`
 	TakeoverPauseMinutes int          `json:"ai_cs_takeover_pause_minutes"`
 	RateLimitPerMin      int          `json:"ai_cs_rate_limit_per_min"`
+	MaxDailyPerConv      int          `json:"ai_cs_max_daily_per_conv"`
+	MaxDailyGlobal       int          `json:"ai_cs_max_daily_global"`
+	MaxConsecutiveAuto   int          `json:"ai_cs_max_consecutive_auto"`
 	HTTPClient           *http.Client `json:"-"`
 }
 
@@ -72,6 +80,9 @@ type AICSConfigPatch struct {
 	MaxDiscountPct       *float64 `json:"ai_cs_max_discount_pct"`
 	TakeoverPauseMinutes *int     `json:"ai_cs_takeover_pause_minutes"`
 	RateLimitPerMin      *int     `json:"ai_cs_rate_limit_per_min"`
+	MaxDailyPerConv      *int     `json:"ai_cs_max_daily_per_conv"`
+	MaxDailyGlobal       *int     `json:"ai_cs_max_daily_global"`
+	MaxConsecutiveAuto   *int     `json:"ai_cs_max_consecutive_auto"`
 }
 
 // LoadAICSConfig loads effective AI CS configuration from DB settings with env fallbacks.
@@ -88,6 +99,9 @@ func LoadAICSConfig(ctx context.Context, store *db.Store, fallback AIConfig) AIC
 		MaxDiscountPct:       0,
 		TakeoverPauseMinutes: defaultTakeoverPauseMinutes,
 		RateLimitPerMin:      defaultRateLimitPerMin,
+		MaxDailyPerConv:      defaultMaxDailyPerConv,
+		MaxDailyGlobal:       defaultMaxDailyGlobal,
+		MaxConsecutiveAuto:   defaultMaxConsecutiveAuto,
 		HTTPClient:           fallback.HTTPClient,
 	}
 	if store == nil {
@@ -129,6 +143,21 @@ func LoadAICSConfig(ctx context.Context, store *db.Store, fallback AIConfig) AIC
 	if v, found, _ := store.GetSetting(ctx, "ai_cs_rate_limit_per_min", ""); found {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
 			cfg.RateLimitPerMin = clampInt(n, 1, 60)
+		}
+	}
+	if v, found, _ := store.GetSetting(ctx, "ai_cs_max_daily_per_conv", ""); found {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			cfg.MaxDailyPerConv = clampInt(n, 1, 1000)
+		}
+	}
+	if v, found, _ := store.GetSetting(ctx, "ai_cs_max_daily_global", ""); found {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			cfg.MaxDailyGlobal = clampInt(n, 1, 50000)
+		}
+	}
+	if v, found, _ := store.GetSetting(ctx, "ai_cs_max_consecutive_auto", ""); found {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			cfg.MaxConsecutiveAuto = clampInt(n, 1, 100)
 		}
 	}
 	cfg.APIKeySet = cfg.APIKey != ""
@@ -207,6 +236,24 @@ func SaveAICSConfig(ctx context.Context, store *db.Store, patch AICSConfigPatch)
 			return err
 		}
 	}
+	if patch.MaxDailyPerConv != nil {
+		v := clampInt(*patch.MaxDailyPerConv, 1, 1000)
+		if err := store.SetSetting(ctx, "ai_cs_max_daily_per_conv", strconv.Itoa(v)); err != nil {
+			return err
+		}
+	}
+	if patch.MaxDailyGlobal != nil {
+		v := clampInt(*patch.MaxDailyGlobal, 1, 50000)
+		if err := store.SetSetting(ctx, "ai_cs_max_daily_global", strconv.Itoa(v)); err != nil {
+			return err
+		}
+	}
+	if patch.MaxConsecutiveAuto != nil {
+		v := clampInt(*patch.MaxConsecutiveAuto, 1, 100)
+		if err := store.SetSetting(ctx, "ai_cs_max_consecutive_auto", strconv.Itoa(v)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -240,8 +287,17 @@ var (
 	autoOutboundMu  sync.Mutex
 	autoOutboundMap = make(map[autoOutboundKey]time.Time)
 
-	rateLimitMu  sync.Mutex
-	rateLimitMap = make(map[string][]time.Time)
+	rateLimitMu          sync.Mutex
+	rateLimitMap         = make(map[string][]time.Time)
+	dailyBudgetDay       string
+	dailyConvCount       = make(map[string]int)
+	dailyGlobalCount     int
+	consecutiveAutoCount = make(map[string]int)
+
+	keywordRegexCache      sync.Map
+	keywordRegexCacheCount atomic.Int32
+
+	reBuyerBoundaryTag = regexp.MustCompile(`(?i)<\s*/?\s*buyer_message\b[^>]*>`)
 
 	alertDedupMu  sync.Mutex
 	alertDedupMap = make(map[string]time.Time)
@@ -363,10 +419,100 @@ func RecordAutoReplySent(accountDBID int64, conversationID string, nowUTC time.T
 	rateLimitMu.Unlock()
 }
 
+// ReserveAutoReplyBudget atomically checks and pre-deducts per-conversation daily limit,
+// global daily limit, consecutive auto-reply circuit breaker, and per-minute sliding window
+// BEFORE invoking paid LLM APIs or sending replies.
+func ReserveAutoReplyBudget(accountDBID int64, conversationID string, cfg AICSConfig, nowUTC time.Time) (bool, string) {
+	cid := stripGoofishDomain(conversationID)
+	if cid == "" {
+		return false, "invalid_conversation"
+	}
+	if nowUTC.IsZero() {
+		nowUTC = db.NowUTC()
+	}
+	maxPerMin := cfg.RateLimitPerMin
+	if maxPerMin <= 0 {
+		maxPerMin = defaultRateLimitPerMin
+	}
+	maxDailyConv := cfg.MaxDailyPerConv
+	if maxDailyConv <= 0 {
+		maxDailyConv = defaultMaxDailyPerConv
+	}
+	maxDailyGlobal := cfg.MaxDailyGlobal
+	if maxDailyGlobal <= 0 {
+		maxDailyGlobal = defaultMaxDailyGlobal
+	}
+	maxConsec := cfg.MaxConsecutiveAuto
+	if maxConsec <= 0 {
+		maxConsec = defaultMaxConsecutiveAuto
+	}
+
+	key := fmt.Sprintf("%d:%s", accountDBID, cid)
+	day := nowUTC.UTC().Format("2006-01-02")
+	cutoff := nowUTC.Add(-1 * time.Minute)
+
+	rateLimitMu.Lock()
+	defer rateLimitMu.Unlock()
+
+	if dailyBudgetDay != day {
+		dailyBudgetDay = day
+		clear(dailyConvCount)
+		dailyGlobalCount = 0
+	}
+	if len(consecutiveAutoCount) > 4096 {
+		clear(consecutiveAutoCount)
+	}
+
+	existing := rateLimitMap[key]
+	kept := existing[:0]
+	for _, ts := range existing {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	rateLimitMap[key] = kept
+
+	if len(kept) >= maxPerMin {
+		return false, "rate_limited"
+	}
+	if dailyConvCount[key] >= maxDailyConv {
+		return false, "daily_conv_limit"
+	}
+	if dailyGlobalCount >= maxDailyGlobal {
+		return false, "daily_global_limit"
+	}
+	if consecutiveAutoCount[key] >= maxConsec {
+		return false, "consecutive_auto_limit"
+	}
+
+	rateLimitMap[key] = append(kept, nowUTC)
+	dailyConvCount[key]++
+	dailyGlobalCount++
+	consecutiveAutoCount[key]++
+	return true, ""
+}
+
+// ResetConsecutiveAutoReply resets the consecutive auto-reply circuit breaker counter for a conversation
+// (e.g. when a human seller takes over or explicitly resumes AI).
+func ResetConsecutiveAutoReply(accountDBID int64, conversationID string) {
+	cid := stripGoofishDomain(conversationID)
+	if cid == "" {
+		return
+	}
+	key := fmt.Sprintf("%d:%s", accountDBID, cid)
+	rateLimitMu.Lock()
+	delete(consecutiveAutoCount, key)
+	rateLimitMu.Unlock()
+}
+
 // ResetAutoReplyRateLimit clears in-memory rate-limit counters (useful in tests).
 func ResetAutoReplyRateLimit() {
 	rateLimitMu.Lock()
 	clear(rateLimitMap)
+	dailyBudgetDay = ""
+	clear(dailyConvCount)
+	dailyGlobalCount = 0
+	clear(consecutiveAutoCount)
 	rateLimitMu.Unlock()
 	autoOutboundMu.Lock()
 	clear(autoOutboundMap)
@@ -461,6 +607,7 @@ func SetConversationAIPause(ctx context.Context, store *db.Store, accountDBID in
 	nowStr := db.FormatUTCTime(nowUTC)
 
 	if !paused {
+		ResetConsecutiveAutoReply(accountDBID, cid)
 		_, err := store.DB.ExecContext(ctx, `
 			UPDATE chat_conversations SET ai_paused_until = NULL, updated_at = ?
 			WHERE account_id = ? AND conversation_id = ?
@@ -518,6 +665,7 @@ func MarkConversationAIPausedByTakeover(ctx context.Context, store *db.Store, ac
 
 	untilStr := db.FormatUTCTime(candidate)
 	nowStr := db.FormatUTCTime(nowUTC)
+	ResetConsecutiveAutoReply(accountDBID, cid)
 	_, err := store.DB.ExecContext(ctx, `
 		UPDATE chat_conversations SET ai_paused_until = ?, updated_at = ?
 		WHERE account_id = ? AND conversation_id = ?
@@ -1265,17 +1413,26 @@ func BuildAICSMessages(
 			continue
 		}
 		role := normalizeHistoryRole(turn.Role)
+		content := truncateRunes(c, 500)
+		if role == "user" {
+			content = wrapBuyerMessageBoundary(content)
+		}
 		msgs = append(msgs, LLMChatMessage{
 			Role:    role,
-			Content: truncateRunes(c, 500),
+			Content: content,
 		})
 	}
 
 	msgs = append(msgs, LLMChatMessage{
 		Role:    "user",
-		Content: "<buyer_message>\n" + truncateRunes(scrub(buyerMessage), 800) + "\n</buyer_message>",
+		Content: wrapBuyerMessageBoundary(truncateRunes(scrub(buyerMessage), 800)),
 	})
 	return msgs
+}
+
+func wrapBuyerMessageBoundary(raw string) string {
+	escaped := reBuyerBoundaryTag.ReplaceAllString(raw, "[buyer_message]")
+	return "<buyer_message>\n" + escaped + "\n</buyer_message>"
 }
 
 func normalizeHistoryRole(raw string) string {
@@ -1731,7 +1888,7 @@ func MatchKeywordReplyRule(ctx context.Context, store *db.Store, accountDBID int
 		case "exact":
 			matched = strings.EqualFold(text, k)
 		case "regex":
-			if re, rErr := regexp.Compile(k); rErr == nil {
+			if re, rErr := compileCachedKeywordRegex(k); rErr == nil {
 				matched = re.MatchString(text)
 			}
 		default:
@@ -1742,6 +1899,27 @@ func MatchKeywordReplyRule(ctx context.Context, store *db.Store, accountDBID int
 		}
 	}
 	return ""
+}
+
+func compileCachedKeywordRegex(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := keywordRegexCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	if keywordRegexCacheCount.Load() >= maxKeywordRegexCacheEntries {
+		keywordRegexCache.Range(func(k, _ any) bool {
+			keywordRegexCache.Delete(k)
+			return true
+		})
+		keywordRegexCacheCount.Store(0)
+	}
+	if _, loaded := keywordRegexCache.LoadOrStore(pattern, re); !loaded {
+		keywordRegexCacheCount.Add(1)
+	}
+	return re, nil
 }
 
 // ShouldProcessIncomingMessage enforces pipeline step (a):
@@ -1860,8 +2038,13 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 	replySource := ""
 	var floorPrice float64
 	var triggeredGuardrail bool
+	budgetReserved := false
 
 	if kwReply := MatchKeywordReplyRule(ctx, store, req.AccountDBID, req.ItemID, effContent); strings.TrimSpace(kwReply) != "" {
+		if ok, reason := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); !ok {
+			return AutoReplyOutcome{SkippedReason: reason, Intent: intent}
+		}
+		budgetReserved = true
 		replyText = strings.TrimSpace(kwReply)
 		replySource = "keyword"
 	} else if cfg.AIEnabled && cfg.AICSEnabled {
@@ -1877,9 +2060,18 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 		}
 
 		if intent == IntentHumanHandover {
+			if ok, reason := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); !ok {
+				return AutoReplyOutcome{SkippedReason: reason, Intent: intent, FloorPrice: floor}
+			}
+			budgetReserved = true
 			replyText = localFallbackCSReply(IntentHumanHandover, pub, floor, bargainingAllowed, buyerOffer)
 			replySource = "ai_cs"
 		} else if cfg.ToAIConfig().IsConfigured() {
+			// Pre-deduct daily/consecutive/per-min budget BEFORE calling paid LLM API.
+			if ok, reason := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); !ok {
+				return AutoReplyOutcome{SkippedReason: reason, Intent: intent, FloorPrice: floor}
+			}
+			budgetReserved = true
 			promptMsgs := BuildAICSMessages(cfg, pub, history, effContent, intent, buyerOffer, floor, bargainingAllowed, redactions...)
 			select {
 			case aiCSSem <- struct{}{}:
@@ -1915,7 +2107,9 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 	if err != nil {
 		return AutoReplyOutcome{SkippedReason: "send_failed", Intent: intent, FloorPrice: floorPrice}
 	}
-	RecordAutoReplySent(req.AccountDBID, cid, nowUTC)
+	if !budgetReserved {
+		RecordAutoReplySent(req.AccountDBID, cid, nowUTC)
+	}
 
 	replyAt := db.NowUTC()
 	if !req.NowUTC.IsZero() {
