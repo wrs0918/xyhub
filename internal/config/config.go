@@ -19,9 +19,10 @@ type Settings struct {
 	UploadsDir        string
 	AdminUsername     string
 	AdminPassword     string
-	APIToken          string
-	SecretKey         string
-	AutomationEnabled bool
+	APIToken             string
+	SecretKey            string
+	EncryptSecretsAtRest bool
+	AutomationEnabled    bool
 	Host              string
 	Port              int
 	TrustedProxies    string
@@ -137,6 +138,7 @@ func Load(envFiles ...string) *Settings {
 	s.AdminPassword = getStr("ADMIN_PASSWORD", s.AdminPassword)
 	s.APIToken = getStr("API_TOKEN", s.APIToken)
 	s.SecretKey = getStr("SECRET_KEY", s.SecretKey)
+	s.EncryptSecretsAtRest = getBool("ENCRYPT_SECRETS_AT_REST", s.EncryptSecretsAtRest)
 	s.AutomationEnabled = getBool("AUTOMATION_ENABLED", s.AutomationEnabled)
 	s.Host = getStr("HOST", s.Host)
 	s.Port = getInt("PORT", s.Port)
@@ -240,7 +242,7 @@ func (s *Settings) SQLitePath() string {
 // String returns a safe human-readable summary that never exposes secrets.
 func (s *Settings) String() string {
 	return fmt.Sprintf(
-		"Settings{Host:%q, Port:%d, DataDir:%q, UploadsDir:%q, SQLitePath:%q, AdminUsername:%q, AdminPasswordSet:%t, APITokenSet:%t, SecretKeySet:%t, AutomationEnabled:%t}",
+		"Settings{Host:%q, Port:%d, DataDir:%q, UploadsDir:%q, SQLitePath:%q, AdminUsername:%q, AdminPasswordSet:%t, APITokenSet:%t, SecretKeySet:%t, EncryptSecretsAtRest:%t, AutomationEnabled:%t}",
 		s.Host,
 		s.Port,
 		s.DataDir,
@@ -250,6 +252,7 @@ func (s *Settings) String() string {
 		s.AdminPassword != "",
 		s.APIToken != "",
 		s.SecretKey != "",
+		s.EncryptSecretsAtRest,
 		s.AutomationEnabled,
 	)
 }

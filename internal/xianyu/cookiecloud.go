@@ -395,12 +395,16 @@ func ApplyCookieCloudPayload(
 		if errors.Is(err, sql.ErrNoRows) {
 			nowStr := db.FormatUTCTime(db.NowUTC())
 			nickname = accountID
+			sealedCookie, sealErr := store.SealCookie(cookieHeader)
+			if sealErr != nil {
+				return nil, fmt.Errorf("加密闲鱼账号 Cookie 失败: %w", sealErr)
+			}
 			res, insErr := store.DB.ExecContext(ctx, `
 				INSERT INTO accounts (
 					account_id, nickname, cookie, seller_type, enabled, ws_connected,
 					status, cookie_status, last_error, last_seen_at, created_at, updated_at
 				) VALUES (?, ?, ?, 'unknown', 1, 0, 'offline', 'valid', '', ?, ?, ?)
-			`, accountID, nickname, cookieHeader, nowStr, nowStr, nowStr)
+			`, accountID, nickname, sealedCookie, nowStr, nowStr, nowStr)
 			if insErr != nil {
 				return nil, fmt.Errorf("创建闲鱼账号失败: %w", insErr)
 			}

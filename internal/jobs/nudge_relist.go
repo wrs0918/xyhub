@@ -372,6 +372,12 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 			); scanErr != nil {
 				continue
 			}
+			if opened, decErr := s.Store.OpenCookie(r.cookie); decErr == nil {
+				r.cookie = opened
+			} else {
+				slog.Warn("scheduler decrypt account cookie failed", "account_id", r.accountID, "error", decErr)
+				continue
+			}
 			schedTime, pErr := db.ParseUTCTime(r.scheduledAt)
 			if pErr != nil || schedTime.After(nowUTC) {
 				continue

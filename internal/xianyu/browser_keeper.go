@@ -489,7 +489,13 @@ func loadAccountSnapshot(ctx context.Context, store *db.Store, accountDBID int64
 	if errors.Is(err, sql.ErrNoRows) {
 		return snap, fmt.Errorf("账号 %d 不存在", accountDBID)
 	}
-	return snap, err
+	if err != nil {
+		return snap, err
+	}
+	if snap.cookie, err = store.OpenCookie(snap.cookie); err != nil {
+		return snap, fmt.Errorf("解密账号 %d Cookie 失败: %w", accountDBID, err)
+	}
+	return snap, nil
 }
 
 // RefreshAccount launches a short-lived headless Chromium using the account's persistent

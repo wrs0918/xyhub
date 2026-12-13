@@ -211,6 +211,11 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 	if qErr := store.DB.QueryRowContext(ctx, `SELECT account_id, nickname, cookie FROM accounts WHERE id = ?`, accountDBID).Scan(&acctID, &acctNickname, &cookie); qErr != nil {
 		return markFailed(fmt.Errorf("加载账号失败: %w", qErr))
 	}
+	if opened, decErr := store.OpenCookie(cookie); decErr != nil {
+		return markFailed(fmt.Errorf("解密账号 Cookie 失败: %w", decErr))
+	} else {
+		cookie = opened
+	}
 	if strings.TrimSpace(cookie) == "" {
 		return markFailed(fmt.Errorf("账号未配置 Cookie"))
 	}

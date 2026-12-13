@@ -170,12 +170,17 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	nowStr := db.FormatUTCTime(db.NowUTC())
+	sealedCookie, sealErr := s.Store.SealCookie(cookie)
+	if sealErr != nil {
+		writeInternalError(w, r, "api", sealErr)
+		return
+	}
 	var existingID int64
 	err := s.Store.DB.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&existingID)
 	if err == nil {
 		_, err = s.Store.DB.ExecContext(ctx, `
 			UPDATE accounts SET nickname = ?, cookie = ?, cookie_status = 'valid', last_error = '', updated_at = ? WHERE id = ?
-		`, nick, cookie, nowStr, existingID)
+		`, nick, sealedCookie, nowStr, existingID)
 		if err != nil {
 			writeInternalError(w, r, "api", err)
 			return
@@ -193,7 +198,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 			cookie_status, last_error, auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
 			created_at, updated_at
 		) VALUES (?, ?, ?, 'personal', 1, 0, 'offline', 'valid', '', 0, 0, 0, 0, 0, ?, ?)
-	`, accKey, nick, cookie, nowStr, nowStr)
+	`, accKey, nick, sealedCookie, nowStr, nowStr)
 	if err != nil {
 		writeInternalError(w, r, "api", err)
 		return
@@ -313,14 +318,19 @@ func (s *Server) handleReplaceCookie(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowStr := db.FormatUTCTime(db.NowUTC())
+	sealedCookie, sealErr := s.Store.SealCookie(cookie)
+	if sealErr != nil {
+		writeInternalError(w, r, "api", sealErr)
+		return
+	}
 	if body.Nickname != nil && strings.TrimSpace(*body.Nickname) != "" {
 		_, err = s.Store.DB.ExecContext(ctx, `
 			UPDATE accounts SET cookie = ?, nickname = ?, cookie_status = 'valid', last_error = '', updated_at = ? WHERE id = ?
-		`, cookie, strings.TrimSpace(*body.Nickname), nowStr, id)
+		`, sealedCookie, strings.TrimSpace(*body.Nickname), nowStr, id)
 	} else {
 		_, err = s.Store.DB.ExecContext(ctx, `
 			UPDATE accounts SET cookie = ?, cookie_status = 'valid', last_error = '', updated_at = ? WHERE id = ?
-		`, cookie, nowStr, id)
+		`, sealedCookie, nowStr, id)
 	}
 	if err != nil {
 		writeInternalError(w, r, "api", err)
@@ -528,6 +538,12 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 			nick = "闲鱼账号_" + accKey
 		}
 		nowStr := db.FormatUTCTime(db.NowUTC())
+		sealedCookie, sealErr := s.Store.SealCookie(poll.Cookie)
+		if sealErr != nil {
+			slog.Error("encrypt cookie in qr poll failed", "account_key", accKey, "err", sealErr)
+			writeInternalError(w, r, "保存登录凭证失败", sealErr)
+			return
+		}
 		var dbID int64
 		qErr := s.Store.DB.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&dbID)
 		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
@@ -541,7 +557,7 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 				SET cookie = ?, nickname = ?, cookie_status = 'valid', last_error = '',
 				    keepalive_status = 'ok', keepalive_error = '', last_keepalive_at = ?, updated_at = ?
 				WHERE id = ?
-			`, poll.Cookie, nick, nowStr, nowStr, dbID); updErr != nil {
+			`, sealedCookie, nick, nowStr, nowStr, dbID); updErr != nil {
 				slog.Error("persist refreshed cookie in qr poll failed", "account_id", dbID, "err", updErr)
 				writeInternalError(w, r, "保存登录凭证失败", updErr)
 				return
@@ -554,7 +570,7 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 					auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
 					created_at, updated_at
 				) VALUES (?, ?, ?, 'personal', 1, 0, 'offline', 'valid', '', 'ok', '', ?, 0, 0, 0, 0, 0, ?, ?)
-			`, accKey, nick, poll.Cookie, nowStr, nowStr, nowStr)
+			`, accKey, nick, sealedCookie, nowStr, nowStr, nowStr)
 			if insErr != nil {
 				slog.Error("insert new account in qr poll failed", "account_key", accKey, "err", insErr)
 				writeInternalError(w, r, "创建账号保存凭证失败", insErr)

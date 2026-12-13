@@ -87,6 +87,11 @@ func runServer() {
 	defer store.Close()
 	slog.Info("sqlite database ready", "db_path", cfg.SQLitePath(), "duration_ms", time.Since(dbOpenStart).Milliseconds())
 
+	if _, err := store.ConfigureSecrets(ctx, cfg.SecretKey, cfg.EncryptSecretsAtRest); err != nil {
+		slog.Error("configure at-rest secret encryption failed", "error", err)
+		os.Exit(1)
+	}
+
 	if _, err := security.EnsureAPIToken(ctx, store, cfg); err != nil {
 		slog.Warn("ensure api token warning", "error", err)
 	}
@@ -163,6 +168,14 @@ func runServer() {
 			var cookie string
 			var autoDelivery bool
 			if err := store.Reader().QueryRowContext(syncCtx, `SELECT cookie, auto_delivery FROM accounts WHERE id = ?`, accID).Scan(&cookie, &autoDelivery); err != nil || strings.TrimSpace(cookie) == "" {
+				syncCancel()
+				return
+			}
+			var decErr error
+			if cookie, decErr = store.OpenCookie(cookie); decErr != nil || strings.TrimSpace(cookie) == "" {
+				if decErr != nil {
+					slog.Warn("sync-too-long decrypt account cookie failed", "account_id", accID, "error", decErr)
+				}
 				syncCancel()
 				return
 			}
@@ -469,6 +482,12 @@ func handleWeComReloginCmd(
 					return
 				case "confirmed":
 					nowStr := db.FormatUTCTime(db.NowUTC())
+					sealedCookie, sealErr := store.SealCookie(poll.Cookie)
+					if sealErr != nil {
+						slog.Warn("wecom relogin encrypt account cookie failed", "account_id", poll.AccountID, "error", sealErr)
+						reply(fmt.Sprintf("❌ 扫码重登完成（账号 %s），但 Cookie 加密失败，请在后台检查后重试。", poll.Nickname))
+						return
+					}
 					var targetID int64
 					dbWriteOK := false
 					err := store.DB.QueryRowContext(pollCtx, `SELECT id FROM accounts WHERE account_id = ? LIMIT 1`, poll.AccountID).Scan(&targetID)
@@ -476,7 +495,7 @@ func handleWeComReloginCmd(
 						insRes, insErr := store.DB.ExecContext(pollCtx, `
 							INSERT INTO accounts (account_id, nickname, cookie, enabled, auto_delivery, cookie_status, created_at, updated_at)
 							VALUES (?, ?, ?, 1, 1, 'valid', ?, ?)
-						`, poll.AccountID, poll.Nickname, poll.Cookie, nowStr, nowStr)
+						`, poll.AccountID, poll.Nickname, sealedCookie, nowStr, nowStr)
 						if insErr != nil {
 							slog.Warn("wecom relogin insert account failed", "account_id", poll.AccountID, "error", insErr)
 						} else if id, idErr := insRes.LastInsertId(); idErr == nil && id > 0 {
@@ -489,7 +508,7 @@ func handleWeComReloginCmd(
 							SET cookie = ?, nickname = COALESCE(NULLIF(?, ''), nickname),
 							    cookie_status = 'valid', last_error = '', updated_at = ?
 							WHERE id = ?
-						`, poll.Cookie, poll.Nickname, nowStr, targetID); uErr != nil {
+						`, sealedCookie, poll.Nickname, nowStr, targetID); uErr != nil {
 							slog.Warn("wecom relogin update account cookie failed", "account_id", targetID, "error", uErr)
 						} else {
 							dbWriteOK = true

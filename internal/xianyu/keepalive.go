@@ -54,6 +54,9 @@ func EnsureAccountDeviceID(ctx context.Context, store *db.Store, accountDBID int
 	if err == nil && strings.TrimSpace(existingDeviceID) != "" {
 		return strings.TrimSpace(existingDeviceID)
 	}
+	if opened, decErr := store.OpenCookie(cookie); decErr == nil {
+		cookie = opened
+	}
 
 	uid := firstNonEmpty(cleanUID, strings.TrimSpace(acctID), ExtractAccountID(cookie))
 	newDeviceID := GenerateDeviceID(uid)
@@ -325,6 +328,12 @@ func RenewAccountSession(ctx context.Context, store *db.Store, guard *RiskGuard,
 		}
 		return result
 	}
+	if opened, decErr := store.OpenCookie(initialCookie); decErr != nil {
+		result.Message = "解密账号 Cookie 失败: " + decErr.Error()
+		return result
+	} else {
+		initialCookie = opened
+	}
 
 	bk := DefaultBrowserKeeper()
 	browserAvail := bk != nil && bk.Available()
@@ -335,7 +344,9 @@ func RenewAccountSession(ctx context.Context, store *db.Store, guard *RiskGuard,
 	reloadCookieFromDB := func(fallback string) string {
 		var latest string
 		if qErr := store.Reader().QueryRowContext(ctx, `SELECT COALESCE(cookie, '') FROM accounts WHERE id = ?`, accountDBID).Scan(&latest); qErr == nil && strings.TrimSpace(latest) != "" {
-			return strings.TrimSpace(latest)
+			if opened, decErr := store.OpenCookie(latest); decErr == nil && strings.TrimSpace(opened) != "" {
+				return strings.TrimSpace(opened)
+			}
 		}
 		return fallback
 	}

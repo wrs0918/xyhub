@@ -2839,6 +2839,9 @@ func (s *Service) loadAccount(ctx context.Context, accountID int64) (*db.Account
 	if err != nil {
 		return nil, fmt.Errorf("load account: %w", err)
 	}
+	if a.Cookie, err = s.Store.OpenCookie(a.Cookie); err != nil {
+		return nil, fmt.Errorf("decrypt account cookie: %w", err)
+	}
 	return &a, nil
 }
 
@@ -2888,6 +2891,12 @@ func (s *Service) loadSupplier(ctx context.Context, supplierID int64) (*db.Suppl
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load supplier: %w", err)
+	}
+	if sup.APIKey, err = s.Store.OpenSecret(sup.APIKey); err != nil {
+		return nil, fmt.Errorf("decrypt supplier api_key: %w", err)
+	}
+	if sup.ConfigJSON, err = s.Store.OpenSupplierConfig(sup.ConfigJSON); err != nil {
+		return nil, fmt.Errorf("decrypt supplier config_json: %w", err)
 	}
 	return &sup, nil
 }

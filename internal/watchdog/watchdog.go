@@ -363,6 +363,12 @@ func (w *Watchdog) loadSupplier(ctx context.Context, id int64) (*db.Supplier, er
 	if err != nil {
 		return nil, err
 	}
+	if s.APIKey, err = w.Store.OpenSecret(s.APIKey); err != nil {
+		return nil, err
+	}
+	if s.ConfigJSON, err = w.Store.OpenSupplierConfig(s.ConfigJSON); err != nil {
+		return nil, err
+	}
 	return &s, nil
 }
 
