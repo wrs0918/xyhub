@@ -866,14 +866,17 @@ export interface OrderReleaseStockResponse {
 }
 
 export interface OrdersSummaryResponse {
-  total?: number
-  pending_ship?: number
-  shipped?: number
-  completed?: number
-  refund?: number
-  abnormal?: number
-  failed?: number
-  delivery_pending?: number
+  all: number
+  pending_pay: number
+  paid: number
+  shipped: number
+  pending_rate: number
+  completed: number
+  refunded: number
+  closed: number
+  abnormal: number
+  failed: number
+  delivery_pending: number
   [key: string]: number | undefined
 }
 
@@ -1317,23 +1320,29 @@ export interface ChannelProfitRow {
   channel: string
   channel_name?: string
   orders_count: number
+  refund_count: number
   gross_revenue_cny: number
   cost_cny: number
   fee_cny: number
-  risk_reserve_cny?: number
+  risk_reserve_cny: number
   refund_cny: number
+  refund_rate_pct: number
   net_profit_cny: number
   margin_pct: number
 }
 
 export interface SkuProfitRow {
-  product_id: number | null
+  product_id?: number | null
   sku_code: string
   product_name: string
   orders_count: number
+  refund_count: number
   gross_revenue_cny: number
   cost_cny: number
   fee_cny: number
+  risk_reserve_cny: number
+  refund_cny: number
+  refund_rate_pct: number
   net_profit_cny: number
   margin_pct: number
   avg_price_cny?: number
@@ -1342,15 +1351,18 @@ export interface SkuProfitRow {
 
 export interface ProfitAnalytics {
   period_days: number
-  from?: string
-  to?: string
+  range?: string
+  fx_rate?: number
   summary: {
     orders_count: number
     fulfilled_count: number
+    refund_count: number
     gross_revenue_cny: number
     total_cost_cny: number
     total_fee_cny: number
+    risk_reserve_cny: number
     total_refund_cny: number
+    refund_rate_pct: number
     net_profit_cny: number
     margin_pct: number
   }
@@ -1363,6 +1375,93 @@ export interface ProfitAnalytics {
     cost_cny: number
     profit_cny: number
   }>
+}
+
+export interface SupplierAdapterPreset {
+  key: string
+  label: string
+  description: string
+  default_base_url: string
+  key_label: string
+  docs_url: string
+  config_example: Record<string, unknown>
+}
+
+export interface SupplierTestResponse {
+  ok: boolean
+  amount?: number | null
+  currency?: string
+  status_code?: number
+  message?: string
+  error?: string
+  latency_ms?: number
+}
+
+export interface SupplierProductDetailResponse {
+  sku: string
+  name: string
+  price?: number
+  currency?: string
+  price_cny?: number
+  cost_cny?: number
+  stock?: number | null
+  in_stock?: boolean
+  delivery_type?: string
+  category?: string
+  description?: string
+  delivery_instructions?: string
+  duration?: string
+  region?: string
+  warranty?: string
+  supplier_id: number
+  supplier_name: string
+  delivery_profile?: Record<string, unknown>
+  [key: string]: unknown
+}
+
+export interface SupplierReconcileMatch {
+  order_id?: number
+  order_no?: string
+  upstream_order_id?: string
+  cost_cny?: number
+  [key: string]: unknown
+}
+
+export interface SupplierReconcileResponse {
+  ok: boolean
+  supplier_id: number
+  supplier_name: string
+  currency: string
+  fx_rate: number
+  upstream_orders_found: number
+  orders_reconciled: number
+  products_updated: number
+  matched?: SupplierReconcileMatch[]
+  warnings?: string[]
+}
+
+export interface ProductDeliveryTestResponse {
+  ok: boolean
+  mode?: string
+  dry_run?: boolean
+  spent?: boolean
+  message?: string
+  upstream_sku?: string
+  upstream?: Record<string, unknown>
+  amount_cny?: number
+  cost_cny?: number | null
+  margin_cny?: number | null
+  min_profit_cny?: number
+  balance?: SupplierTestResponse | null
+  blocked?: boolean
+  blocked_reason?: string
+  available?: number
+  locked?: number
+  expired?: number
+  preview?: string
+  sample_content?: string
+  warnings?: string[]
+  error?: string
 }
 
 export interface WatchdogProductCheck {
@@ -1381,8 +1480,8 @@ export interface WatchdogProductCheck {
   alert_message?: string
   action_taken?: 'none' | 'downshelf' | 'reshelf' | 'alert' | 'price_hike' | 'price_restore' | string
   oos_strategy?: string
-  price_protected?: boolean
-  price_restored?: boolean
+  price_protected_count: number
+  price_restored_count: number
   affected_items?: string[]
   error?: string | null
   checked_at?: string
@@ -1399,8 +1498,8 @@ export interface WatchdogStatus {
   downshelf_count: number
   inversion_count: number
   oos_strategy?: string
-  price_protected_count?: number
-  price_restored_count?: number
+  price_protected: number
+  price_restored: number
   last_error?: string | null
   results: WatchdogProductCheck[]
 }

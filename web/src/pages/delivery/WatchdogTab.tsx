@@ -184,8 +184,8 @@ export function WatchdogTab() {
         min_profit_cny: p.min_profit_cny ?? 0,
         margin_cny: margin,
         action_taken: check?.action_taken || 'none',
-        price_protected: Boolean(check?.price_protected),
-        price_restored: Boolean(check?.price_restored),
+        price_protected: (check?.price_protected_count ?? 0) > 0,
+        price_restored: (check?.price_restored_count ?? 0) > 0,
         alert_reason: check?.alert_reason || '',
         alert_message: check?.alert_message || '',
         checked_at: check?.checked_at || p.upstream_checked_at || null,
@@ -341,17 +341,17 @@ export function WatchdogTab() {
         />
         <StatCard
           label="改价保护中"
-          value={status?.price_protected_count ?? 0}
+          value={status?.price_protected ?? 0}
           hint="临时挂高价防误拍"
           icon={Shield}
-          tone={(status?.price_protected_count ?? 0) > 0 ? 'primary' : 'default'}
+          tone={(status?.price_protected ?? 0) > 0 ? 'primary' : 'default'}
         />
         <StatCard
           label="已恢复原价"
-          value={status?.price_restored_count ?? 0}
+          value={status?.price_restored ?? 0}
           hint="补货后自动改回售价"
           icon={RotateCcw}
-          tone={(status?.price_restored_count ?? 0) > 0 ? 'success' : 'default'}
+          tone={(status?.price_restored ?? 0) > 0 ? 'success' : 'default'}
         />
         <StatCard
           label="已自动下架"

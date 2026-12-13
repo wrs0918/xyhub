@@ -66,6 +66,7 @@ import type {
   OrderSyncResponse,
   PolishBatchResponse,
   PresetPublishResponse,
+  ProductDeliveryTestResponse,
   ProfitAnalytics,
   PublicReloginInfo,
   QrPollResponse,
@@ -86,8 +87,12 @@ import type {
   StockImportPayload,
   StockPurgePayload,
   StockPurgeResponse,
+  SupplierAdapterPreset,
   SupplierInput,
+  SupplierProductDetailResponse,
+  SupplierReconcileResponse,
   SupplierRecord,
+  SupplierTestResponse,
   SyncOrdersCostResponse,
   TestSingleChannelResponse,
   WatchdogApplyStrategyRequest,
@@ -239,35 +244,6 @@ export async function api<T = unknown>(
     }
     const errPayload = await response.json().catch(() => null)
     throw new Error(formatErrorPayload(errPayload, response.status))
-  }
-
-  const isDryRunCall =
-    path.endsWith('/test-delivery') ||
-    path.endsWith('/test-webhook') ||
-    (method === 'POST' &&
-      options.body !== null &&
-      typeof options.body === 'object' &&
-      !isFormData &&
-      (options.body as Record<string, unknown>).dry_run === true)
-
-  if (isDryRunCall) {
-    try {
-      localStorage.setItem('xy_onboarding_dryrun_done', '1')
-      window.dispatchEvent(new Event('onboarding-changed'))
-    } catch {
-      // Storage unavailable
-    }
-  } else if (
-    method === 'POST' &&
-    ((path.startsWith('/chat/') &&
-      (path.endsWith('/read') || path.startsWith('/chat/read-all') || path.endsWith('/reply'))) ||
-      (path.startsWith('/orders/') && (path.endsWith('/fulfill') || path.endsWith('/ship'))))
-  ) {
-    try {
-      window.dispatchEvent(new Event('onboarding-changed'))
-    } catch {
-      // Event dispatch unavailable
-    }
   }
 
   if (response.status === 204) {
@@ -569,7 +545,7 @@ export const apiClient = {
     }),
 
   // Suppliers, Delivery Products & Card Stock
-  listSupplierAdapters: () => api<Record<string, unknown>[]>('/supplier-adapters'),
+  listSupplierAdapters: () => api<SupplierAdapterPreset[]>('/supplier-adapters'),
   listSuppliers: () => api<SupplierRecord[]>('/suppliers'),
   createSupplier: (body: SupplierInput) =>
     api<SupplierRecord>('/suppliers', { method: 'POST', body }),
@@ -580,13 +556,13 @@ export const apiClient = {
       method: 'DELETE',
     }),
   testSupplier: (id: number) =>
-    api<Record<string, unknown>>(`/suppliers/${id}/test`, { method: 'POST' }),
+    api<SupplierTestResponse>(`/suppliers/${id}/test`, { method: 'POST' }),
   getSupplierProduct: (supplierId: number, sku: string) =>
-    api<Record<string, unknown>>(
+    api<SupplierProductDetailResponse>(
       `/suppliers/${supplierId}/products/${encodeURIComponent(sku)}?sku=${encodeURIComponent(sku)}`
     ),
   reconcileSupplierOrders: (id: number, body: { fx_rate?: number } = {}) =>
-    api<Record<string, unknown>>(`/suppliers/${id}/reconcile`, {
+    api<SupplierReconcileResponse>(`/suppliers/${id}/reconcile`, {
       method: 'POST',
       body,
     }),
@@ -598,7 +574,7 @@ export const apiClient = {
   deleteProduct: (id: number) =>
     api<{ ok: boolean }>(`/products/${id}`, { method: 'DELETE' }),
   testProductDelivery: (id: number, amount_cny?: number) =>
-    api<Record<string, unknown>>(`/products/${id}/test-delivery`, {
+    api<ProductDeliveryTestResponse>(`/products/${id}/test-delivery`, {
       method: 'POST',
       body: amount_cny !== undefined ? { amount_cny } : {},
     }),
@@ -903,7 +879,7 @@ export const apiClient = {
   // -------------------------------------------------------------------------
   // xyhub v2 Multi-Channel Hub, Analytics, Compliance & Watchdog Endpoints
   // -------------------------------------------------------------------------
-  getProfitAnalytics: (params: { days?: number; channel?: string; from?: string; to?: string } = {}) =>
+  getProfitAnalytics: (params: { days?: number; fx?: number } = {}) =>
     api<ProfitAnalytics>(`/analytics/profit${buildQuery(params)}`),
 
   scanCompliance: (body: { title?: string; description?: string; text?: string }) =>
