@@ -8,7 +8,9 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -64,6 +66,10 @@ type Server struct {
 	lastLazyChatSync map[string]time.Time
 
 	sseHub *SSEHub
+
+	loginLimiter       *slidingWindowLimiter
+	cookieCloudLimiter *slidingWindowLimiter
+	trustedProxies     []netip.Prefix
 }
 
 // Options configures optional dependencies when constructing a Server.
@@ -130,7 +136,10 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 		readCache:      newJSONTTLCache(),
 		chatSyncCancel:   make(map[int64]context.CancelFunc),
 		lastLazyChatSync: make(map[string]time.Time),
-		sseHub:           NewSSEHub(),
+		sseHub:             NewSSEHub(),
+		loginLimiter:       newSlidingWindowLimiter(15, time.Minute),
+		cookieCloudLimiter: newSlidingWindowLimiter(30, time.Minute),
+		trustedProxies:     cfg.TrustedProxyPrefixes(),
 		watchdogState: WatchdogStatusResp{
 			Enabled:     true,
 			Running:     false,
@@ -300,7 +309,6 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.RealIP)
 
 	// Static uploads & listing images
 	uploadsDir := s.Cfg.UploadsDir
@@ -664,6 +672,107 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeError(w http.ResponseWriter, status int, detail string) {
 	writeJSON(w, status, map[string]string{"detail": detail})
+}
+
+func writeInternalError(w http.ResponseWriter, r *http.Request, op string, err error) {
+	pathStr := ""
+	method := ""
+	if r != nil {
+		method = r.Method
+		if r.URL != nil {
+			pathStr = redactPathForLog(r.URL.Path)
+		}
+	}
+	slog.Error("internal api error", "op", op, "method", method, "path", pathStr, "err", err)
+	writeError(w, http.StatusInternalServerError, "服务器内部错误，请稍后重试")
+}
+
+func extractPeerIP(remoteAddr string) (netip.Addr, string) {
+	raw := strings.TrimSpace(remoteAddr)
+	host, _, err := net.SplitHostPort(raw)
+	if err != nil {
+		host = raw
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		unmapped := addr.Unmap()
+		return unmapped, unmapped.String()
+	}
+	return netip.Addr{}, host
+}
+
+func (s *Server) isTrustedProxyIP(addr netip.Addr) bool {
+	if !addr.IsValid() || len(s.trustedProxies) == 0 {
+		return false
+	}
+	unmapped := addr.Unmap()
+	for _, p := range s.trustedProxies {
+		if p.Contains(unmapped) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isTrustedProxy(remoteAddr string) bool {
+	addr, _ := extractPeerIP(remoteAddr)
+	return s.isTrustedProxyIP(addr)
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	peerAddr, peerStr := extractPeerIP(r.RemoteAddr)
+	if !s.isTrustedProxyIP(peerAddr) {
+		return peerStr
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		// Walk right-to-left skipping trusted proxies to prevent client-spoofed left entries.
+		var firstValid string
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			if cand == "" {
+				continue
+			}
+			addr, err := netip.ParseAddr(strings.Trim(cand, "[]"))
+			if err != nil {
+				continue
+			}
+			unmapped := addr.Unmap()
+			firstValid = unmapped.String()
+			if !s.isTrustedProxyIP(unmapped) {
+				return unmapped.String()
+			}
+		}
+		if firstValid != "" {
+			return firstValid
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if addr, err := netip.ParseAddr(strings.Trim(xri, "[]")); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	return peerStr
+}
+
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !s.isTrustedProxy(r.RemoteAddr) {
+		return false
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx > 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
 }
 
 func decodeJSON(r *http.Request, dst any) error {

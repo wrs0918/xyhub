@@ -63,11 +63,32 @@ func (s *Server) triggerPostCookieCloudSync(res *xianyu.CookieCloudSyncResult, s
 	})
 }
 
+func (s *Server) validateCookieCloudPublicAccess(ctx context.Context, r *http.Request, uuidVal string) (savedUUID, savedPassword string, status int, msg string) {
+	if s.cookieCloudLimiter != nil && !s.cookieCloudLimiter.Allow(s.clientIP(r)) {
+		return "", "", http.StatusTooManyRequests, "请求过于频繁，请稍后再试"
+	}
+	enabledRaw, _, _ := s.Store.GetSetting(ctx, "cookiecloud_enabled", "")
+	if !strings.EqualFold(strings.TrimSpace(enabledRaw), "true") && strings.TrimSpace(enabledRaw) != "1" {
+		return "", "", http.StatusForbidden, "CookieCloud 同步未启用"
+	}
+	savedUUID, _, _ = s.Store.GetSetting(ctx, "cookiecloud_uuid", "")
+	savedUUID = strings.TrimSpace(savedUUID)
+	if savedUUID == "" || uuidVal == "" || subtle.ConstantTimeCompare([]byte(uuidVal), []byte(savedUUID)) != 1 {
+		return "", "", http.StatusForbidden, "CookieCloud UUID 未配置或不匹配"
+	}
+	savedPassword, _, _ = s.Store.GetSetting(ctx, "cookiecloud_password", "")
+	savedPassword = strings.TrimSpace(savedPassword)
+	if savedPassword == "" {
+		return "", "", http.StatusForbidden, "CookieCloud 未配置加密密码，拒绝访问"
+	}
+	return savedUUID, savedPassword, http.StatusOK, ""
+}
+
 func (s *Server) handlePublicCookieCloudUpdate(w http.ResponseWriter, r *http.Request) {
 	var (
-		uuidVal    string
-		encrypted  string
-		cookieData map[string]any
+		uuidVal       string
+		encrypted     string
+		hasPlaintext  bool
 	)
 
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
@@ -78,8 +99,8 @@ func (s *Server) handlePublicCookieCloudUpdate(w http.ResponseWriter, r *http.Re
 		}
 		uuidVal = strings.TrimSpace(r.FormValue("uuid"))
 		encrypted = strings.TrimSpace(r.FormValue("encrypted"))
-		if rawCD := strings.TrimSpace(r.FormValue("cookie_data")); rawCD != "" {
-			_ = json.Unmarshal([]byte(rawCD), &cookieData)
+		if strings.TrimSpace(r.FormValue("cookie_data")) != "" {
+			hasPlaintext = true
 		}
 	} else {
 		var body struct {
@@ -93,21 +114,23 @@ func (s *Server) handlePublicCookieCloudUpdate(w http.ResponseWriter, r *http.Re
 		}
 		uuidVal = strings.TrimSpace(body.UUID)
 		encrypted = strings.TrimSpace(body.Encrypted)
-		cookieData = body.CookieData
+		if len(body.CookieData) > 0 {
+			hasPlaintext = true
+		}
 	}
 
 	ctx := r.Context()
-	savedUUID, _, _ := s.Store.GetSetting(ctx, "cookiecloud_uuid", "")
-	savedUUID = strings.TrimSpace(savedUUID)
-	if savedUUID == "" || uuidVal == "" || subtle.ConstantTimeCompare([]byte(uuidVal), []byte(savedUUID)) != 1 {
-		writeError(w, http.StatusForbidden, "CookieCloud UUID 未配置或不匹配")
+	savedUUID, savedPassword, status, msg := s.validateCookieCloudPublicAccess(ctx, r, uuidVal)
+	if status != http.StatusOK {
+		writeError(w, status, msg)
+		return
+	}
+	if encrypted == "" || hasPlaintext {
+		writeError(w, http.StatusBadRequest, "仅允许端到端加密的 CookieCloud 推送，拒绝明文 cookie_data")
 		return
 	}
 
-	savedPassword, _, _ := s.Store.GetSetting(ctx, "cookiecloud_password", "")
-	savedPassword = strings.TrimSpace(savedPassword)
-
-	res, err := xianyu.ApplyCookieCloudPayload(ctx, s.Store, s.ConnMgr, s.RiskGuard, savedUUID, savedPassword, encrypted, cookieData, "cookiecloud_push")
+	res, err := xianyu.ApplyCookieCloudPayload(ctx, s.Store, s.ConnMgr, s.RiskGuard, savedUUID, savedPassword, encrypted, nil, "cookiecloud_push")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -125,14 +148,11 @@ func (s *Server) handlePublicCookieCloudGet(w http.ResponseWriter, r *http.Reque
 	uuidVal := strings.TrimSpace(chi.URLParam(r, "uuid"))
 	ctx := r.Context()
 
-	savedUUID, _, _ := s.Store.GetSetting(ctx, "cookiecloud_uuid", "")
-	savedUUID = strings.TrimSpace(savedUUID)
-	if savedUUID == "" || uuidVal == "" || subtle.ConstantTimeCompare([]byte(uuidVal), []byte(savedUUID)) != 1 {
-		writeError(w, http.StatusForbidden, "CookieCloud UUID 未配置或不匹配")
+	savedUUID, savedPassword, status, msg := s.validateCookieCloudPublicAccess(ctx, r, uuidVal)
+	if status != http.StatusOK {
+		writeError(w, status, msg)
 		return
 	}
-	savedPassword, _, _ := s.Store.GetSetting(ctx, "cookiecloud_password", "")
-	savedPassword = strings.TrimSpace(savedPassword)
 
 	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT cookie FROM accounts
@@ -213,7 +233,7 @@ func (s *Server) handlePublicCookieCloudGet(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleCookieCloudGenerateCredentials(w http.ResponseWriter, r *http.Request) {
-	uuidStr, err := randomHexString(8) // 16 hex chars
+	uuidStr, err := randomHexString(16) // 32 hex chars (128-bit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "生成 UUID 失败")
 		return

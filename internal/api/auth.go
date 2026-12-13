@@ -9,6 +9,10 @@ import (
 )
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.loginLimiter != nil && !s.loginLimiter.Allow(s.clientIP(r)) {
+		writeError(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
+		return
+	}
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -37,7 +41,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	isSecure := s.isHTTPSRequest(r)
 	security.SetSessionCookie(w, token, isSecure)
 	_ = s.Store.LogAudit(r.Context(), s.Cfg.AdminUsername, "auth.login", "管理员登录成功")
 
@@ -105,6 +109,14 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.Store.SetSetting(r.Context(), "admin_password_source", "manual")
+	keepHash := ""
+	if p, ok := security.PrincipalFromContext(r.Context()); ok && p.TokenHash != "" {
+		keepHash = p.TokenHash
+	}
+	if err := security.DeleteOtherSessions(r.Context(), s.Store, keepHash); err != nil {
+		writeInternalError(w, r, "revoke other sessions on password change", err)
+		return
+	}
 	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "auth.password_change", "修改管理员密码")
 
 	writeJSON(w, http.StatusOK, map[string]any{

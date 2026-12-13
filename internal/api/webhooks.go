@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"strings"
 
@@ -13,20 +12,6 @@ import (
 	"github.com/wrs0918/xyhub/internal/channels"
 	"github.com/wrs0918/xyhub/internal/db"
 )
-
-func clientIPFromRequest(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if idx := strings.IndexByte(xff, ','); idx > 0 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return xff
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
-}
 
 func (s *Server) handlePublicRedeem(w http.ResponseWriter, r *http.Request) {
 	var body struct {
@@ -39,7 +24,7 @@ func (s *Server) handlePublicRedeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.RedeemSvc.Redeem(r.Context(), body.Code, clientIPFromRequest(r))
+	res, err := s.RedeemSvc.Redeem(r.Context(), body.Code, s.clientIP(r))
 	if err != nil {
 		status := http.StatusBadRequest
 		switch {

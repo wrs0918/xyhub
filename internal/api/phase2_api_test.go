@@ -279,7 +279,7 @@ func TestPhase2_CookieCloudRoundtripAndSettings(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &creds); err != nil {
 		t.Fatalf("decode creds: %v", err)
 	}
-	if len(creds.UUID) != 16 || len(creds.Password) != 16 || creds.PushServerURL != "/api/public/cookiecloud" {
+	if len(creds.UUID) != 32 || len(creds.Password) != 16 || creds.PushServerURL != "/api/public/cookiecloud" {
 		t.Fatalf("unexpected generated credentials: %+v", creds)
 	}
 
