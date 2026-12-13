@@ -218,12 +218,19 @@ export function SettingsPage() {
     onError: (err) => toast.error(errorMessage(err, '保存高级设置失败')),
   })
 
+  const [freshPlainToken, setFreshPlainToken] = React.useState<string | null>(null)
+
   const rotateTokenMutation = useMutation({
     mutationFn: () => apiClient.patchSettings({ regenerate_api_token: true }),
-    onSuccess: () => {
+    onSuccess: (updated) => {
       setConfirmRotateOpen(false)
-      setShowToken(true)
-      toast.success('已重新生成 API Token，请同步更新外部 CLI / MCP 工具')
+      if (updated?.api_token && updated.api_token_masked === false) {
+        setFreshPlainToken(updated.api_token)
+        setShowToken(true)
+        toast.success('已重新生成 API Token，请立即复制保存（离开或刷新后将脱敏隐藏）')
+      } else {
+        toast.success('已重新生成 API Token，请同步更新外部 CLI / MCP 工具')
+      }
       void qc.invalidateQueries({ queryKey: ['settings'] })
     },
     onError: (err) => toast.error(errorMessage(err, '重新生成 API Token 失败')),
@@ -324,12 +331,21 @@ export function SettingsPage() {
 
   const baseOrigin =
     typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8080'
-  const apiToken = settings?.api_token || 'YOUR_API_TOKEN'
-  const maskedToken =
-    apiToken.length > 10
+  const hasPlainToken =
+    Boolean(freshPlainToken) ||
+    (Boolean(settings?.api_token) &&
+      settings?.api_token_masked === false &&
+      !settings.api_token.includes('***'))
+  const apiToken = freshPlainToken || settings?.api_token || 'YOUR_API_TOKEN'
+  const isTokenMaskedFromServer =
+    !hasPlainToken && (settings?.api_token_masked === true || apiToken.includes('***'))
+  const copyableToken = hasPlainToken ? apiToken : 'YOUR_API_TOKEN'
+  const maskedToken = isTokenMaskedFromServer
+    ? apiToken
+    : apiToken.length > 10
       ? `${apiToken.slice(0, 6)}${'•'.repeat(16)}${apiToken.slice(-4)}`
       : '••••••••••••••••'
-  const visibleToken = showToken ? apiToken : maskedToken
+  const visibleToken = hasPlainToken && showToken ? apiToken : maskedToken
   const mcpUrl = `${baseOrigin}${settings?.mcp_endpoint || '/mcp'}`
 
   const cliSnippet = (tok: string) =>
@@ -1101,32 +1117,45 @@ export function SettingsPage() {
             {devToolsExpanded && (
               <div className="space-y-4 border-t border-border/60 p-5 min-w-0">
                 <div className="space-y-1.5">
-                  <div className="text-xs font-medium text-foreground">
-                    API_TOKEN（接口访问密钥）
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-medium text-foreground">
+                      API_TOKEN（接口访问密钥）
+                    </div>
+                    {isTokenMaskedFromServer && (
+                      <span className="text-[11px] text-muted-foreground">已脱敏保护</span>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <code className="flex-1 min-w-[200px] truncate rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-xs">
                       {visibleToken}
                     </code>
+                    {hasPlainToken && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-9"
+                        onClick={() => setShowToken((v) => !v)}
+                      >
+                        {showToken ? (
+                          <EyeOff className="size-3.5" />
+                        ) : (
+                          <Eye className="size-3.5" />
+                        )}
+                        {showToken ? '隐藏' : '显示'}
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
                       className="h-9"
-                      onClick={() => setShowToken((v) => !v)}
-                    >
-                      {showToken ? (
-                        <EyeOff className="size-3.5" />
-                      ) : (
-                        <Eye className="size-3.5" />
-                      )}
-                      {showToken ? '隐藏' : '显示'}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="h-9"
+                      disabled={isTokenMaskedFromServer}
+                      title={
+                        isTokenMaskedFromServer
+                          ? '历史密钥已脱敏，如需明文请点击「重置密钥」一次性获取'
+                          : '复制 API Token'
+                      }
                       onClick={() => void copyText(apiToken, 'API Token 已复制')}
                     >
                       <Copy className="size-3.5" />
@@ -1151,6 +1180,15 @@ export function SettingsPage() {
                       重置密钥
                     </Button>
                   </div>
+                  {freshPlainToken ? (
+                    <p className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+                      新密钥仅本次明文展示，请立即复制保存；离开或刷新页面后将自动脱敏隐藏。
+                    </p>
+                  ) : isTokenMaskedFromServer ? (
+                    <p className="text-[11px] text-muted-foreground">
+                      出于安全考虑，已保存的密钥仅展示脱敏预览；如需重新获取明文，请点击右侧「重置密钥」。
+                    </p>
+                  ) : null}
                 </div>
 
                 <div className="space-y-1.5">
@@ -1161,14 +1199,21 @@ export function SettingsPage() {
                       variant="ghost"
                       size="sm"
                       className="h-7 text-xs"
-                      onClick={() => void copyText(cliSnippet(apiToken), 'CLI 配置已复制')}
+                      onClick={() =>
+                        void copyText(
+                          cliSnippet(copyableToken),
+                          hasPlainToken
+                            ? 'CLI 配置已复制'
+                            : 'CLI 模板已复制（请替换 YOUR_API_TOKEN）'
+                        )
+                      }
                     >
                       <Copy className="size-3" />
                       复制脚本
                     </Button>
                   </div>
                   <pre className="overflow-x-auto rounded-md border border-border bg-muted/30 p-3 font-mono text-xs leading-relaxed">
-                    {cliSnippet(visibleToken)}
+                    {cliSnippet(hasPlainToken ? visibleToken : 'YOUR_API_TOKEN')}
                   </pre>
                 </div>
 
@@ -1198,7 +1243,12 @@ export function SettingsPage() {
                           size="sm"
                           className="h-7 text-xs"
                           onClick={() =>
-                            void copyText(mcpSnippet(apiToken), 'MCP JSON 已复制')
+                            void copyText(
+                              mcpSnippet(copyableToken),
+                              hasPlainToken
+                                ? 'MCP JSON 已复制'
+                                : 'MCP 模板已复制（请替换 YOUR_API_TOKEN）'
+                            )
                           }
                         >
                           <Copy className="size-3" />
@@ -1206,7 +1256,7 @@ export function SettingsPage() {
                         </Button>
                       </div>
                       <pre className="overflow-x-auto rounded-md border border-border bg-muted/30 p-2.5 font-mono text-xs">
-                        {mcpSnippet(visibleToken)}
+                        {mcpSnippet(hasPlainToken ? visibleToken : 'YOUR_API_TOKEN')}
                       </pre>
                     </div>
                   )}

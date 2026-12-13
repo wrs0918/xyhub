@@ -60,6 +60,8 @@ export interface AppSettings {
   fx_rate_usd_cny?: number
   watchdog_interval_sec?: number
   api_token: string
+  api_token_set?: boolean
+  api_token_masked?: boolean
   mcp_endpoint: string
   ai_base_url: string
   ai_api_key_set: boolean
@@ -70,6 +72,7 @@ export interface AppSettings {
   notify_wecom_secret_set: boolean
   notify_wecom_chat_ids: string[]
   notify_webhook_url: string
+  notify_webhook_url_set?: boolean
   notify_events: string[]
   notify_active_count?: number
   notify_active_channels?: string[]

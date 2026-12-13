@@ -664,9 +664,15 @@ export function NotificationChannelsPanel({
       case 'bark':
         return (
           <div className="space-y-1 min-w-0">
-            <Label htmlFor="ch-bark-key" className="text-xs">
-              Bark 推送地址或 Device Key
-            </Label>
+            <div className="flex items-center justify-between gap-1">
+              <Label htmlFor="ch-bark-key" className="text-xs">
+                Bark 推送地址或 Device Key
+              </Label>
+              {(Boolean(cfg.device_key_or_url_set) ||
+                (form.device_key_or_url || '').includes('***')) && (
+                <span className="text-[11px] text-muted-foreground">已配置（脱敏）</span>
+              )}
+            </div>
             <Input
               id="ch-bark-key"
               className="h-9 bg-background"
@@ -674,6 +680,12 @@ export function NotificationChannelsPanel({
               onChange={(e) => setField('bark', 'device_key_or_url', e.target.value)}
               placeholder="https://api.day.app/YourKey/ 或直接填写 Key"
             />
+            {(Boolean(cfg.device_key_or_url_set) ||
+              (form.device_key_or_url || '').includes('***')) && (
+              <p className="text-[11px] text-muted-foreground">
+                含 *** 为脱敏占位，直接保存或测试自动沿用原值；填入新值将覆盖，清空可移除。
+              </p>
+            )}
           </div>
         )
 
@@ -725,9 +737,14 @@ export function NotificationChannelsPanel({
         return (
           <div className="grid gap-3 sm:grid-cols-2 min-w-0">
             <div className="space-y-1 min-w-0">
-              <Label htmlFor="ch-feishu-url" className="text-xs">
-                飞书 Webhook URL
-              </Label>
+              <div className="flex items-center justify-between gap-1">
+                <Label htmlFor="ch-feishu-url" className="text-xs">
+                  飞书推送地址
+                </Label>
+                {(Boolean(cfg.webhook_url_set) || (form.webhook_url || '').includes('***')) && (
+                  <span className="text-[11px] text-muted-foreground">已配置（脱敏）</span>
+                )}
+              </div>
               <Input
                 id="ch-feishu-url"
                 className="h-9 bg-background text-xs"
@@ -735,6 +752,11 @@ export function NotificationChannelsPanel({
                 onChange={(e) => setField('feishu', 'webhook_url', e.target.value)}
                 placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
               />
+              {(Boolean(cfg.webhook_url_set) || (form.webhook_url || '').includes('***')) && (
+                <p className="text-[11px] text-muted-foreground">
+                  保持脱敏占位不变将自动沿用原地址，填入完整新地址将覆盖。
+                </p>
+              )}
             </div>
             <div className="space-y-1 min-w-0">
               <div className="flex items-center justify-between gap-1">
@@ -761,9 +783,14 @@ export function NotificationChannelsPanel({
         return (
           <div className="grid gap-3 sm:grid-cols-2 min-w-0">
             <div className="space-y-1 min-w-0">
-              <Label htmlFor="ch-ding-url" className="text-xs">
-                钉钉 Webhook URL
-              </Label>
+              <div className="flex items-center justify-between gap-1">
+                <Label htmlFor="ch-ding-url" className="text-xs">
+                  钉钉推送地址
+                </Label>
+                {(Boolean(cfg.webhook_url_set) || (form.webhook_url || '').includes('***')) && (
+                  <span className="text-[11px] text-muted-foreground">已配置（脱敏）</span>
+                )}
+              </div>
               <Input
                 id="ch-ding-url"
                 className="h-9 bg-background text-xs"
@@ -771,6 +798,11 @@ export function NotificationChannelsPanel({
                 onChange={(e) => setField('dingtalk', 'webhook_url', e.target.value)}
                 placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
               />
+              {(Boolean(cfg.webhook_url_set) || (form.webhook_url || '').includes('***')) && (
+                <p className="text-[11px] text-muted-foreground">
+                  保持脱敏占位不变将自动沿用原地址，填入完整新地址将覆盖。
+                </p>
+              )}
             </div>
             <div className="space-y-1 min-w-0">
               <div className="flex items-center justify-between gap-1">
@@ -796,9 +828,14 @@ export function NotificationChannelsPanel({
       case 'wecom_webhook':
         return (
           <div className="space-y-1 min-w-0">
-            <Label htmlFor="ch-wecom-wh" className="text-xs">
-              企业微信群机器人 Webhook URL
-            </Label>
+            <div className="flex items-center justify-between gap-1">
+              <Label htmlFor="ch-wecom-wh" className="text-xs">
+                企业微信群机器人推送地址
+              </Label>
+              {(Boolean(cfg.webhook_url_set) || (form.webhook_url || '').includes('***')) && (
+                <span className="text-[11px] text-muted-foreground">已配置（脱敏）</span>
+              )}
+            </div>
             <Input
               id="ch-wecom-wh"
               className="h-9 bg-background text-xs"
@@ -806,6 +843,11 @@ export function NotificationChannelsPanel({
               onChange={(e) => setField('wecom_webhook', 'webhook_url', e.target.value)}
               placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
             />
+            {(Boolean(cfg.webhook_url_set) || (form.webhook_url || '').includes('***')) && (
+              <p className="text-[11px] text-muted-foreground">
+                保持脱敏占位不变将自动沿用原地址，填入完整新地址将覆盖。
+              </p>
+            )}
           </div>
         )
 
@@ -924,9 +966,14 @@ export function NotificationChannelsPanel({
       case 'custom_webhook':
         return (
           <div className="space-y-1 min-w-0">
-            <Label htmlFor="ch-custom-wh" className="text-xs">
-              自定义 Webhook URL
-            </Label>
+            <div className="flex items-center justify-between gap-1">
+              <Label htmlFor="ch-custom-wh" className="text-xs">
+                自定义推送地址
+              </Label>
+              {(Boolean(cfg.webhook_url_set) || (form.webhook_url || '').includes('***')) && (
+                <span className="text-[11px] text-muted-foreground">已配置（脱敏）</span>
+              )}
+            </div>
             <Input
               id="ch-custom-wh"
               className="h-9 bg-background text-xs"
@@ -934,6 +981,11 @@ export function NotificationChannelsPanel({
               onChange={(e) => setField('custom_webhook', 'webhook_url', e.target.value)}
               placeholder="https://example.com/webhook?token=..."
             />
+            {(Boolean(cfg.webhook_url_set) || (form.webhook_url || '').includes('***')) && (
+              <p className="text-[11px] text-muted-foreground">
+                保持脱敏占位不变将自动沿用原地址，填入完整新地址将覆盖。
+              </p>
+            )}
           </div>
         )
 
