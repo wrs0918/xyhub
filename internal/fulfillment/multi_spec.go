@@ -67,6 +67,9 @@ func loadActiveSpecCandidates(ctx context.Context, store *db.Store, accountID in
 		c.kwRuneLen = len([]rune(kw))
 		list = append(list, c)
 	}
+	if err := rows.Err(); err != nil {
+		return nil
+	}
 
 	sort.Slice(list, func(i, j int) bool {
 		a, b := list[i], list[j]
@@ -241,7 +244,8 @@ func replaceContentSlot(src, token, formatted string, multiItem bool) string {
 }
 
 // RenderMultiDeliveryTemplate renders product.DeliveryTemplate for 1 or N delivered items,
-// supporting {{codes}}, {{code}}, {codes}, {code}, {content}, {delivered}, {card}, and {sku_spec}.
+// supporting {{codes}}, {{code}}, {codes}, {code}, {content}, {delivered}, {card}, {{buyer_nick}},
+// {buyer_nick}, {{sku_spec}}, {sku_spec}, and all order/product metadata tokens.
 func RenderMultiDeliveryTemplate(tmpl string, items []string, order *db.Order, product *db.Product, skuSpec string) string {
 	formatted := FormatDeliveredItems(items)
 	t := strings.TrimSpace(tmpl)
@@ -252,19 +256,25 @@ func RenderMultiDeliveryTemplate(tmpl string, items []string, order *db.Order, p
 	var (
 		orderNo   string
 		buyerID   string
+		buyerNick string
 		itemID    string
 		itemTitle string
 		amountCNY float64
 		qty       = 1
+		effSpec   = strings.TrimSpace(skuSpec)
 	)
 	if order != nil {
 		orderNo = order.OrderNo
 		buyerID = order.BuyerID
+		buyerNick = order.BuyerNick
 		itemID = order.ItemID
 		itemTitle = order.ItemTitle
 		amountCNY = order.Amount
 		if order.Quantity > 1 {
 			qty = order.Quantity
+		}
+		if effSpec == "" {
+			effSpec = strings.TrimSpace(order.SKUSpec)
 		}
 	}
 	if len(items) > qty {
@@ -297,31 +307,18 @@ func RenderMultiDeliveryTemplate(tmpl string, items []string, order *db.Order, p
 		rendered = replaceContentSlot(rendered, tok, formatted, multiItem)
 	}
 
-	metaReplacements := [][2]string{
-		{"{{order_no}}", orderNo},
-		{"{{order_id}}", orderNo},
-		{"{{buyer_id}}", buyerID},
-		{"{{item_id}}", itemID},
-		{"{{item_title}}", itemTitle},
-		{"{{amount_cny}}", fmt.Sprintf("%.2f", amountCNY)},
-		{"{{quantity}}", fmt.Sprintf("%d", qty)},
-		{"{{product_name}}", prodName},
-		{"{{sku_code}}", skuCode},
-		{"{{sku_spec}}", skuSpec},
-		{"{order_no}", orderNo},
-		{"{order_id}", orderNo},
-		{"{buyer_id}", buyerID},
-		{"{item_id}", itemID},
-		{"{item_title}", itemTitle},
-		{"{amount_cny}", fmt.Sprintf("%.2f", amountCNY)},
-		{"{quantity}", fmt.Sprintf("%d", qty)},
-		{"{product_name}", prodName},
-		{"{sku_code}", skuCode},
-		{"{sku_spec}", skuSpec},
-	}
-	for _, kv := range metaReplacements {
-		rendered = strings.ReplaceAll(rendered, kv[0], kv[1])
-	}
+	rendered = db.RenderOrderPlaceholders(rendered, db.OrderTemplateVars{
+		OrderNo:     orderNo,
+		BuyerID:     buyerID,
+		BuyerNick:   buyerNick,
+		ItemID:      itemID,
+		ItemTitle:   itemTitle,
+		AmountCNY:   amountCNY,
+		Quantity:    qty,
+		ProductName: prodName,
+		SKUCode:     skuCode,
+		SKUSpec:     effSpec,
+	})
 
 	if formatted != "" && !hasSlot && (mode == "stock" || mode == "webhook" || mode == "supplier") {
 		rendered = rendered + "\n" + formatted

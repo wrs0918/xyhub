@@ -103,3 +103,43 @@ func BenchmarkFulfill_1000SameOrderContention(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkFulfill_CachedDeliveredFastPath(b *testing.B) {
+	ctx := context.Background()
+	_, svc, _, orderIDs := setupBenchFulfillEnv(b, 4, 1)
+	rec, err := svc.Fulfill(ctx, orderIDs[0], FulfillOptions{})
+	if err != nil || rec == nil || rec.Status != "delivered" {
+		b.Fatalf("warmup fulfill failed: rec=%+v err=%v", rec, err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			got, fErr := svc.Fulfill(ctx, orderIDs[0], FulfillOptions{})
+			if fErr != nil || got == nil || got.Status != "delivered" {
+				b.Fatalf("cached fulfill failed: %v", fErr)
+			}
+		}
+	})
+}
+
+func BenchmarkDeliveredCache_RingEvictionNoSpike(b *testing.B) {
+	svc := NewService(nil)
+	for i := 1; i <= maxDeliveredCache; i++ {
+		svc.putCachedDelivered(&db.Fulfillment{
+			ID:      int64(i),
+			OrderID: int64(i),
+			Status:  "delivered",
+		})
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		oid := int64(maxDeliveredCache + 1 + i)
+		svc.putCachedDelivered(&db.Fulfillment{
+			ID:      oid,
+			OrderID: oid,
+			Status:  "delivered",
+		})
+	}
+}

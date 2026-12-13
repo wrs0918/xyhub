@@ -3,7 +3,9 @@ package fulfillment
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -141,7 +143,9 @@ func NotifyStockChange(ctx context.Context, store *db.Store, notifier *notify.Se
 
 		for {
 			evalCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_, _ = EvaluateStockAlert(evalCtx, store, sendFn, productID, db.NowUTC(), DefaultStockAlertCooldown)
+			if _, err := EvaluateStockAlert(evalCtx, store, sendFn, productID, db.NowUTC(), DefaultStockAlertCooldown); err != nil {
+				slog.Warn("evaluate stock alert failed", "product_id", productID, "error", err)
+			}
 			cancel()
 
 			stockAlertAsyncMu.Lock()
@@ -191,6 +195,9 @@ func EvaluateStockAlert(
 	if err := db.EnsureStockOpsMigrations(ctx, store.DB); err != nil {
 		return nil, err
 	}
+	if err := db.EnsureRefactorMigrations(ctx, store.DB); err != nil {
+		return nil, err
+	}
 
 	var decision *StockAlertDecision
 	err := func() error {
@@ -207,7 +214,7 @@ func EvaluateStockAlert(
 			SELECT sku_code, name, COALESCE(low_stock_threshold, 0), COALESCE(low_stock_alert, 0)
 			FROM products WHERE id = ?
 		`, productID).Scan(&skuCode, &prodName, &prodThreshold, &legacyThreshold)
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
@@ -220,7 +227,7 @@ func EvaluateStockAlert(
 		var stock int
 		if err := store.DB.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM inventory_items
-			WHERE product_id = ? AND consumed_at IS NULL AND `+db.StockUnexpiredCond,
+			WHERE product_id = ? AND status = 'available' AND consumed_at IS NULL AND `+db.StockUnexpiredCond,
 			productID, nowStr,
 		).Scan(&stock); err != nil {
 			return fmt.Errorf("count available stock: %w", err)
@@ -237,7 +244,7 @@ func EvaluateStockAlert(
 			SELECT last_level, last_stock, alerted_at
 			FROM stock_alert_states WHERE product_id = ?
 		`, productID).Scan(&prevLevel, &prevStock, &alertedAtRaw)
-		if err != nil && err != sql.ErrNoRows {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("load stock_alert_states: %w", err)
 		}
 		prevLevel = normalizeStockLevel(prevLevel)
@@ -329,7 +336,9 @@ func EvaluateStockAlert(
 
 	if decision.ShouldAlert && send != nil {
 		title, markdown := buildStockAlertMessage(decision)
-		_ = send(ctx, "low_stock", title, markdown)
+		if err := send(ctx, "low_stock", title, markdown); err != nil {
+			slog.Warn("dispatch low_stock alert failed", "product_id", productID, "error", err)
+		}
 	}
 	return decision, nil
 }

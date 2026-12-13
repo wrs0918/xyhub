@@ -3,6 +3,7 @@ package fulfillment
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -22,10 +23,13 @@ func formatDualTimestamp(raw sql.NullString) string {
 	return fmt.Sprintf("%s (CST %s)", t.UTC().Format("2006-01-02 15:04:05 UTC"), t.In(shanghaiLoc).Format("2006-01-02 15:04:05"))
 }
 
-func warrantyDescription(warrantyType string) string {
+// WarrantyDescription returns a buyer-facing Chinese description for the given warranty type.
+func WarrantyDescription(warrantyType string) string {
 	switch strings.ToLower(strings.TrimSpace(warrantyType)) {
 	case "first_login":
 		return "仅保首登（买家首次成功登录即完成履约，后续因个人环境/违规操作导致的异常不在质保范围内）"
+	case "redeem_code":
+		return "兑换码/卡密保激活（站内发货后首次成功激活即完成履约，一经兑换不支持退换）"
 	case "full_period":
 		return "周期质保（质保期内非人为原因可按约定协助处理或换新）"
 	case "none":
@@ -66,7 +70,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 		&orderNo, &channel, &accountID, &productID, &buyerNick, &buyerID,
 		&itemTitle, &conversationID, &amount, &orderStatus, &paidAt, &shippedAt, &completedAt,
 	)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("订单不存在 (id=%d)", orderID)
 	}
 	if err != nil {
@@ -77,12 +81,13 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 	productDesc := ""
 	if productID.Valid {
 		var wt, desc sql.NullString
-		_ = rdb.QueryRowContext(ctx, `SELECT warranty_type, description FROM products WHERE id = ?`, productID.Int64).Scan(&wt, &desc)
-		if wt.Valid && strings.TrimSpace(wt.String) != "" {
-			warrantyType = wt.String
-		}
-		if desc.Valid {
-			productDesc = strings.TrimSpace(desc.String)
+		if qErr := rdb.QueryRowContext(ctx, `SELECT warranty_type, description FROM products WHERE id = ?`, productID.Int64).Scan(&wt, &desc); qErr == nil {
+			if wt.Valid && strings.TrimSpace(wt.String) != "" {
+				warrantyType = wt.String
+			}
+			if desc.Valid {
+				productDesc = strings.TrimSpace(desc.String)
+			}
 		}
 	}
 
@@ -97,49 +102,65 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 		SELECT status, mode, external_order_id, delivered_content, updated_at
 		FROM fulfillments WHERE order_id = ?
 	`, orderID).Scan(&fulfillmentState, &fulfillmentMode, &externalOrderID, &deliveredContent, &fulfillUpdatedAt)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		fulfillmentState = "none"
 	} else if err != nil {
 		return nil, fmt.Errorf("query fulfillment: %w", err)
 	}
 
-	// Fetch stock SHA-256 proof if inventory was consumed for this order.
+	// Fetch stock SHA-256 proof if inventory was consumed or locked for this order.
 	var stockHashes []string
-	hashRows, err := rdb.QueryContext(ctx, `SELECT content_hash FROM inventory_items WHERE order_id = ? AND content_hash != ''`, orderID)
-	if err == nil {
+	if err := func() error {
+		hashRows, qErr := rdb.QueryContext(ctx, `SELECT content_hash FROM inventory_items WHERE (order_id = ? OR locked_order_id = ?) AND content_hash != ''`, orderID, orderID)
+		if qErr != nil {
+			return qErr
+		}
 		defer hashRows.Close()
 		for hashRows.Next() {
 			var h string
-			if scanErr := hashRows.Scan(&h); scanErr == nil && h != "" {
+			if scanErr := hashRows.Scan(&h); scanErr != nil {
+				return scanErr
+			}
+			if h != "" {
 				stockHashes = append(stockHashes, h)
 			}
 		}
+		return hashRows.Err()
+	}(); err != nil {
+		return nil, fmt.Errorf("query inventory hashes: %w", err)
 	}
 
 	// Fetch station-internal IM messages for this conversation.
 	var messages []types.EvidenceMessage
 	if strings.TrimSpace(conversationID) != "" {
-		msgRows, err := rdb.QueryContext(ctx, `
-			SELECT direction, COALESCE(NULLIF(sender_nick,''), NULLIF(buyer_name,''), sender_id, ''), content, created_at
-			FROM messages
-			WHERE account_id = ? AND conversation_id = ?
-			ORDER BY created_at ASC, id ASC
-			LIMIT 100
-		`, accountID, conversationID)
-		if err == nil {
+		if err := func() error {
+			msgRows, qErr := rdb.QueryContext(ctx, `
+				SELECT direction, COALESCE(NULLIF(sender_nick,''), NULLIF(buyer_name,''), sender_id, ''), content, created_at
+				FROM messages
+				WHERE account_id = ? AND conversation_id = ?
+				ORDER BY created_at ASC, id ASC
+				LIMIT 100
+			`, accountID, conversationID)
+			if qErr != nil {
+				return qErr
+			}
 			defer msgRows.Close()
 			for msgRows.Next() {
 				var dir, sender, content string
 				var createdRaw sql.NullString
-				if scanErr := msgRows.Scan(&dir, &sender, &content, &createdRaw); scanErr == nil {
-					messages = append(messages, types.EvidenceMessage{
-						Direction: dir,
-						Sender:    sender,
-						Content:   content,
-						CreatedAt: formatDualTimestamp(createdRaw),
-					})
+				if scanErr := msgRows.Scan(&dir, &sender, &content, &createdRaw); scanErr != nil {
+					return scanErr
 				}
+				messages = append(messages, types.EvidenceMessage{
+					Direction: dir,
+					Sender:    sender,
+					Content:   content,
+					CreatedAt: formatDualTimestamp(createdRaw),
+				})
 			}
+			return msgRows.Err()
+		}(); err != nil {
+			return nil, fmt.Errorf("query conversation messages: %w", err)
 		}
 	}
 
@@ -163,6 +184,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 		WarrantyType:     warrantyType,
 		OrderStatus:      orderStatus,
 		FulfillmentState: fulfillmentState,
+		FulfillmentMode:  fulfillmentMode,
 		DeliveredContent: deliveredContent,
 		PaidAt:           formatDualTimestamp(paidAt),
 		ShippedAt:        formatDualTimestamp(shippedAt),
@@ -190,7 +212,7 @@ func renderEvidenceMarkdown(
 	b.WriteString(fmt.Sprintf("- **成交金额**：¥%.2f\n", p.AmountCNY))
 	b.WriteString(fmt.Sprintf("- **买家信息**：%s\n", p.BuyerNick))
 	b.WriteString(fmt.Sprintf("- **订单状态**：%s / 履约状态：%s\n", p.OrderStatus, p.FulfillmentState))
-	b.WriteString(fmt.Sprintf("- **质保条款**：`%s` — %s\n", p.WarrantyType, warrantyDescription(p.WarrantyType)))
+	b.WriteString(fmt.Sprintf("- **质保条款**：`%s` — %s\n", p.WarrantyType, WarrantyDescription(p.WarrantyType)))
 	if productDesc != "" {
 		b.WriteString(fmt.Sprintf("- **商品说明快照**：%s\n", productDesc))
 	}
@@ -242,7 +264,7 @@ func renderEvidenceMarkdown(
 		b.WriteString(fmt.Sprintf("（唯一卡密校验码 %s）", stockHashes[0][:min(16, len(stockHashes[0]))]))
 	}
 	b.WriteString("，且商品详情页已明确告知质保范围（")
-	b.WriteString(warrantyDescription(p.WarrantyType))
+	b.WriteString(WarrantyDescription(p.WarrantyType))
 	b.WriteString("）。发货记录、时间戳及聊天记录均在闲鱼站内完整留存，请评审员核实并支持卖家拒绝无理退款，感谢公正裁决！\n")
 
 	b.WriteString(fmt.Sprintf("\n---\n*证据包生成时间：%s (CST %s)*\n",

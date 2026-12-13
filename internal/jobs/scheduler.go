@@ -2,10 +2,15 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
+	"math/rand/v2"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/config"
@@ -15,6 +20,24 @@ import (
 	"github.com/wrs0918/xyhub/internal/watchdog"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
+
+const (
+	sweepWindow24h          = 24 * time.Hour
+	sweepDeliveryPendingAge = 20 * time.Second
+	sweepStaleProcessingAge = 3 * time.Minute
+	sweepFailedCooldownAge  = 90 * time.Second
+	fulfillCallTimeout      = 60 * time.Second
+	orderSyncAccountTimeout = 45 * time.Second
+	maxRetryBackoffEntries  = 2048
+)
+
+type orderRetryState struct {
+	failures    int
+	lastAttempt time.Time
+	lastErr     string
+	category    string
+	retryable   bool
+}
 
 // Scheduler decouples read-only platform synchronization from active mutations
 // guarded by the DB-persisted `automation_enabled` switch.
@@ -27,9 +50,19 @@ type Scheduler struct {
 	NotifySvc  *notify.Service
 	ConnMgr    *xianyu.ConnectionManager
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	mu             sync.Mutex
+	runCtx         context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
+	lastWatchdogAt time.Time
+	retryBackoff   map[int64]orderRetryState
+
+	pollRunning      atomic.Bool
+	chatsRunning     atomic.Bool
+	itemsRunning     atomic.Bool
+	watchdogRunning  atomic.Bool
+	maintRunning     atomic.Bool
+	keepAliveRunning atomic.Bool
 }
 
 // NewScheduler constructs a background job scheduler.
@@ -61,12 +94,16 @@ func (s *Scheduler) Start(ctx context.Context) {
 		return
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	s.runCtx = runCtx
 	s.cancel = cancel
+	if s.retryBackoff == nil {
+		s.retryBackoff = make(map[int64]orderRetryState, 64)
+	}
 	s.mu.Unlock()
 
-	pollSec := s.Cfg.OrderPollIntervalSec
-	if pollSec < 15 {
-		pollSec = 45
+	pollSec := 45
+	if s.Cfg != nil && s.Cfg.OrderPollIntervalSec >= 15 {
+		pollSec = s.Cfg.OrderPollIntervalSec
 	}
 
 	// 0. Initial startup sync 5 seconds after boot (orders + incremental chats)
@@ -79,27 +116,45 @@ func (s *Scheduler) Start(ctx context.Context) {
 		case <-runCtx.Done():
 			return
 		case <-timer.C:
-			initCtx, c := context.WithTimeout(runCtx, 90*time.Second)
-			s.pollOrdersTick(initCtx)
-			s.syncChatsTick(initCtx)
+			s.pollOrdersTick(runCtx)
+			chatCtx, c := context.WithTimeout(runCtx, 90*time.Second)
+			s.syncChatsTick(chatCtx)
 			c()
 		}
 	}()
 
 	// 1. Read-only order poll + optional auto-fulfill when automation_enabled=true
-	s.spawnLoop(runCtx, time.Duration(pollSec)*time.Second, s.pollOrdersTick)
+	// Uses 0 loop-level timeout so SyncAccountSellerOrders and each Fulfill call get independent timeouts!
+	s.spawnLoop(runCtx, time.Duration(pollSec)*time.Second, 0, s.pollOrdersTick)
 
 	// 2. Incremental App/IM chat sync (every 2 minutes)
-	s.spawnLoop(runCtx, 2*time.Minute, s.syncChatsTick)
+	s.spawnLoop(runCtx, 2*time.Minute, 2*time.Minute, s.syncChatsTick)
 
 	// 3. Low-frequency read-only item sync (every 10 minutes)
-	s.spawnLoop(runCtx, 10*time.Minute, s.syncItemsTick)
+	s.spawnLoop(runCtx, 10*time.Minute, 5*time.Minute, s.syncItemsTick)
 
-	// 4. Upstream Watchdog loop (every 5 minutes when automation_enabled=true)
-	s.spawnLoop(runCtx, 5*time.Minute, s.watchdogTick)
+	// 4. Upstream Watchdog loop (polled at 1m granularity, respecting DB watchdog_interval_sec)
+	s.spawnLoop(runCtx, 1*time.Minute, 90*time.Second, s.watchdogTick)
 
 	// 5. Maintenance loop: polish / auto-rate / scheduled drafts (every 5 minutes when automation_enabled=true)
-	s.spawnLoop(runCtx, 5*time.Minute, s.maintenanceTick)
+	s.spawnLoop(runCtx, 5*time.Minute, 4*time.Minute, s.maintenanceTick)
+
+	// 6. Session Keep-Alive loop: every 25 minutes + initial run 45s after boot
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		timer := time.NewTimer(45 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-runCtx.Done():
+			return
+		case <-timer.C:
+			initCtx, c := context.WithTimeout(runCtx, 2*time.Minute)
+			s.keepAliveTick(initCtx)
+			c()
+		}
+	}()
+	s.spawnLoop(runCtx, 25*time.Minute, 5*time.Minute, s.keepAliveTick)
 }
 
 // Stop gracefully stops all scheduler goroutines and waits for them to exit.
@@ -107,6 +162,7 @@ func (s *Scheduler) Stop() {
 	s.mu.Lock()
 	cancel := s.cancel
 	s.cancel = nil
+	s.runCtx = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -114,7 +170,20 @@ func (s *Scheduler) Stop() {
 	s.wg.Wait()
 }
 
-func (s *Scheduler) spawnLoop(ctx context.Context, interval time.Duration, fn func(context.Context)) {
+func (s *Scheduler) baseContext(fallback context.Context) context.Context {
+	s.mu.Lock()
+	rc := s.runCtx
+	s.mu.Unlock()
+	if rc != nil {
+		return rc
+	}
+	if fallback != nil {
+		return fallback
+	}
+	return context.Background()
+}
+
+func (s *Scheduler) spawnLoop(ctx context.Context, interval, tickTimeout time.Duration, fn func(context.Context)) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -125,9 +194,13 @@ func (s *Scheduler) spawnLoop(ctx context.Context, interval time.Duration, fn fu
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				tickCtx, cancel := context.WithTimeout(ctx, interval)
-				fn(tickCtx)
-				cancel()
+				if tickTimeout > 0 {
+					tickCtx, cancel := context.WithTimeout(ctx, tickTimeout)
+					fn(tickCtx)
+					cancel()
+				} else {
+					fn(ctx)
+				}
 			}
 		}
 	}()
@@ -155,15 +228,462 @@ func (s *Scheduler) listActiveXianyuAccounts(ctx context.Context) []activeAccoun
 			accts = append(accts, a)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("iterate active xianyu accounts error", "error", err)
+	}
 	return accts
 }
 
+type sweepCandidate struct {
+	orderID          int64
+	orderNo          string
+	itemID           string
+	productID        sql.NullInt64
+	orderUpdatedAt   string
+	fulfillStatus    string
+	fulfillError     string
+	errorCategory    string
+	retryable        bool
+	fulfillUpdatedAt string
+	productActive    bool
+	productUpdatedAt string
+	deliveryMode     string
+	accountUpdatedAt string
+	cookieStatus     string
+}
+
+func (c sweepCandidate) effectiveClassification() (category string, retryable bool) {
+	cat := strings.TrimSpace(c.errorCategory)
+	if cat != "" {
+		return cat, c.retryable
+	}
+	if strings.TrimSpace(c.fulfillError) == "" {
+		return "", true
+	}
+	fe := fulfillment.ClassifyFulfillmentError("", errors.New(c.fulfillError))
+	return fe.Category, fe.Retryable
+}
+
+func querySweepCandidates(ctx context.Context, rdb *sql.DB, accountID int64, nowUTC time.Time, limit int) ([]sweepCandidate, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	cutoff24h := db.FormatUTCTime(nowUTC.Add(-sweepWindow24h))
+	cutoffProc3m := db.FormatUTCTime(nowUTC.Add(-sweepStaleProcessingAge))
+	cutoffFailed90s := db.FormatUTCTime(nowUTC.Add(-sweepFailedCooldownAge))
+	cutoffPending20s := db.FormatUTCTime(nowUTC.Add(-sweepDeliveryPendingAge))
+
+	rows, err := rdb.QueryContext(ctx, `
+		SELECT o.id, o.order_no, COALESCE(o.item_id, ''), o.product_id, COALESCE(o.updated_at, ''),
+		       COALESCE(f.status, ''), COALESCE(f.error, ''),
+		       COALESCE(f.error_category, ''), COALESCE(f.retryable, 0), COALESCE(f.updated_at, ''),
+		       COALESCE(p.active, 0), COALESCE(p.updated_at, ''), COALESCE(p.delivery_mode, ''),
+		       COALESCE(a.updated_at, ''), COALESCE(a.cookie_status, '')
+		FROM orders o
+		JOIN accounts a ON a.id = o.account_id
+		LEFT JOIN fulfillments f ON f.order_id = o.id
+		LEFT JOIN products p ON p.id = o.product_id
+		WHERE o.account_id = ?
+		  AND o.is_history = 0
+		  AND LOWER(COALESCE(o.source, '')) != 'history'
+		  AND COALESCE(o.paid_at, o.created_at) >= ?
+		  AND (
+		      (
+		          LOWER(o.status) IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款')
+		          AND (
+		              f.id IS NULL
+		              OR f.status = 'pending'
+		              OR (f.status = 'processing' AND f.updated_at <= ?)
+		              OR (
+		                  f.status = 'failed'
+		                  AND (
+		                      f.updated_at <= ?
+		                      OR COALESCE(o.updated_at, '') > f.updated_at
+		                      OR COALESCE(p.updated_at, '') > f.updated_at
+		                      OR (
+		                          f.error_category IN ('AUTH_EXPIRED', 'RISK_RGV587')
+		                          AND COALESCE(a.updated_at, '') > f.updated_at
+		                          AND COALESCE(a.cookie_status, '') = 'valid'
+		                      )
+		                      OR (
+		                          (f.error_category = 'STOCK_INSUFFICIENT' OR (f.error_category = '' AND f.error LIKE '%库存不足%'))
+		                          AND o.product_id IS NOT NULL
+		                          AND EXISTS (
+		                              SELECT 1 FROM inventory_items ii
+		                              WHERE ii.product_id = o.product_id
+		                                AND ii.status = 'available'
+		                                AND ii.consumed_at IS NULL
+		                                AND ii.created_at >= f.updated_at
+		                          )
+		                      )
+		                      OR (
+		                          f.error_category = 'RULE_UNBOUND'
+		                          AND (
+		                              (o.product_id IS NOT NULL AND COALESCE(p.active, 0) = 1 AND COALESCE(p.updated_at, '') >= f.updated_at)
+		                              OR (
+		                                  COALESCE(o.item_id, '') != ''
+		                                  AND EXISTS (
+		                                      SELECT 1 FROM platform_items pi
+		                                      JOIN products p2 ON p2.id = pi.product_id
+		                                      WHERE pi.account_id = o.account_id
+		                                        AND pi.item_id = o.item_id
+		                                        AND p2.active = 1
+		                                        AND (COALESCE(pi.updated_at, '') >= f.updated_at OR COALESCE(p2.updated_at, '') >= f.updated_at)
+		                                  )
+		                              )
+		                              OR (
+		                                  COALESCE(o.item_id, '') != ''
+		                                  AND EXISTS (
+		                                      SELECT 1 FROM listings l
+		                                      JOIN products p3 ON p3.id = l.product_id
+		                                      WHERE l.account_id = o.account_id
+		                                        AND l.item_id = o.item_id
+		                                        AND p3.active = 1
+		                                        AND (COALESCE(l.updated_at, '') >= f.updated_at OR COALESCE(p3.updated_at, '') >= f.updated_at)
+		                                  )
+		                              )
+		                              OR EXISTS (
+		                                  SELECT 1 FROM product_spec_mappings m
+		                                  JOIN products p4 ON p4.id = m.product_id
+		                                  WHERE m.enabled = 1
+		                                    AND p4.active = 1
+		                                    AND (m.account_id = 0 OR m.account_id = o.account_id)
+		                                    AND (m.platform_item_id = '' OR m.platform_item_id = COALESCE(o.item_id, ''))
+		                                    AND (COALESCE(m.created_at, '') >= f.updated_at OR COALESCE(p4.updated_at, '') >= f.updated_at)
+		                              )
+		                          )
+		                      )
+		                  )
+		              )
+		          )
+		      )
+		      OR (
+		          LOWER(o.status) IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款', 'shipped')
+		          AND f.status IN ('delivery_pending', 'webhook_pending')
+		          AND f.updated_at <= ?
+		      )
+		  )
+		ORDER BY
+		  CASE
+		    WHEN f.status IN ('delivery_pending', 'webhook_pending') THEN 0
+		    WHEN f.status = 'processing' THEN 1
+		    WHEN f.id IS NULL OR f.status = 'pending' THEN 2
+		    ELSE 3
+		  END ASC,
+		  o.id ASC
+		LIMIT ?
+	`, accountID, cutoff24h, cutoffProc3m, cutoffFailed90s, cutoffPending20s, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []sweepCandidate
+	for rows.Next() {
+		var c sweepCandidate
+		if rows.Scan(
+			&c.orderID, &c.orderNo, &c.itemID, &c.productID, &c.orderUpdatedAt,
+			&c.fulfillStatus, &c.fulfillError,
+			&c.errorCategory, &c.retryable, &c.fulfillUpdatedAt,
+			&c.productActive, &c.productUpdatedAt, &c.deliveryMode,
+			&c.accountUpdatedAt, &c.cookieStatus,
+		) == nil {
+			out = append(out, c)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate sweep candidates: %w", err)
+	}
+	return out, nil
+}
+
+func canResolveActiveRuleNow(ctx context.Context, rdb *sql.DB, accountID int64, c sweepCandidate) bool {
+	if c.productID.Valid && c.productID.Int64 > 0 {
+		return c.productActive
+	}
+	var exists int
+	sinceTs := strings.TrimSpace(c.fulfillUpdatedAt)
+	if iid := strings.TrimSpace(c.itemID); iid != "" {
+		if rdb.QueryRowContext(ctx, `
+			SELECT 1 FROM platform_items pi
+			JOIN products p ON p.id = pi.product_id
+			WHERE pi.account_id = ? AND pi.item_id = ? AND p.active = 1
+			  AND (? = '' OR COALESCE(pi.updated_at, '') >= ? OR COALESCE(p.updated_at, '') >= ?)
+			LIMIT 1
+		`, accountID, iid, sinceTs, sinceTs, sinceTs).Scan(&exists) == nil && exists == 1 {
+			return true
+		}
+		if rdb.QueryRowContext(ctx, `
+			SELECT 1 FROM listings l
+			JOIN products p ON p.id = l.product_id
+			WHERE l.account_id = ? AND l.item_id = ? AND p.active = 1
+			  AND (? = '' OR COALESCE(l.updated_at, '') >= ? OR COALESCE(p.updated_at, '') >= ?)
+			LIMIT 1
+		`, accountID, iid, sinceTs, sinceTs, sinceTs).Scan(&exists) == nil && exists == 1 {
+			return true
+		}
+	}
+	if rdb.QueryRowContext(ctx, `
+		SELECT 1 FROM product_spec_mappings m
+		JOIN products p ON p.id = m.product_id
+		WHERE m.enabled = 1 AND p.active = 1
+		  AND (m.account_id = 0 OR m.account_id = ?)
+		  AND (m.platform_item_id = '' OR m.platform_item_id = ?)
+		  AND (? = '' OR COALESCE(m.created_at, '') >= ? OR COALESCE(p.updated_at, '') >= ?)
+		LIMIT 1
+	`, accountID, strings.TrimSpace(c.itemID), sinceTs, sinceTs, sinceTs).Scan(&exists) == nil && exists == 1 {
+		return true
+	}
+	return false
+}
+
+func hasAvailableStockNow(ctx context.Context, rdb *sql.DB, productID int64, nowUTC time.Time) bool {
+	if productID <= 0 {
+		return false
+	}
+	var exists int
+	nowStr := db.FormatUTCTime(nowUTC)
+	err := rdb.QueryRowContext(ctx, `
+		SELECT 1 FROM inventory_items
+		WHERE product_id = ? AND status = 'available' AND consumed_at IS NULL AND `+db.StockUnexpiredCond+`
+		LIMIT 1
+	`, productID, nowStr).Scan(&exists)
+	return err == nil && exists == 1
+}
+
+func (s *Scheduler) getRetryState(orderID int64) (orderRetryState, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retryBackoff == nil {
+		return orderRetryState{}, false
+	}
+	st, ok := s.retryBackoff[orderID]
+	return st, ok
+}
+
+func (s *Scheduler) clearRetryState(orderID int64) {
+	s.mu.Lock()
+	if s.retryBackoff != nil {
+		delete(s.retryBackoff, orderID)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) recordRetryFailure(orderID int64, nowUTC time.Time, err error) {
+	errStr := ""
+	cat := ""
+	retryable := true
+	if err != nil {
+		errStr = err.Error()
+		if fe, ok := errors.AsType[*fulfillment.FulfillmentError](err); ok && fe != nil && strings.TrimSpace(fe.Category) != "" {
+			cat = fe.Category
+			retryable = fe.Retryable
+		} else {
+			classified := fulfillment.ClassifyFulfillmentError("", err)
+			cat = classified.Category
+			retryable = classified.Retryable
+		}
+	}
+	s.mu.Lock()
+	if s.retryBackoff == nil {
+		s.retryBackoff = make(map[int64]orderRetryState, 64)
+	}
+	if len(s.retryBackoff) >= maxRetryBackoffEntries {
+		cutoff := nowUTC.Add(-sweepWindow24h)
+		for k, v := range s.retryBackoff {
+			if v.lastAttempt.Before(cutoff) {
+				delete(s.retryBackoff, k)
+			}
+		}
+		if len(s.retryBackoff) >= maxRetryBackoffEntries {
+			evicted := 0
+			for k := range s.retryBackoff {
+				delete(s.retryBackoff, k)
+				evicted++
+				if evicted >= maxRetryBackoffEntries/4 {
+					break
+				}
+			}
+		}
+	}
+	prev := s.retryBackoff[orderID]
+	s.retryBackoff[orderID] = orderRetryState{
+		failures:    prev.failures + 1,
+		lastAttempt: nowUTC,
+		lastErr:     errStr,
+		category:    cat,
+		retryable:   retryable,
+	}
+	s.mu.Unlock()
+}
+
+func computeFailedBackoff(failures int) time.Duration {
+	switch {
+	case failures <= 1:
+		return 90 * time.Second
+	case failures == 2:
+		return 3 * time.Minute
+	case failures == 3:
+		return 6 * time.Minute
+	case failures == 4:
+		return 12 * time.Minute
+	default:
+		return 25 * time.Minute
+	}
+}
+
+func (s *Scheduler) shouldAttemptSweepOrder(ctx context.Context, rdb *sql.DB, accountID int64, c sweepCandidate, nowUTC time.Time) bool {
+	st, hasBackoff := s.getRetryState(c.orderID)
+
+	// 1. Orders with no fulfillment row yet (`f.id IS NULL` or `f.status = 'pending'`):
+	if c.fulfillStatus == "" || c.fulfillStatus == "pending" {
+		if !hasBackoff {
+			return true
+		}
+		if st.category == fulfillment.RULE_UNBOUND {
+			if canResolveActiveRuleNow(ctx, rdb, accountID, c) {
+				s.clearRetryState(c.orderID)
+				return true
+			}
+			return nowUTC.Sub(st.lastAttempt) >= 15*time.Minute
+		}
+		return nowUTC.Sub(st.lastAttempt) >= computeFailedBackoff(st.failures)
+	}
+
+	// 2. Partial delivery (`delivery_pending` / `webhook_pending`) or crashed `processing`:
+	if c.fulfillStatus == "delivery_pending" || c.fulfillStatus == "webhook_pending" || c.fulfillStatus == "processing" {
+		if !hasBackoff {
+			return true
+		}
+		wait := 20 * time.Second
+		for i := 1; i < st.failures && wait < 5*time.Minute; i++ {
+			wait *= 2
+		}
+		if wait > 5*time.Minute {
+			wait = 5 * time.Minute
+		}
+		return nowUTC.Sub(st.lastAttempt) >= wait
+	}
+
+	// 3. Failed orders (`f.status = 'failed'`): dispatch directly on structured `error_category` & `retryable`!
+	category, retryable := c.effectiveClassification()
+	editedSinceFail := (c.orderUpdatedAt != "" && c.fulfillUpdatedAt != "" && c.orderUpdatedAt > c.fulfillUpdatedAt) ||
+		(c.productUpdatedAt != "" && c.fulfillUpdatedAt != "" && c.productUpdatedAt > c.fulfillUpdatedAt)
+
+	switch category {
+	case fulfillment.STOCK_INSUFFICIENT:
+		mode := strings.ToLower(strings.TrimSpace(c.deliveryMode))
+		if c.productID.Valid && (mode == "" || mode == "stock") {
+			if hasAvailableStockNow(ctx, rdb, c.productID.Int64, nowUTC) {
+				s.clearRetryState(c.orderID)
+				return true
+			}
+			return false
+		}
+		if editedSinceFail {
+			s.clearRetryState(c.orderID)
+			return true
+		}
+		// Upstream supplier out-of-stock: re-probe gently every 15m.
+		if hasBackoff {
+			return nowUTC.Sub(st.lastAttempt) >= 15*time.Minute
+		}
+		if ft, pErr := db.ParseUTCTime(c.fulfillUpdatedAt); pErr == nil {
+			return nowUTC.Sub(ft) >= 15*time.Minute
+		}
+		return false
+
+	case fulfillment.RULE_UNBOUND:
+		if editedSinceFail || canResolveActiveRuleNow(ctx, rdb, accountID, c) {
+			s.clearRetryState(c.orderID)
+			return true
+		}
+		if hasBackoff && nowUTC.Sub(st.lastAttempt) < 30*time.Minute {
+			return false
+		}
+		if !hasBackoff && c.fulfillUpdatedAt != "" {
+			if ft, pErr := db.ParseUTCTime(c.fulfillUpdatedAt); pErr == nil && nowUTC.Sub(ft) < 30*time.Minute {
+				return false
+			}
+		}
+		return true
+
+	case fulfillment.AUTH_EXPIRED, fulfillment.RISK_RGV587:
+		if editedSinceFail || (c.accountUpdatedAt != "" && c.fulfillUpdatedAt != "" && c.accountUpdatedAt > c.fulfillUpdatedAt && c.cookieStatus == "valid") {
+			s.clearRetryState(c.orderID)
+			return true
+		}
+		if hasBackoff && nowUTC.Sub(st.lastAttempt) < 30*time.Minute {
+			return false
+		}
+		if !hasBackoff && c.fulfillUpdatedAt != "" {
+			if ft, pErr := db.ParseUTCTime(c.fulfillUpdatedAt); pErr == nil && nowUTC.Sub(ft) < 30*time.Minute {
+				return false
+			}
+		}
+		return true
+	}
+
+	if editedSinceFail {
+		s.clearRetryState(c.orderID)
+		return true
+	}
+	if !retryable {
+		if hasBackoff && nowUTC.Sub(st.lastAttempt) < 30*time.Minute {
+			return false
+		}
+		if !hasBackoff && c.fulfillUpdatedAt != "" {
+			if ft, pErr := db.ParseUTCTime(c.fulfillUpdatedAt); pErr == nil && nowUTC.Sub(ft) < 30*time.Minute {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Retryable categories (`SUPPLIER_TIMEOUT`, `IM_DISCONNECTED`, `DB_CONTENTION`):
+	if !hasBackoff {
+		return true
+	}
+	if st.failures >= 12 {
+		return nowUTC.Sub(st.lastAttempt) >= 30*time.Minute
+	}
+	return nowUTC.Sub(st.lastAttempt) >= computeFailedBackoff(st.failures)
+}
+
 func (s *Scheduler) pollOrdersTick(ctx context.Context) {
-	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
-	accts := s.listActiveXianyuAccounts(ctx)
+	if !s.pollRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.pollRunning.Store(false)
+
+	baseCtx := s.baseContext(ctx)
+	if baseCtx.Err() != nil {
+		return
+	}
+
+	// Sweep expired orphan 2-phase stock locks and terminal cancelled/refunded order locks.
+	if s.FulfillSvc != nil {
+		leaseCtx, leaseCancel := context.WithTimeout(baseCtx, 15*time.Second)
+		if rel, fc, lErr := s.FulfillSvc.SweepExpiredStockLocks(leaseCtx); lErr != nil {
+			slog.Warn("scheduler stock lease sweeper error", "error", lErr)
+		} else if rel > 0 || fc > 0 {
+			slog.Info("scheduler swept locked stock leases", "released", rel, "force_committed", fc)
+		}
+		leaseCancel()
+	}
+
+	defaultAuto := false
+	if s.Cfg != nil {
+		defaultAuto = s.Cfg.AutomationEnabled
+	}
+	autoEnabled, _ := s.Store.IsAutomationEnabled(baseCtx, defaultAuto)
+	accts := s.listActiveXianyuAccounts(baseCtx)
 	rdb := s.Store.Reader()
 
 	for _, a := range accts {
+		if baseCtx.Err() != nil {
+			return
+		}
 		if s.RiskGuard != nil {
 			if open, _ := s.RiskGuard.IsCircuitOpen(a.id); open {
 				continue
@@ -171,169 +691,328 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 		}
 
 		// Snapshot previously-known refunding order numbers so we only notify on newly-entered refunding state.
-		prevRefunding := make(map[string]bool)
-		if rRows, rErr := rdb.QueryContext(ctx, `
-			SELECT order_no FROM orders WHERE account_id = ? AND LOWER(status) = 'refunding'
-		`, a.id); rErr == nil {
-			for rRows.Next() {
-				var ono string
-				if rRows.Scan(&ono) == nil && ono != "" {
-					prevRefunding[ono] = true
-				}
-			}
-			_ = rRows.Close()
-		}
+		prevRefunding := queryAccountRefundingSet(baseCtx, rdb, a.id)
 
-		_, _, autoCandidates, sErr := xianyu.SyncAccountSellerOrders(ctx, s.Store, s.ConnMgr, s.RiskGuard, a.id, false, nil)
+		// Bound MTOP/IM order sync to its own context so a slow sync NEVER starves Fulfill!
+		syncStart := time.Now()
+		syncCtx, syncCancel := context.WithTimeout(baseCtx, orderSyncAccountTimeout)
+		_, _, autoCandidates, sErr := xianyu.SyncAccountSellerOrders(syncCtx, s.Store, s.ConnMgr, s.RiskGuard, a.id, false, nil)
+		syncCancel()
 		if sErr != nil {
-			log.Printf("[scheduler] sync seller orders account=%d failed: %v", a.id, sErr)
+			slog.Warn("scheduler sync seller orders failed",
+				"account_id", a.id,
+				"duration_ms", time.Since(syncStart).Milliseconds(),
+				"error", sErr,
+			)
 		}
 
-		if s.NotifySvc != nil {
-			if nRows, nErr := rdb.QueryContext(ctx, `
-				SELECT order_no, item_title, amount FROM orders
-				WHERE account_id = ? AND LOWER(status) = 'refunding'
-			`, a.id); nErr == nil {
-				type refundAlert struct {
-					ono, title string
-					amt        float64
+		if baseCtx.Err() == nil {
+			for _, ra := range queryNewRefundAlerts(baseCtx, rdb, a.id, prevRefunding) {
+				if logErr := s.Store.AppendOrderLog(baseCtx, db.OrderOperationLog{
+					OrderID:      ra.id,
+					OrderNo:      ra.ono,
+					EventType:    db.OrderEventRefundAlert,
+					Stage:        "post_sale",
+					Actor:        "scheduler",
+					Status:       "warn",
+					Summary:      fmt.Sprintf("买家申请退款告警（%s，¥%.2f）", ra.title, ra.amt),
+					MetadataJSON: fmt.Sprintf(`{"amount_cny":%.2f,"item_title":%q}`, ra.amt, ra.title),
+				}); logErr != nil {
+					slog.Warn("append REFUND_ALERT order log failed", "order_no", ra.ono, "account_id", a.id, "error", logErr)
 				}
-				var alerts []refundAlert
-				for nRows.Next() {
-					var ra refundAlert
-					if nRows.Scan(&ra.ono, &ra.title, &ra.amt) == nil && ra.ono != "" && !prevRefunding[ra.ono] {
-						alerts = append(alerts, ra)
-					}
-				}
-				_ = nRows.Close()
-				for _, ra := range alerts {
-					s.NotifySvc.Send(ctx, "order_refunding", "买家申请退款告警",
+				if s.NotifySvc != nil {
+					nCtx, nCancel := context.WithTimeout(baseCtx, 15*time.Second)
+					s.NotifySvc.Send(nCtx, "order_refunding", "买家申请退款告警",
 						fmt.Sprintf("订单 `%s`（%s，¥%.2f）已进入退款中状态，请及时处理或导出举证包。", ra.ono, ra.title, ra.amt), false)
+					nCancel()
 				}
 			}
 		}
 
 		// Active mutation ONLY when automation_enabled=true AND account auto_delivery=true
+		attemptedThisTick := make(map[int64]bool)
 		if autoEnabled && a.autoDelivery && s.FulfillSvc != nil {
 			for _, ord := range autoCandidates {
+				if baseCtx.Err() != nil {
+					return
+				}
+				if ord == nil || attemptedThisTick[ord.ID] {
+					continue
+				}
 				if xianyu.ShouldTriggerAutoFulfill(ord) {
-					if _, fErr := s.FulfillSvc.Fulfill(ctx, ord.ID, fulfillment.FulfillOptions{}); fErr != nil {
-						log.Printf("[scheduler] auto-fulfill order %s failed: %v", ord.OrderNo, fErr)
+					attemptedThisTick[ord.ID] = true
+					fStart := time.Now()
+					fCtx, fCancel := context.WithTimeout(baseCtx, fulfillCallTimeout)
+					_, fErr := s.FulfillSvc.Fulfill(fCtx, ord.ID, fulfillment.FulfillOptions{Actor: "scheduler"})
+					fCancel()
+					if fErr != nil {
+						s.recordRetryFailure(ord.ID, db.NowUTC(), fErr)
+						slog.Warn("scheduler auto-fulfill failed",
+							"order_no", ord.OrderNo,
+							"account_id", a.id,
+							"error_category", fulfillment.ExtractErrorCategory(fErr),
+							"duration_ms", time.Since(fStart).Milliseconds(),
+							"error", fErr,
+						)
+					} else {
+						s.clearRetryState(ord.ID)
 					}
 				}
 			}
 		}
 
-		// Sweep local DB for unfulfilled live paid orders within last 24h (2m cooldown on failed).
-		if autoEnabled && a.autoDelivery && s.FulfillSvc != nil {
-			cutoff24h := db.FormatUTCTime(db.NowUTC().Add(-24 * time.Hour))
-			cutoff2m := db.FormatUTCTime(db.NowUTC().Add(-2 * time.Minute))
-			sRows, sErr := rdb.QueryContext(ctx, `
-				SELECT o.id, o.order_no
-				FROM orders o
-				LEFT JOIN fulfillments f ON f.order_id = o.id
-				WHERE o.account_id = ?
-				  AND LOWER(o.status) = 'paid'
-				  AND o.is_history = 0
-				  AND LOWER(COALESCE(o.source, '')) != 'history'
-				  AND COALESCE(o.paid_at, o.created_at) >= ?
-				  AND (f.id IS NULL OR (f.status = 'failed' AND f.updated_at <= ?))
-				ORDER BY o.id ASC
-				LIMIT 10
-			`, a.id, cutoff24h, cutoff2m)
-			if sErr == nil {
-				var pendingIDs []int64
-				var pendingNos []string
-				for sRows.Next() {
-					var oid int64
-					var ono string
-					if sRows.Scan(&oid, &ono) == nil {
-						pendingIDs = append(pendingIDs, oid)
-						pendingNos = append(pendingNos, ono)
+		// Sweep local DB for unfulfilled / delivery_pending / stale processing / recoverable failed orders within last 24h.
+		if autoEnabled && a.autoDelivery && s.FulfillSvc != nil && baseCtx.Err() == nil {
+			nowUTC := db.NowUTC()
+			cands, qErr := querySweepCandidates(baseCtx, rdb, a.id, nowUTC, 40)
+			if qErr != nil {
+				slog.Warn("scheduler query sweep candidates failed", "account_id", a.id, "error", qErr)
+			} else {
+				executed := 0
+				for _, c := range cands {
+					if baseCtx.Err() != nil || executed >= 15 {
+						break
 					}
-				}
-				_ = sRows.Close()
-				for idx, oid := range pendingIDs {
-					if _, fErr := s.FulfillSvc.Fulfill(ctx, oid, fulfillment.FulfillOptions{}); fErr != nil {
-						log.Printf("[scheduler] sweep auto-fulfill order %s failed: %v", pendingNos[idx], fErr)
+					if attemptedThisTick[c.orderID] {
+						continue
+					}
+					if !s.shouldAttemptSweepOrder(baseCtx, rdb, a.id, c, nowUTC) {
+						continue
+					}
+					attemptedThisTick[c.orderID] = true
+					executed++
+					fStart := time.Now()
+					fCtx, fCancel := context.WithTimeout(baseCtx, fulfillCallTimeout)
+					_, fErr := s.FulfillSvc.Fulfill(fCtx, c.orderID, fulfillment.FulfillOptions{Actor: "scheduler"})
+					fCancel()
+					if fErr != nil {
+						s.recordRetryFailure(c.orderID, db.NowUTC(), fErr)
+						slog.Warn("scheduler sweep auto-fulfill failed",
+							"order_no", c.orderNo,
+							"account_id", a.id,
+							"prev_status", c.fulfillStatus,
+							"error_category", fulfillment.ExtractErrorCategory(fErr),
+							"duration_ms", time.Since(fStart).Milliseconds(),
+							"error", fErr,
+						)
+					} else {
+						s.clearRetryState(c.orderID)
 					}
 				}
 			}
 		}
 	}
+}
+
+type refundAlertRow struct {
+	id         int64
+	ono, title string
+	amt        float64
+}
+
+func queryAccountRefundingSet(ctx context.Context, rdb *sql.DB, accountID int64) map[string]bool {
+	out := make(map[string]bool)
+	rows, err := rdb.QueryContext(ctx, `
+		SELECT order_no FROM orders WHERE account_id = ? AND LOWER(status) = 'refunding'
+	`, accountID)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ono string
+		if rows.Scan(&ono) == nil && ono != "" {
+			out[ono] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("iterate prevRefunding rows warning", "account_id", accountID, "error", err)
+	}
+	return out
+}
+
+func queryNewRefundAlerts(ctx context.Context, rdb *sql.DB, accountID int64, prevRefunding map[string]bool) []refundAlertRow {
+	rows, err := rdb.QueryContext(ctx, `
+		SELECT id, order_no, item_title, amount FROM orders
+		WHERE account_id = ? AND LOWER(status) = 'refunding'
+	`, accountID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var alerts []refundAlertRow
+	for rows.Next() {
+		var ra refundAlertRow
+		if rows.Scan(&ra.id, &ra.ono, &ra.title, &ra.amt) == nil && ra.ono != "" && !prevRefunding[ra.ono] {
+			alerts = append(alerts, ra)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("iterate refund alerts rows warning", "account_id", accountID, "error", err)
+	}
+	return alerts
 }
 
 func (s *Scheduler) syncChatsTick(ctx context.Context) {
 	if s.ConnMgr == nil {
 		return
 	}
-	for _, a := range s.listActiveXianyuAccounts(ctx) {
+	if !s.chatsRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.chatsRunning.Store(false)
+
+	baseCtx := s.baseContext(ctx)
+	for _, a := range s.listActiveXianyuAccounts(baseCtx) {
+		if baseCtx.Err() != nil {
+			return
+		}
 		if s.RiskGuard != nil {
 			if open, _ := s.RiskGuard.IsCircuitOpen(a.id); open {
 				continue
 			}
 		}
-		if _, _, err := xianyu.SyncAccountChats(ctx, s.Store, s.ConnMgr, s.RiskGuard, a.id, "incremental"); err != nil {
-			log.Printf("[scheduler] incremental chat sync account=%d error: %v", a.id, err)
+		chatStart := time.Now()
+		acctCtx, cancel := context.WithTimeout(baseCtx, 60*time.Second)
+		_, _, err := xianyu.SyncAccountChats(acctCtx, s.Store, s.ConnMgr, s.RiskGuard, a.id, "incremental")
+		cancel()
+		if err != nil {
+			slog.Warn("scheduler incremental chat sync failed",
+				"account_id", a.id,
+				"duration_ms", time.Since(chatStart).Milliseconds(),
+				"error", err,
+			)
 		}
 	}
 }
 
 func (s *Scheduler) syncItemsTick(ctx context.Context) {
-	for _, a := range s.listActiveXianyuAccounts(ctx) {
+	if !s.itemsRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.itemsRunning.Store(false)
+
+	baseCtx := s.baseContext(ctx)
+	for _, a := range s.listActiveXianyuAccounts(baseCtx) {
+		if baseCtx.Err() != nil {
+			return
+		}
 		if s.RiskGuard != nil {
 			if open, _ := s.RiskGuard.IsCircuitOpen(a.id); open {
 				continue
 			}
 		}
-		_, _ = xianyu.SyncAccountItems(ctx, s.Store, s.RiskGuard, a.id, "all", 5, nil)
+		itemStart := time.Now()
+		acctCtx, cancel := context.WithTimeout(baseCtx, 90*time.Second)
+		if _, err := xianyu.SyncAccountItems(acctCtx, s.Store, s.RiskGuard, a.id, "all", 5, nil); err != nil {
+			slog.Warn("scheduler periodic item sync failed",
+				"account_id", a.id,
+				"duration_ms", time.Since(itemStart).Milliseconds(),
+				"error", err,
+			)
+		}
+		cancel()
 	}
 }
 
 func (s *Scheduler) watchdogTick(ctx context.Context) {
-	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
+	if !s.watchdogRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.watchdogRunning.Store(false)
+
+	defaultAuto := false
+	if s.Cfg != nil {
+		defaultAuto = s.Cfg.AutomationEnabled
+	}
+	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, defaultAuto)
 	if !autoEnabled || s.Watchdog == nil {
 		return
 	}
+	intervalSec := 600
+	if raw, found, _ := s.Store.GetSetting(ctx, "watchdog_interval_sec", ""); found {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= 60 && n <= 86400 {
+			intervalSec = n
+		}
+	}
+	s.mu.Lock()
+	if !s.lastWatchdogAt.IsZero() && time.Since(s.lastWatchdogAt) < time.Duration(intervalSec)*time.Second {
+		s.mu.Unlock()
+		return
+	}
+	s.lastWatchdogAt = time.Now()
+	s.mu.Unlock()
+
+	wdStart := time.Now()
 	if _, err := s.Watchdog.RunOnce(ctx); err != nil {
-		log.Printf("[scheduler] watchdog run error: %v", err)
+		slog.Warn("scheduler watchdog run failed", "duration_ms", time.Since(wdStart).Milliseconds(), "error", err)
 	}
 }
 
 func (s *Scheduler) maintenanceTick(ctx context.Context) {
-	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
+	if !s.maintRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.maintRunning.Store(false)
+
+	// Reclaim expired orphan stock locks even when automation_enabled is toggled off.
+	if s.FulfillSvc != nil && ctx.Err() == nil {
+		leaseCtx, leaseCancel := context.WithTimeout(ctx, 15*time.Second)
+		if _, _, lErr := s.FulfillSvc.SweepExpiredStockLocks(leaseCtx); lErr != nil {
+			slog.Warn("maintenance stock lease sweeper error", "error", lErr)
+		}
+		leaseCancel()
+	}
+
+	defaultAuto := false
+	if s.Cfg != nil {
+		defaultAuto = s.Cfg.AutomationEnabled
+	}
+	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, defaultAuto)
 	if !autoEnabled {
 		return
 	}
 
-	// 1. Auto-polish once per day around polish_hour (CST)
+	// 1. Multi-slot Auto-polish around polish_hours (CST, default "9,13,20", fallback polish_hour)
 	rdb := s.Store.Reader()
 	loc := time.FixedZone("CST", 8*3600)
 	nowCST := time.Now().In(loc)
-	if nowCST.Hour() == s.Cfg.PolishHour {
-		rows, err := rdb.QueryContext(ctx, `
-			SELECT pi.account_id, a.cookie, pi.item_id
-			FROM platform_items pi
-			JOIN accounts a ON a.id = pi.account_id
-			WHERE pi.status = 'online' AND a.enabled = 1 AND a.auto_polish = 1
-			  AND TRIM(a.cookie) != ''
-			  AND (pi.polished_at IS NULL OR pi.polished_at < ?)
-			LIMIT 10
-		`, db.FormatUTCTime(db.NowUTC().Add(-20*time.Hour)))
-		if err == nil {
-			type polishTarget struct {
-				accID          int64
-				cookie, itemID string
+	polishHours := s.resolvePolishHours(ctx)
+	if polishHours[nowCST.Hour()] {
+		type polishTarget struct {
+			accID          int64
+			cookie, itemID string
+		}
+		targets, pErr := func() ([]polishTarget, error) {
+			rows, qErr := rdb.QueryContext(ctx, `
+				SELECT pi.account_id, a.cookie, pi.item_id
+				FROM platform_items pi
+				JOIN accounts a ON a.id = pi.account_id
+				WHERE pi.status = 'online' AND a.enabled = 1 AND a.auto_polish = 1
+				  AND TRIM(a.cookie) != ''
+				  AND (pi.polished_at IS NULL OR pi.polished_at < ?)
+				LIMIT 15
+			`, db.FormatUTCTime(db.NowUTC().Add(-20*time.Hour)))
+			if qErr != nil {
+				return nil, qErr
 			}
-			var targets []polishTarget
+			defer rows.Close()
+			var list []polishTarget
 			for rows.Next() {
 				var t polishTarget
 				if rows.Scan(&t.accID, &t.cookie, &t.itemID) == nil {
-					targets = append(targets, t)
+					list = append(list, t)
 				}
 			}
-			_ = rows.Close()
-			for _, t := range targets {
+			return list, rows.Err()
+		}()
+		if pErr != nil {
+			slog.Warn("scheduler query auto-polish targets failed", "error", pErr)
+		} else {
+			for idx, t := range targets {
+				if ctx.Err() != nil {
+					break
+				}
 				if s.RiskGuard != nil {
 					if err := s.RiskGuard.EnforceAccountRateLimit(ctx, t.accID, 2*time.Second); err != nil {
 						continue
@@ -344,48 +1023,350 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 				})
 				if res.Success {
 					nowStr := db.FormatUTCTime(db.NowUTC())
-					_, _ = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?`, nowStr, nowStr, t.itemID, t.accID)
+					if _, uErr := s.Store.DB.ExecContext(ctx, `
+						UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?
+					`, nowStr, nowStr, t.itemID, t.accID); uErr != nil {
+						slog.Warn("scheduler update polished_at failed", "account_id", t.accID, "item_id", t.itemID, "error", uErr)
+					}
+				}
+				if idx < len(targets)-1 {
+					if !sleepJitter(ctx, 2*time.Second, 5*time.Second) {
+						break
+					}
 				}
 			}
 		}
 	}
 
-	// 2. Auto-rate completed orders
-	rateText := s.Cfg.RateDefaultText
+	// 2. Auto-rate completed orders (supporting `|` or `\n` separated templates, shared {{buyer_nick}} placeholders, + RiskGuard rate limit)
+	rateText := ""
+	if s.Cfg != nil {
+		rateText = s.Cfg.RateDefaultText
+	}
 	if raw, found, _ := s.Store.GetSetting(ctx, "rate_default_text", ""); found && strings.TrimSpace(raw) != "" {
 		rateText = strings.TrimSpace(raw)
 	}
-	rateRows, err := rdb.QueryContext(ctx, `
-		SELECT o.id, o.account_id, o.order_no, a.cookie
-		FROM orders o
-		JOIN accounts a ON a.id = o.account_id
-		WHERE LOWER(o.status) IN ('completed', '交易成功')
-		  AND o.rated_at IS NULL
-		  AND a.enabled = 1 AND a.auto_rate = 1 AND TRIM(a.cookie) != ''
-		  AND COALESCE(NULLIF(o.channel, ''), 'xianyu') = 'xianyu'
-		LIMIT 5
-	`)
-	if err == nil {
-		type rateTarget struct {
-			ordID, accID    int64
-			orderNo, cookie string
+	type rateTarget struct {
+		ordID, accID    int64
+		orderNo, cookie string
+		buyerID         string
+		buyerNick       string
+		itemID          string
+		itemTitle       string
+		amountCNY       float64
+		quantity        int
+		skuSpec         string
+		prodName        string
+		skuCode         string
+	}
+	rateTargets, rErr := func() ([]rateTarget, error) {
+		rateRows, qErr := rdb.QueryContext(ctx, `
+			SELECT o.id, o.account_id, o.order_no, COALESCE(o.buyer_id, ''), COALESCE(o.buyer_nick, ''),
+			       COALESCE(o.item_id, ''), COALESCE(o.item_title, ''), COALESCE(o.amount, 0),
+			       COALESCE(o.quantity, 1), COALESCE(o.sku_spec, ''),
+			       COALESCE(p.name, ''), COALESCE(p.sku_code, ''), a.cookie
+			FROM orders o
+			JOIN accounts a ON a.id = o.account_id
+			LEFT JOIN products p ON p.id = o.product_id
+			WHERE LOWER(o.status) IN ('completed', '交易成功')
+			  AND o.rated_at IS NULL
+			  AND a.enabled = 1 AND a.auto_rate = 1 AND TRIM(a.cookie) != ''
+			  AND COALESCE(NULLIF(o.channel, ''), 'xianyu') = 'xianyu'
+			LIMIT 5
+		`)
+		if qErr != nil {
+			return nil, qErr
 		}
-		var targets []rateTarget
+		defer rateRows.Close()
+		var list []rateTarget
 		for rateRows.Next() {
 			var t rateTarget
-			if rateRows.Scan(&t.ordID, &t.accID, &t.orderNo, &t.cookie) == nil {
-				targets = append(targets, t)
+			if rateRows.Scan(
+				&t.ordID, &t.accID, &t.orderNo, &t.buyerID, &t.buyerNick,
+				&t.itemID, &t.itemTitle, &t.amountCNY, &t.quantity, &t.skuSpec,
+				&t.prodName, &t.skuCode, &t.cookie,
+			) == nil {
+				list = append(list, t)
 			}
 		}
-		_ = rateRows.Close()
-		for _, t := range targets {
-			res := xianyu.RateOrder(ctx, t.cookie, t.orderNo, rateText, 5, &xianyu.MTOPOptions{
+		return list, rateRows.Err()
+	}()
+	if rErr != nil {
+		slog.Warn("scheduler query auto-rate targets failed", "error", rErr)
+	} else {
+		for _, t := range rateTargets {
+			if ctx.Err() != nil {
+				break
+			}
+			if s.RiskGuard != nil {
+				if err := s.RiskGuard.EnforceAccountRateLimit(ctx, t.accID, 2*time.Second); err != nil {
+					continue
+				}
+			}
+			chosenText := db.RenderOrderPlaceholders(pickRateTemplate(rateText), db.OrderTemplateVars{
+				OrderNo:     t.orderNo,
+				BuyerID:     t.buyerID,
+				BuyerNick:   t.buyerNick,
+				ItemID:      t.itemID,
+				ItemTitle:   t.itemTitle,
+				AmountCNY:   t.amountCNY,
+				Quantity:    t.quantity,
+				ProductName: t.prodName,
+				SKUCode:     t.skuCode,
+				SKUSpec:     t.skuSpec,
+			})
+			rateStart := time.Now()
+			res := xianyu.RateOrder(ctx, t.cookie, t.orderNo, chosenText, 1, &xianyu.MTOPOptions{
 				OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, t.accID),
 			})
+			rateDurMs := time.Since(rateStart).Milliseconds()
 			if res.Success {
 				nowStr := db.FormatUTCTime(db.NowUTC())
-				_, _ = s.Store.DB.ExecContext(ctx, `UPDATE orders SET rated_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, t.ordID)
+				if _, uErr := s.Store.DB.ExecContext(ctx, `
+					UPDATE orders SET rated_at = ?, updated_at = ? WHERE id = ?
+				`, nowStr, nowStr, t.ordID); uErr != nil {
+					slog.Warn("scheduler update rated_at failed", "order_no", t.orderNo, "account_id", t.accID, "error", uErr)
+				} else if logErr := s.Store.AppendOrderLog(ctx, db.OrderOperationLog{
+					OrderID:      t.ordID,
+					OrderNo:      t.orderNo,
+					SKUKey:       t.skuCode,
+					EventType:    db.OrderEventAutoRated,
+					Stage:        "post_sale",
+					Actor:        "scheduler",
+					Status:       "ok",
+					DurationMs:   rateDurMs,
+					Summary:      "已完成自动回评好评",
+					MetadataJSON: `{"rate_grade":1}`,
+				}); logErr != nil {
+					slog.Warn("append AUTO_RATED order log failed", "order_id", t.ordID, "order_no", t.orderNo, "error", logErr)
+				}
 			}
 		}
 	}
+
+	// 3. Scheduled Peak Relist Runner
+	s.runScheduledRelists(ctx)
+
+	// 4. Daytime Auto Confirm-Receipt Nudge (10:00–20:59 CST)
+	s.runAutoConfirmNudge(ctx, nowCST)
+}
+
+func (s *Scheduler) keepAliveTick(ctx context.Context) {
+	if !s.keepAliveRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.keepAliveRunning.Store(false)
+
+	baseCtx := s.baseContext(ctx)
+	accts := s.listActiveXianyuAccounts(baseCtx)
+	cookieCloudAttempted := false
+	for idx, a := range accts {
+		if baseCtx.Err() != nil {
+			return
+		}
+		if s.RiskGuard != nil {
+			if open, _ := s.RiskGuard.IsCircuitOpen(a.id); open {
+				continue
+			}
+		}
+		kaStart := time.Now()
+		kaCtx, cancel := context.WithTimeout(baseCtx, 90*time.Second)
+		res := xianyu.RenewAccountSession(kaCtx, s.Store, s.RiskGuard, a.id, nil)
+		cancel()
+		if res != nil && (!res.Success || res.CookieRotated) {
+			slog.Info("scheduler keepalive session check",
+				"account_id", a.id,
+				"success", res.Success,
+				"cookie_rotated", res.CookieRotated,
+				"method", res.Method,
+				"message", res.Message,
+				"duration_ms", time.Since(kaStart).Milliseconds(),
+			)
+		}
+		if res != nil && (res.SessionExpired || res.RiskBlocked) && !cookieCloudAttempted {
+			cookieCloudAttempted = true
+			s.tryCookieCloudAutoHeal(baseCtx)
+		}
+		if idx < len(accts)-1 {
+			if !sleepJitter(baseCtx, 2*time.Second, 5*time.Second) {
+				return
+			}
+		}
+	}
+}
+
+func (s *Scheduler) resolvePolishHours(ctx context.Context) map[int]bool {
+	hours := make(map[int]bool)
+	if raw, found, _ := s.Store.GetSetting(ctx, "polish_hours", ""); found && strings.TrimSpace(raw) != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if n, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && n >= 0 && n <= 23 {
+				hours[n] = true
+			}
+		}
+		if len(hours) > 0 {
+			return hours
+		}
+	}
+	if raw, found, _ := s.Store.GetSetting(ctx, "polish_hour", ""); found && strings.TrimSpace(raw) != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= 0 && n <= 23 {
+			hours[n] = true
+			return hours
+		}
+	}
+	for _, h := range []int{9, 13, 20} {
+		hours[h] = true
+	}
+	return hours
+}
+
+func sleepJitter(ctx context.Context, minD, maxD time.Duration) bool {
+	if maxD <= minD {
+		maxD = minD + time.Second
+	}
+	d := minD + time.Duration(rand.Int64N(int64(maxD-minD)))
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// RecoverAndFulfillMissedOrders runs seller order sync + incremental chat sync + sweeps
+// unfulfilled non-history paid orders within the last 24h via fulfillSvc.Fulfill when
+// automation_enabled and account.auto_delivery are active.
+func RecoverAndFulfillMissedOrders(
+	ctx context.Context,
+	store *db.Store,
+	connMgr *xianyu.ConnectionManager,
+	guard *xianyu.RiskGuard,
+	fulfillSvc *fulfillment.Service,
+	notifySvc *notify.Service,
+	accountDBID int64,
+) (synced int, fulfilled int, err error) {
+	if store == nil || store.DB == nil {
+		return 0, 0, fmt.Errorf("store is nil")
+	}
+
+	// Decouple MTOP order sync and incremental chat sync timeouts from subsequent Fulfill executions!
+	// Single Handling Rule: wrap and return sErr to caller without logging it twice here.
+	syncCtx, syncCancel := context.WithTimeout(ctx, orderSyncAccountTimeout)
+	fetched, _, autoCandidates, sErr := xianyu.SyncAccountSellerOrders(syncCtx, store, connMgr, guard, accountDBID, false, nil)
+	syncCancel()
+	synced = fetched
+	if sErr != nil {
+		err = fmt.Errorf("sync seller orders for account %d: %w", accountDBID, sErr)
+	}
+
+	if connMgr != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		chatStart := time.Now()
+		chatCtx, chatCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		if _, _, cErr := xianyu.SyncAccountChats(chatCtx, store, connMgr, guard, accountDBID, "incremental"); cErr != nil {
+			slog.Warn("recovery incremental chat sync failed",
+				"account_id", accountDBID,
+				"duration_ms", time.Since(chatStart).Milliseconds(),
+				"error", cErr,
+			)
+		}
+		chatCancel()
+	}
+
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return synced, 0, err
+	}
+
+	checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	autoEnabled, aErr := store.IsAutomationEnabled(checkCtx, false)
+	if aErr != nil {
+		slog.Warn("check automation_enabled during recovery warning", "account_id", accountDBID, "error", aErr)
+	}
+	var autoDelivery bool
+	if qErr := store.Reader().QueryRowContext(checkCtx, `SELECT auto_delivery FROM accounts WHERE id = ?`, accountDBID).Scan(&autoDelivery); qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+		slog.Warn("query account auto_delivery during recovery warning", "account_id", accountDBID, "error", qErr)
+	}
+	checkCancel()
+
+	if !autoEnabled || !autoDelivery || fulfillSvc == nil {
+		return synced, 0, err
+	}
+
+	fulfillBase := context.WithoutCancel(ctx)
+	fulfilledIDs := make(map[int64]bool)
+	for _, ord := range autoCandidates {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			break
+		}
+		if ord == nil || fulfilledIDs[ord.ID] {
+			continue
+		}
+		if xianyu.ShouldTriggerAutoFulfill(ord) {
+			fStart := time.Now()
+			fCtx, fCancel := context.WithTimeout(fulfillBase, fulfillCallTimeout)
+			_, fErr := fulfillSvc.Fulfill(fCtx, ord.ID, fulfillment.FulfillOptions{Actor: "scheduler"})
+			fCancel()
+			if fErr != nil {
+				slog.Warn("recovery auto-fulfill failed",
+					"order_no", ord.OrderNo,
+					"account_id", accountDBID,
+					"error_category", fulfillment.ExtractErrorCategory(fErr),
+					"duration_ms", time.Since(fStart).Milliseconds(),
+					"error", fErr,
+				)
+			} else {
+				fulfilledIDs[ord.ID] = true
+				fulfilled++
+			}
+		}
+	}
+
+	qCtx, qCancel := context.WithTimeout(fulfillBase, 10*time.Second)
+	nowUTC := db.NowUTC()
+	cands, qErr := querySweepCandidates(qCtx, store.Reader(), accountDBID, nowUTC, 30)
+	qCancel()
+	if qErr != nil {
+		slog.Warn("recovery query sweep candidates failed", "account_id", accountDBID, "error", qErr)
+	} else {
+		for _, p := range cands {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				break
+			}
+			if fulfilledIDs[p.orderID] {
+				continue
+			}
+			cat, _ := p.effectiveClassification()
+			if p.fulfillStatus == "failed" && cat == fulfillment.STOCK_INSUFFICIENT && p.productID.Valid {
+				mode := strings.ToLower(strings.TrimSpace(p.deliveryMode))
+				if (mode == "" || mode == "stock") && !hasAvailableStockNow(fulfillBase, store.Reader(), p.productID.Int64, nowUTC) {
+					continue
+				}
+			}
+			if (p.fulfillStatus == "" || p.fulfillStatus == "failed") && cat == fulfillment.RULE_UNBOUND {
+				if !canResolveActiveRuleNow(fulfillBase, store.Reader(), accountDBID, p) &&
+					!(p.productUpdatedAt != "" && p.fulfillUpdatedAt != "" && p.productUpdatedAt > p.fulfillUpdatedAt) {
+					continue
+				}
+			}
+			fStart := time.Now()
+			fCtx, fCancel := context.WithTimeout(fulfillBase, fulfillCallTimeout)
+			_, fErr := fulfillSvc.Fulfill(fCtx, p.orderID, fulfillment.FulfillOptions{Actor: "scheduler"})
+			fCancel()
+			if fErr != nil {
+				slog.Warn("recovery sweep auto-fulfill failed",
+					"order_no", p.orderNo,
+					"account_id", accountDBID,
+					"prev_status", p.fulfillStatus,
+					"error_category", fulfillment.ExtractErrorCategory(fErr),
+					"duration_ms", time.Since(fStart).Milliseconds(),
+					"error", fErr,
+				)
+			} else {
+				fulfilledIDs[p.orderID] = true
+				fulfilled++
+			}
+		}
+	}
+
+	return synced, fulfilled, err
 }

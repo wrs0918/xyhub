@@ -339,7 +339,7 @@ func TestProp_SupplierAndWebhookMultiQtyPartialRetryIdempotency(t *testing.T) {
 				purchaseCalls++
 				idemAttemptCnt[idem]++
 				attempt := idemAttemptCnt[idem]
-				wantFailKey := fmt.Sprintf("xy-ORD-SUP-%d-%d", ci, tc.failIdx)
+				wantFailKey := suppliers.MakeSlotIdempotencyKey(fmt.Sprintf("ORD-SUP-%d", ci), fmt.Sprintf("SKU-SUP-%d", ci), tc.failIdx)
 				if idem == wantFailKey && attempt == 1 {
 					mu.Unlock()
 					w.WriteHeader(http.StatusBadGateway)
@@ -439,7 +439,7 @@ func TestProp_SupplierAndWebhookMultiQtyPartialRetryIdempotency(t *testing.T) {
 			t.Fatalf("case %d after attempt 1 expected %d charged items, got %d", ci, tc.failIdx-1, chargedOrders)
 		}
 		for prev := 1; prev < tc.failIdx; prev++ {
-			k := fmt.Sprintf("xy-%s-%d", orderNo, prev)
+			k := suppliers.MakeSlotIdempotencyKey(orderNo, fmt.Sprintf("SKU-SUP-%d", ci), prev)
 			if idemAttemptCnt[k] != 1 {
 				t.Fatalf("case %d expected 1 call for %s on attempt 1, got %d", ci, k, idemAttemptCnt[k])
 			}
@@ -461,7 +461,7 @@ func TestProp_SupplierAndWebhookMultiQtyPartialRetryIdempotency(t *testing.T) {
 			t.Fatalf("case %d total purchase HTTP calls = %d, want %d", ci, purchaseCalls, tc.qty+1)
 		}
 		for i := 1; i <= tc.qty; i++ {
-			k := fmt.Sprintf("xy-%s-%d", orderNo, i)
+			k := suppliers.MakeSlotIdempotencyKey(orderNo, fmt.Sprintf("SKU-SUP-%d", ci), i)
 			wantAttempts := 1
 			if i == tc.failIdx {
 				wantAttempts = 2
@@ -524,7 +524,7 @@ func TestProp_SupplierAndWebhookMultiQtyPartialRetryIdempotency(t *testing.T) {
 				idem := r.Header.Get("Idempotency-Key")
 				cntAny, _ := whAttempts.LoadOrStore(idem, new(atomic.Int32))
 				attempt := cntAny.(*atomic.Int32).Add(1)
-				if idem == "xy-ORD-WH-4-3" && attempt == 1 {
+				if idem == "xy-ORD-WH-4-SKU-WH-3" && attempt == 1 {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					_, _ = w.Write([]byte(`{"ok":false,"error":"temporary outage"}`))
 					return

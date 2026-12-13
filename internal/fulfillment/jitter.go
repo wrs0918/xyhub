@@ -66,7 +66,9 @@ func ApplyJitter(body, orderNo string, now time.Time, enabled bool) string {
 
 	// Generate a short unique receipt hash so identical SKUs don't look byte-identical.
 	var nonce [4]byte
-	_, _ = rand.Read(nonce[:])
+	if _, err := rand.Read(nonce[:]); err != nil {
+		nonce[0] = byte(now.UnixNano())
+	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%x", orderNo, now.UnixNano(), nonce)))
 	shortHash := strings.ToUpper(hex.EncodeToString(sum[:])[:6])
 
