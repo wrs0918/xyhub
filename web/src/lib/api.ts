@@ -114,8 +114,91 @@ export function getCsrf() {
   return csrfToken
 }
 
+export const DEFAULT_API_TIMEOUT_MS = 30_000
+export const LONG_API_TIMEOUT_MS = 120_000
+
+export class ApiError extends Error {
+  readonly status: number
+  readonly payload: unknown
+
+  constructor(message: string, status: number, payload: unknown = null) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.payload = payload
+  }
+}
+
 export type RequestOptions = Omit<RequestInit, 'body'> & {
   body?: unknown
+  timeoutMs?: number
+}
+
+function buildRequestSignal(
+  externalSignal: AbortSignal | null | undefined,
+  timeoutMs: number
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  if (timeoutMs <= 0) {
+    return { signal: externalSignal ?? undefined, cleanup: () => {} }
+  }
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
+    if (!externalSignal) {
+      return { signal: timeoutSignal, cleanup: () => {} }
+    }
+    if (typeof AbortSignal.any === 'function') {
+      return { signal: AbortSignal.any([externalSignal, timeoutSignal]), cleanup: () => {} }
+    }
+  }
+  const controller = new AbortController()
+  const onExternalAbort = () => controller.abort(externalSignal?.reason)
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason)
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('请求超时', 'TimeoutError'))
+  }, timeoutMs)
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer)
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort)
+      }
+    },
+  }
+}
+
+async function parseResponsePayload(response: Response): Promise<unknown> {
+  if (
+    response.status === 204 ||
+    response.status === 205 ||
+    response.headers.get('content-length') === '0'
+  ) {
+    return undefined
+  }
+  const rawText = await response.text().catch(() => '')
+  if (!rawText.trim()) {
+    return undefined
+  }
+  const contentType = (response.headers.get('content-type') || '').toLowerCase()
+  const looksJson =
+    contentType.includes('application/json') ||
+    contentType.includes('+json') ||
+    rawText.trimStart().startsWith('{') ||
+    rawText.trimStart().startsWith('[')
+  if (looksJson) {
+    try {
+      return JSON.parse(rawText) as unknown
+    } catch {
+      return rawText
+    }
+  }
+  return rawText
 }
 
 function formatErrorPayload(payload: unknown, status: number): string {
@@ -194,18 +277,36 @@ export async function api<T = unknown>(
     })
   }
 
-  const response = await fetch(`/api${path}`, {
-    ...options,
-    method,
-    credentials: 'same-origin',
-    headers,
-    body:
-      options.body === undefined
-        ? undefined
-        : isFormData
-          ? (options.body as FormData)
-          : JSON.stringify(options.body),
-  })
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options
+  const { signal, cleanup } = buildRequestSignal(externalSignal, timeoutMs)
+
+  let response: Response
+  try {
+    response = await fetch(`/api${path}`, {
+      ...fetchOptions,
+      method,
+      credentials: 'same-origin',
+      headers,
+      signal,
+      body:
+        options.body === undefined
+          ? undefined
+          : isFormData
+            ? (options.body as FormData)
+            : JSON.stringify(options.body),
+    })
+  } catch (err) {
+    if (
+      !externalSignal?.aborted &&
+      err instanceof DOMException &&
+      err.name === 'TimeoutError'
+    ) {
+      throw new ApiError('请求超时，请检查网络或稍后重试', 408, null)
+    }
+    throw err
+  } finally {
+    cleanup()
+  }
 
   if (!response.ok) {
     const isPublicPath = path.startsWith('/public/')
@@ -228,12 +329,18 @@ export async function api<T = unknown>(
       path !== '/auth/me'
     ) {
       try {
-        const meRes = await fetch('/api/auth/me', { credentials: 'same-origin' })
+        const meRes = await fetch('/api/auth/me', {
+          credentials: 'same-origin',
+          signal:
+            typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+              ? AbortSignal.timeout(10_000)
+              : undefined,
+        })
         if (meRes.status === 401) {
           window.dispatchEvent(new Event('unauthorized'))
         } else if (meRes.ok) {
-          const meData = (await meRes.json()) as Partial<AuthMeResponse>
-          if (meData.csrf_token && meData.csrf_token !== csrfToken) {
+          const meData = (await parseResponsePayload(meRes)) as Partial<AuthMeResponse> | undefined
+          if (meData && typeof meData === 'object' && meData.csrf_token && meData.csrf_token !== csrfToken) {
             setCsrf(meData.csrf_token)
             return api<T>(path, options, true)
           }
@@ -242,14 +349,11 @@ export async function api<T = unknown>(
         // Fall through to error handling
       }
     }
-    const errPayload = await response.json().catch(() => null)
-    throw new Error(formatErrorPayload(errPayload, response.status))
+    const errPayload = await parseResponsePayload(response).catch(() => null)
+    throw new ApiError(formatErrorPayload(errPayload, response.status), response.status, errPayload)
   }
 
-  if (response.status === 204) {
-    return undefined as T
-  }
-  return response.json() as Promise<T>
+  return (await parseResponsePayload(response)) as T
 }
 
 export interface ChatSyncState {
@@ -452,11 +556,15 @@ export const apiClient = {
   // Persistent Chromium Session Keeper
   getBrowserKeeperStatus: () => api<BrowserKeeperStatus>('/browser-keeper/status'),
   refreshAccountBrowser: (id: number) =>
-    api<BrowserRefreshResponse>(`/accounts/${id}/browser/refresh`, { method: 'POST' }),
+    api<BrowserRefreshResponse>(`/accounts/${id}/browser/refresh`, {
+      method: 'POST',
+      timeoutMs: LONG_API_TIMEOUT_MS,
+    }),
   startBrowserSession: (id: number, body: { url?: string } = {}) =>
     api<BrowserInteractiveState>(`/accounts/${id}/browser/session/start`, {
       method: 'POST',
       body,
+      timeoutMs: LONG_API_TIMEOUT_MS,
     }),
   getBrowserSessionScreenshot: (id: number) =>
     api<BrowserInteractiveState>(`/accounts/${id}/browser/session/screenshot`),
@@ -475,6 +583,7 @@ export const apiClient = {
     api<ItemSyncResponse>(`/accounts/${accountId}/items/sync`, {
       method: 'POST',
       body: { status },
+      timeoutMs: LONG_API_TIMEOUT_MS,
     }),
   shelveItem: (itemId: string, account_id?: number) =>
     api<{ ok: boolean; status: string; message: string }>(
@@ -511,13 +620,21 @@ export const apiClient = {
   uploadMedia: (file: File) => {
     const form = new FormData()
     form.append('file', file)
-    return api<MediaUploadResponse>('/media/upload', { method: 'POST', body: form })
+    return api<MediaUploadResponse>('/media/upload', {
+      method: 'POST',
+      body: form,
+      timeoutMs: LONG_API_TIMEOUT_MS,
+    })
   },
   listCategories: () => api<XianyuCategory[]>('/xianyu/categories'),
   searchAddresses: (keywords: string, account_id?: number) =>
     api<XianyuAddress[]>(`/xianyu/addresses${buildQuery({ keywords, account_id })}`),
   generateAiCopy: (body: { keyword: string; notes?: string; price_cny?: number }) =>
-    api<AiCopyResponse>('/ai/generate', { method: 'POST', body }),
+    api<AiCopyResponse>('/ai/generate', {
+      method: 'POST',
+      body,
+      timeoutMs: LONG_API_TIMEOUT_MS,
+    }),
   searchMarket: (keyword: string, account_id?: number) =>
     api<MarketSearchResponse>(`/market/search${buildQuery({ account_id })}`, {
       method: 'POST',
@@ -534,6 +651,7 @@ export const apiClient = {
     api<ListingPublishResponse>(`/listings/${id}/publish`, {
       method: 'POST',
       body: { dry_run },
+      timeoutMs: LONG_API_TIMEOUT_MS,
     }),
   publishPreset: (
     id: number,
@@ -542,6 +660,7 @@ export const apiClient = {
     api<PresetPublishResponse>(`/listings/${id}/publish`, {
       method: 'POST',
       body,
+      timeoutMs: LONG_API_TIMEOUT_MS,
     }),
 
   // Suppliers, Delivery Products & Card Stock
@@ -898,7 +1017,11 @@ export const apiClient = {
     api<AuditInsightsResult>(`/compliance/audit-insights${buildQuery({ account_id })}`),
 
   runWatchdog: (body: { dry_run?: boolean; product_id?: number } = {}) =>
-    api<WatchdogStatus>('/watchdog/run', { method: 'POST', body }),
+    api<WatchdogStatus>('/watchdog/run', {
+      method: 'POST',
+      body,
+      timeoutMs: LONG_API_TIMEOUT_MS,
+    }),
   getWatchdogStatus: () => api<WatchdogStatus>('/watchdog/status'),
   applyWatchdogStrategy: (body: WatchdogApplyStrategyRequest) =>
     api<WatchdogApplyStrategyResponse>('/watchdog/apply-strategy', { method: 'POST', body }),
