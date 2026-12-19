@@ -93,7 +93,8 @@ func (s *Server) handleProfitAnalytics(w http.ResponseWriter, r *http.Request) {
 			"net_profit_cny":    report.TrueNetProfitCNY,
 			"margin_pct":        report.MarginPct,
 		},
-		"by_channel": byChannel,
-		"by_sku":     bySKU,
+		"by_channel":     byChannel,
+		"by_sku":         bySKU,
+		"by_attribution": report.ByAttribution,
 	})
 }

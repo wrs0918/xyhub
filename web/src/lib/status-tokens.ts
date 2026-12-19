@@ -481,6 +481,15 @@ export function getExposureDiagnosisToneMeta(
 ): StatusMeta {
   const d = (diagnosis || 'healthy').trim().toLowerCase()
   switch (d) {
+    case 'exposure_drop':
+      return {
+        tone: 'danger',
+        label: '曝光腰斩',
+        shortLabel: '曝光腰斩',
+        plainAdvice: '日增曝光/浏览较前3日均值跌落≥50%，请排查屏蔽词或近期改价。',
+        dot: true,
+        pulse: true,
+      }
     case 'hot':
       return {
         tone: 'success',

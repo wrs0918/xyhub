@@ -1556,6 +1556,14 @@ export function ItemsPage() {
                       {formatPrice(quickPriceItem.price_cny)}
                     </span>
                   </div>
+                  {(quickPriceItem.cooldown_days_left ?? 0) > 0 && (
+                    <div className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/12 px-2.5 py-2 text-xs font-medium text-amber-800 dark:text-amber-200">
+                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        距上次核心修改不足 7 天（冷却剩余 {quickPriceItem.cooldown_days_left} 天），频繁改价可能触发闲鱼复审降权；仅建议在亏本保底等紧急情况调整。
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">

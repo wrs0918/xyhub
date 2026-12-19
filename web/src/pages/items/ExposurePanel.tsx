@@ -71,7 +71,7 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
   const qc = useQueryClient()
   const { isLocked, runLocked } = useActionLock()
   const [diagFilter, setDiagFilter] = React.useState<
-    'all' | 'hot' | 'low_conversion' | 'zombie'
+    'all' | 'exposure_drop' | 'hot' | 'low_conversion' | 'zombie'
   >('all')
   const [unpolishedOnly, setUnpolishedOnly] = React.useState(false)
   const [selectedHours, setSelectedHours] = React.useState<number[]>(RECOMMENDED_HOURS)
@@ -223,9 +223,10 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
   }, [items, diagFilter, unpolishedOnly])
 
   const counts = React.useMemo(() => {
-    const c = { all: items.length, hot: 0, low_conversion: 0, zombie: 0 }
+    const c = { all: items.length, exposure_drop: 0, hot: 0, low_conversion: 0, zombie: 0 }
     for (const item of items) {
-      if (item.diagnosis === 'hot') c.hot += 1
+      if (item.diagnosis === 'exposure_drop') c.exposure_drop += 1
+      else if (item.diagnosis === 'hot') c.hot += 1
       else if (item.diagnosis === 'low_conversion') c.low_conversion += 1
       else if (item.diagnosis === 'zombie') c.zombie += 1
     }
@@ -349,7 +350,21 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <span className="text-xs text-muted-foreground tabular-nums mr-1">
             今日已擦 <strong className="font-medium text-foreground">{polishedToday}</strong> / {totalOnline}
+            {summary?.polish_daily_cap ? `（上限 ${summary.polish_daily_cap}/日）` : ''}
           </span>
+          {counts.exposure_drop > 0 && (
+            <Button
+              type="button"
+              variant={diagFilter === 'exposure_drop' ? 'destructive' : 'outline'}
+              size="sm"
+              className="h-8 px-2.5 text-xs"
+              onClick={() =>
+                setDiagFilter(diagFilter === 'exposure_drop' ? 'all' : 'exposure_drop')
+              }
+            >
+              曝光腰斩 ({counts.exposure_drop})
+            </Button>
+          )}
           {unpolishedCount > 0 && (
             <Button
               type="button"
@@ -395,6 +410,19 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
           </Button>
         </div>
       </div>
+
+      {/* Risk-Pause Disclosure Banner */}
+      {summary?.polish_risk_paused && (
+        <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-rose-600 dark:text-rose-400" />
+          <div className="space-y-0.5 leading-relaxed">
+            <div className="font-semibold">自动擦亮已触发风控自停保护（仅停擦亮，不影响同步与自动发货）</div>
+            <div className="opacity-90">
+              {summary.polish_risk_reason || '检测到风控/滑块或连续失败信号，已自动暂停 24 小时。'}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 4 Harmonious Metric Filter Cards */}
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 min-w-0">
@@ -472,6 +500,12 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
                       <span className="tabular-nums">
                         {accName ? `${accName} · ` : ''}在售 {item.days_online} 天 · 浏览{' '}
                         {item.view_count} · 想要 {item.want_count}
+                        {(item.delta_exposure_today ?? 0) > 0 || (item.delta_view_today ?? 0) > 0
+                          ? ` · 今日+${item.delta_exposure_today ?? 0}曝/+${item.delta_view_today ?? 0}览`
+                          : ''}
+                        {(item.consult_count_7d ?? 0) > 0 || (item.order_count_7d ?? 0) > 0
+                          ? ` · 7日${item.consult_count_7d ?? 0}咨/${item.order_count_7d ?? 0}单`
+                          : ''}
                       </span>
                     </div>
                   </div>
@@ -481,9 +515,13 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
                       tone={diag.tone}
                       label={diag.shortLabel || diag.label}
                       dot={diag.dot}
+                      pulse={diag.pulse}
                     />
                     {item.oos_protected && (
                       <StatusBadge tone="warning" label="缺货改价保护中" dot />
+                    )}
+                    {(item.cooldown_days_left ?? 0) > 0 && (
+                      <StatusBadge tone="neutral" label={`改价冷却 ${item.cooldown_days_left}天`} />
                     )}
                   </div>
 
@@ -577,22 +615,29 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
                         {formatPrice(item.price_cny)}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
-                        <div className="flex items-center justify-end gap-2.5 text-xs">
-                          <span
-                            className="inline-flex items-center gap-1 text-muted-foreground"
-                            title="浏览人数"
-                          >
-                            <Eye className="size-3.5" /> {item.view_count}
-                          </span>
-                          <span
-                            className="inline-flex items-center gap-1 text-muted-foreground"
-                            title="想要人数"
-                          >
-                            <Heart className="size-3.5" /> {item.want_count}
-                          </span>
-                          <span className="font-medium text-foreground">
-                            {formatPercent(item.want_rate, 1)}
-                          </span>
+                        <div className="space-y-1 text-right">
+                          <div className="flex items-center justify-end gap-2.5 text-xs">
+                            <span
+                              className="inline-flex items-center gap-1 text-muted-foreground"
+                              title="浏览人数"
+                            >
+                              <Eye className="size-3.5" /> {item.view_count}
+                            </span>
+                            <span
+                              className="inline-flex items-center gap-1 text-muted-foreground"
+                              title="想要人数"
+                            >
+                              <Heart className="size-3.5" /> {item.want_count}
+                            </span>
+                            <span className="font-medium text-foreground">
+                              {formatPercent(item.want_rate, 1)}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-muted-foreground tabular-nums">
+                            今日+{item.delta_exposure_today ?? 0}曝/+
+                            {item.delta_view_today ?? 0}览 · 7日{item.consult_count_7d ?? 0}咨/
+                            {item.order_count_7d ?? 0}单
+                          </div>
                         </div>
                       </TableCell>
                       <TableCell>
@@ -601,6 +646,7 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
                             tone={diag.tone}
                             label={diag.shortLabel}
                             dot={diag.dot}
+                            pulse={diag.pulse}
                             title={diag.label}
                           />
                           {item.oos_protected && (
@@ -608,6 +654,13 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
                               tone="warning"
                               label="缺货保护中"
                               dot
+                              className="text-[11px]"
+                            />
+                          )}
+                          {(item.cooldown_days_left ?? 0) > 0 && (
+                            <StatusBadge
+                              tone="neutral"
+                              label={`冷却 ${item.cooldown_days_left}天`}
                               className="text-[11px]"
                             />
                           )}

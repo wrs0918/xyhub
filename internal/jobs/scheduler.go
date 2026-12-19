@@ -927,6 +927,36 @@ func (s *Scheduler) syncItemsTick(ctx context.Context) {
 				"duration_ms", time.Since(itemStart).Milliseconds(),
 				"error", err,
 			)
+		} else {
+			todayCST := db.NowUTC().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
+			drops := xianyu.DetectExposureDrops(acctCtx, s.Store, a.id, todayCST)
+			if len(drops) > 0 {
+				var newlyAlerted []xianyu.ExposureDropAlert
+				for _, d := range drops {
+					dedupKey := fmt.Sprintf("exposure_drop_alerted_%s_%s", todayCST, d.ItemID)
+					if _, found, _ := s.Store.GetSetting(acctCtx, dedupKey, ""); !found {
+						_ = s.Store.SetSetting(acctCtx, dedupKey, "1")
+						newlyAlerted = append(newlyAlerted, d)
+					}
+				}
+				if len(newlyAlerted) > 0 && s.NotifySvc != nil {
+					var sb strings.Builder
+					sb.WriteString(fmt.Sprintf("**曝光腰斩告警（账号 #%d，%d 件）**\n", a.id, len(newlyAlerted)))
+					for _, d := range newlyAlerted {
+						metricName := "曝光"
+						if d.Degraded {
+							metricName = "浏览（降级口径）"
+						}
+						sb.WriteString(fmt.Sprintf("- `%s` %s：%s今日 **%d** vs 前3日均 %.1f（**-%.1f%%**）\n", d.ItemID, d.Title, metricName, d.TodayVal, d.Prev3dAvg, d.DropPct))
+					}
+					nCtx, nCancel := context.WithTimeout(context.WithoutCancel(baseCtx), 15*time.Second)
+					s.NotifySvc.Send(nCtx, "account_risk", "闲鱼商品曝光腰斩告警", sb.String(), false)
+					nCancel()
+				}
+				if len(drops) >= 3 && !s.isPolishRiskPaused(acctCtx, a.id, db.NowUTC()) {
+					s.pausePolishForRisk(acctCtx, a.id, db.NowUTC(), fmt.Sprintf("当日 %d 件商品同时曝光腰斩 >=50%%", len(drops)))
+				}
+			}
 		}
 		cancel()
 	}

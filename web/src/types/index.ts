@@ -56,6 +56,8 @@ export interface DashboardData {
 
 export interface AppSettings {
   automation_enabled: boolean
+  growth_autopilot_enabled?: boolean
+  polish_daily_cap?: number
   message_jitter_enabled?: boolean
   fx_rate_usd_cny?: number
   watchdog_interval_sec?: number
@@ -93,6 +95,8 @@ export interface AppSettings {
 
 export interface SettingsPatchPayload {
   automation_enabled?: boolean
+  growth_autopilot_enabled?: boolean
+  polish_daily_cap?: number
   message_jitter_enabled?: boolean
   fx_rate_usd_cny?: number
   watchdog_interval_sec?: number
@@ -293,7 +297,19 @@ export interface PublicReloginInfo {
   message?: string
 }
 
-export type ExposureDiagnosis = 'hot' | 'low_conversion' | 'zombie' | 'healthy' | string
+export type ExposureDiagnosis =
+  | 'exposure_drop'
+  | 'hot'
+  | 'low_conversion'
+  | 'zombie'
+  | 'healthy'
+  | string
+
+export interface HourlyHeatBucket {
+  hour: number
+  consults: number
+  orders: number
+}
 
 export interface ExposureSummary {
   total_online: number
@@ -305,7 +321,11 @@ export interface ExposureSummary {
   zombie_count: number
   hot_count: number
   low_conv_count: number
+  exposure_drop_count?: number
   polish_hours?: string
+  polish_daily_cap?: number
+  polish_risk_paused?: boolean
+  polish_risk_reason?: string
 }
 
 export interface ExposureItemInsight {
@@ -316,9 +336,18 @@ export interface ExposureItemInsight {
   exposure_count?: number
   view_count: number
   want_count: number
+  delta_exposure_today?: number
+  delta_view_today?: number
+  consult_count_7d?: number
+  order_count_7d?: number
+  refund_count_7d?: number
+  exposure_drop?: boolean
+  exposure_drop_pct?: number
   want_rate: number
   days_online: number
   polished_at?: string | null
+  last_core_edit_at?: string | null
+  cooldown_days_left?: number
   can_polish_now: boolean
   diagnosis: ExposureDiagnosis
   suggestion: string
@@ -384,6 +413,8 @@ export interface ExposureInsightsResponse {
   summary: ExposureSummary
   items: ExposureItemInsight[]
   playbooks: ExposurePlaybook[]
+  hourly_heatmap?: HourlyHeatBucket[]
+  recommended_polish_hours?: number[]
 }
 
 export interface PolishBatchResultItem {
@@ -474,6 +505,8 @@ export interface XianyuItem {
   view_count?: number
   exposure_count?: number
   polished_at?: string | null
+  last_core_edit_at?: string | null
+  cooldown_days_left?: number
   synced_at?: string | null
 }
 

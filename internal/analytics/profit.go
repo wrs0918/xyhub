@@ -2,9 +2,11 @@ package analytics
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/db"
@@ -36,23 +38,36 @@ type ChannelProfitDetail struct {
 	TrueNetProfitCNY float64 `json:"true_net_profit_cny"`
 }
 
-// ProfitReport is the full risk-adjusted profit analysis across channels and SKUs.
+// AttributionProfitDetail tracks orders, revenue, net profit, spend, CAC, and ROI per attribution source.
+type AttributionProfitDetail struct {
+	AttributionSource string   `json:"attribution_source"`
+	OrderCount        int      `json:"order_count"`
+	RefundCount       int      `json:"refund_count"`
+	GrossRevenueCNY   float64  `json:"gross_revenue_cny"`
+	TrueNetProfitCNY  float64  `json:"true_net_profit_cny"`
+	SpendCNY          float64  `json:"spend_cny"`
+	CACCNY            *float64 `json:"cac_cny,omitempty"`
+	ROI               *float64 `json:"roi,omitempty"`
+}
+
+// ProfitReport is the full risk-adjusted profit analysis across channels, SKUs, and attribution sources.
 type ProfitReport struct {
-	Range            string                `json:"range"`
-	Days             int                   `json:"days"`
-	FXRate           float64               `json:"fx_rate"`
-	OrderCount       int                   `json:"order_count"`
-	RefundCount      int                   `json:"refund_count"`
-	GrossRevenueCNY  float64               `json:"gross_revenue_cny"`
-	UpstreamCostCNY  float64               `json:"upstream_cost_cny"`
-	ChannelFeeCNY    float64               `json:"channel_fee_cny"`
-	RiskReserveCNY   float64               `json:"risk_reserve_cny"`
-	RefundLossCNY    float64               `json:"refund_loss_cny"`
-	RefundRatePct    float64               `json:"refund_rate_pct"`
-	TrueNetProfitCNY float64               `json:"true_net_profit_cny"`
-	MarginPct        float64               `json:"margin_pct"`
-	ByChannel        []ChannelProfitDetail `json:"by_channel"`
-	BySKU            []SKUProfitBreakdown  `json:"by_sku"`
+	Range            string                    `json:"range"`
+	Days             int                       `json:"days"`
+	FXRate           float64                   `json:"fx_rate"`
+	OrderCount       int                       `json:"order_count"`
+	RefundCount      int                       `json:"refund_count"`
+	GrossRevenueCNY  float64                   `json:"gross_revenue_cny"`
+	UpstreamCostCNY  float64                   `json:"upstream_cost_cny"`
+	ChannelFeeCNY    float64                   `json:"channel_fee_cny"`
+	RiskReserveCNY   float64                   `json:"risk_reserve_cny"`
+	RefundLossCNY    float64                   `json:"refund_loss_cny"`
+	RefundRatePct    float64                   `json:"refund_rate_pct"`
+	TrueNetProfitCNY float64                   `json:"true_net_profit_cny"`
+	MarginPct        float64                   `json:"margin_pct"`
+	ByChannel        []ChannelProfitDetail     `json:"by_channel"`
+	BySKU            []SKUProfitBreakdown      `json:"by_sku"`
+	ByAttribution    []AttributionProfitDetail `json:"by_attribution"`
 }
 
 // ToSummary converts ProfitReport to the shared types.ProfitSummary DTO.
@@ -89,11 +104,72 @@ func rangeLabel(days int) string {
 	}
 }
 
-// ComputeProfit executes a single aggregated SQL query across orders, fulfillments,
-// and products to compute Gross Revenue, Upstream Cost, Channel Fees (Xianyu 0.6%
-// capped at ¥60/order, GGSel 12%, SellAuth 0%, Redeem 0.6%), Risk Reserve (15%
-// account / 5% code), Refund Loss, Refund Rate, and True Risk-Adjusted Net Profit
-// grouped by Channel and by SKU.
+type channelFeeRule struct {
+	rate float64
+	cap  float64 // 0 means uncapped
+}
+
+func loadChannelFeeRules(ctx context.Context, rdb *sql.DB) map[string]channelFeeRule {
+	out := map[string]channelFeeRule{}
+	rows, err := rdb.QueryContext(ctx, `SELECT LOWER(TRIM(code)), LOWER(TRIM(kind)), fee_rate, fee_cap_cny FROM channel_configs`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var code, kind string
+		var rate float64
+		var capVal sql.NullFloat64
+		if rows.Scan(&code, &kind, &rate, &capVal) == nil && rate >= 0 {
+			r := channelFeeRule{rate: rate}
+			if capVal.Valid && capVal.Float64 > 0 {
+				r.cap = capVal.Float64
+			}
+			if code != "" {
+				out[code] = r
+			}
+			if kind != "" {
+				if _, exists := out[kind]; !exists {
+					out[kind] = r
+				}
+			}
+		}
+	}
+	return out
+}
+
+func computeOrderChannelFee(channelKey string, amount float64, rules map[string]channelFeeRule) float64 {
+	if amount <= 0 {
+		return 0
+	}
+	if r, ok := rules[channelKey]; ok {
+		fee := amount * r.rate
+		if r.cap > 0 && fee > r.cap {
+			return r.cap
+		}
+		return fee
+	}
+	switch channelKey {
+	case "xianyu":
+		return math.Min(amount*0.006, 60.0)
+	case "ggsel", "digiseller":
+		return amount * 0.12
+	case "sellauth":
+		return 0.0
+	case "redeem":
+		return amount * 0.006
+	case "telegram_stars", "tg_stars":
+		// Approximate platform/conversion haircut (~$0.013/star vs ~$0.02 purchase price)
+		return amount * 0.35
+	default:
+		return 0.0
+	}
+}
+
+// ComputeProfit computes Gross Revenue, Upstream Cost, Dynamic Channel Fees (from channel_configs
+// with safe fallbacks: Xianyu 0.6% capped at ¥60/order, GGSel 12%, SellAuth 0%, Redeem 0.6%,
+// Telegram Stars 35%), Risk Reserve (15% first_login / 5% otherwise), Refund Loss, Refund Rate,
+// True Risk-Adjusted Net Profit, and per-attribution CAC/ROI.
 func ComputeProfit(ctx context.Context, store *db.Store, days int, fxRate float64) (*ProfitReport, error) {
 	if store == nil || store.DB == nil {
 		return nil, fmt.Errorf("store is nil")
@@ -101,11 +177,14 @@ func ComputeProfit(ctx context.Context, store *db.Store, days int, fxRate float6
 	if fxRate <= 0 {
 		fxRate = 7.1
 	}
+	_ = db.EnsureAutopilotMigrations(ctx, store.DB)
 
+	feeRules := loadChannelFeeRules(ctx, store.Reader())
 	args := []any{fxRate}
 	timeFilter := ""
+	cutoff := ""
 	if days > 0 {
-		cutoff := db.FormatUTCTime(time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour))
+		cutoff = db.FormatUTCTime(time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour))
 		timeFilter = "AND COALESCE(o.paid_at, o.order_created_at, o.created_at) >= ?"
 		args = append(args, cutoff)
 	}
@@ -115,49 +194,24 @@ SELECT
 	LOWER(COALESCE(NULLIF(TRIM(o.channel), ''), 'xianyu')) AS channel_key,
 	COALESCE(NULLIF(TRIM(p.sku_code), ''), 'UNBOUND') AS sku_code,
 	COALESCE(NULLIF(TRIM(p.name), ''), NULLIF(TRIM(o.item_title), ''), '未绑定商品') AS product_name,
-	COUNT(o.id) AS order_count,
-	SUM(CASE WHEN LOWER(o.status) IN ('refunded', '已退款') THEN 1 ELSE 0 END) AS refund_count,
-	COALESCE(SUM(o.amount), 0.0) AS gross_revenue_cny,
-	COALESCE(SUM(
-		CASE
-			WHEN f.cost_cny IS NOT NULL AND f.cost_cny > 0 THEN f.cost_cny
-			WHEN p.upstream_cost_cny IS NOT NULL AND p.upstream_cost_cny > 0 THEN p.upstream_cost_cny * MAX(COALESCE(o.quantity, 1), 1)
-			WHEN p.supplier_params_json IS NOT NULL AND json_valid(p.supplier_params_json) AND CAST(COALESCE(json_extract(p.supplier_params_json, '$.cost_cny'), 0) AS REAL) > 0
-				THEN CAST(json_extract(p.supplier_params_json, '$.cost_cny') AS REAL) * MAX(COALESCE(o.quantity, 1), 1)
-			WHEN p.supplier_params_json IS NOT NULL AND json_valid(p.supplier_params_json) AND CAST(COALESCE(json_extract(p.supplier_params_json, '$.cost_usd'), 0) AS REAL) > 0
-				THEN CAST(json_extract(p.supplier_params_json, '$.cost_usd') AS REAL) * ? * MAX(COALESCE(o.quantity, 1), 1)
-			ELSE 0.0
-		END
-	), 0.0) AS upstream_cost_cny,
-	COALESCE(SUM(
-		CASE
-			WHEN LOWER(o.status) IN ('refunded', '已退款') THEN 0.0
-			WHEN LOWER(COALESCE(NULLIF(TRIM(o.channel), ''), 'xianyu')) = 'xianyu' THEN MIN(o.amount * 0.006, 60.0)
-			WHEN LOWER(COALESCE(NULLIF(TRIM(o.channel), ''), 'xianyu')) IN ('ggsel', 'digiseller') THEN o.amount * 0.12
-			WHEN LOWER(COALESCE(NULLIF(TRIM(o.channel), ''), 'xianyu')) = 'sellauth' THEN 0.0
-			WHEN LOWER(COALESCE(NULLIF(TRIM(o.channel), ''), 'xianyu')) = 'redeem' THEN o.amount * 0.006
-			ELSE 0.0
-		END
-	), 0.0) AS channel_fee_cny,
-	COALESCE(SUM(
-		CASE
-			WHEN LOWER(o.status) IN ('refunded', '已退款') THEN 0.0
-			WHEN LOWER(COALESCE(p.warranty_type, 'first_login')) = 'first_login' THEN o.amount * 0.15
-			ELSE o.amount * 0.05
-		END
-	), 0.0) AS risk_reserve_cny,
-	COALESCE(SUM(
-		CASE
-			WHEN LOWER(o.status) IN ('refunded', '已退款') THEN o.amount
-			ELSE 0.0
-		END
-	), 0.0) AS refund_loss_cny
+	COALESCE(NULLIF(TRIM(o.attribution_source), ''), 'organic') AS attr_source,
+	LOWER(COALESCE(o.status, '')) AS order_status,
+	o.amount AS order_amount,
+	CASE
+		WHEN f.cost_cny IS NOT NULL AND f.cost_cny > 0 THEN f.cost_cny
+		WHEN p.upstream_cost_cny IS NOT NULL AND p.upstream_cost_cny > 0 THEN p.upstream_cost_cny * MAX(COALESCE(o.quantity, 1), 1)
+		WHEN p.supplier_params_json IS NOT NULL AND json_valid(p.supplier_params_json) AND CAST(COALESCE(json_extract(p.supplier_params_json, '$.cost_cny'), 0) AS REAL) > 0
+			THEN CAST(json_extract(p.supplier_params_json, '$.cost_cny') AS REAL) * MAX(COALESCE(o.quantity, 1), 1)
+		WHEN p.supplier_params_json IS NOT NULL AND json_valid(p.supplier_params_json) AND CAST(COALESCE(json_extract(p.supplier_params_json, '$.cost_usd'), 0) AS REAL) > 0
+			THEN CAST(json_extract(p.supplier_params_json, '$.cost_usd') AS REAL) * ? * MAX(COALESCE(o.quantity, 1), 1)
+		ELSE 0.0
+	END AS upstream_cost_cny,
+	LOWER(COALESCE(p.warranty_type, 'first_login')) AS warranty_type
 FROM orders o
 LEFT JOIN fulfillments f ON f.order_id = o.id
 LEFT JOIN products p ON p.id = o.product_id
 WHERE LOWER(o.status) NOT IN ('unpaid', 'pending_pay', 'pending_payment', '待付款', 'closed', '已关闭', '交易关闭', 'cancelled', 'canceled', 'unknown')
   %s
-GROUP BY channel_key, sku_code, product_name
 `, timeFilter)
 
 	rows, err := store.Reader().QueryContext(ctx, query, args...)
@@ -167,43 +221,60 @@ GROUP BY channel_key, sku_code, product_name
 	defer rows.Close()
 
 	report := &ProfitReport{
-		Range:     rangeLabel(days),
-		Days:      days,
-		FXRate:    fxRate,
-		ByChannel: []ChannelProfitDetail{},
-		BySKU:     []SKUProfitBreakdown{},
+		Range:         rangeLabel(days),
+		Days:          days,
+		FXRate:        fxRate,
+		ByChannel:     []ChannelProfitDetail{},
+		BySKU:         []SKUProfitBreakdown{},
+		ByAttribution: []AttributionProfitDetail{},
 	}
 
 	channelMap := map[string]*ChannelProfitDetail{}
 	skuMap := map[string]*SKUProfitBreakdown{}
+	attrMap := map[string]*AttributionProfitDetail{}
 
 	for rows.Next() {
 		var (
 			channelKey   string
 			skuCode      string
 			productName  string
-			orderCount   int
-			refundCount  int
+			attrSource   string
+			orderStatus  string
 			grossRev     float64
 			upstreamCost float64
-			channelFee   float64
-			riskReserve  float64
-			refundLoss   float64
+			warrantyType string
 		)
 		if err := rows.Scan(
 			&channelKey,
 			&skuCode,
 			&productName,
-			&orderCount,
-			&refundCount,
+			&attrSource,
+			&orderStatus,
 			&grossRev,
 			&upstreamCost,
-			&channelFee,
-			&riskReserve,
-			&refundLoss,
+			&warrantyType,
 		); err != nil {
 			return nil, fmt.Errorf("scan profit row: %w", err)
 		}
+
+		isRefunded := orderStatus == "refunded" || orderStatus == "已退款"
+		orderCount := 1
+		refundCount := 0
+		channelFee := 0.0
+		riskReserve := 0.0
+		refundLoss := 0.0
+		if isRefunded {
+			refundCount = 1
+			refundLoss = grossRev
+		} else {
+			channelFee = computeOrderChannelFee(channelKey, grossRev, feeRules)
+			if warrantyType == "first_login" {
+				riskReserve = grossRev * 0.15
+			} else {
+				riskReserve = grossRev * 0.05
+			}
+		}
+		netDelta := grossRev - upstreamCost - channelFee - riskReserve - refundLoss
 
 		// Accumulate grand totals
 		report.OrderCount += orderCount
@@ -252,9 +323,53 @@ GROUP BY channel_key, sku_code, product_name
 		sku.ChannelFeeCNY += channelFee
 		sku.RiskReserveCNY += riskReserve
 		sku.RefundLossCNY += refundLoss
+
+		// Accumulate attribution bucket
+		attrKey := strings.TrimSpace(attrSource)
+		if attrKey == "" {
+			attrKey = "organic"
+		}
+		ad, ok := attrMap[attrKey]
+		if !ok {
+			ad = &AttributionProfitDetail{AttributionSource: attrKey}
+			attrMap[attrKey] = ad
+		}
+		ad.OrderCount += orderCount
+		ad.RefundCount += refundCount
+		ad.GrossRevenueCNY += grossRev
+		ad.TrueNetProfitCNY += netDelta
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate profit rows: %w", err)
+	}
+
+	// Merge channel_spend_logs into ByAttribution for CAC and ROI calculation.
+	spendArgs := []any{}
+	spendFilter := ""
+	if cutoff != "" {
+		spendFilter = "WHERE spent_at >= ?"
+		spendArgs = append(spendArgs, cutoff)
+	}
+	if sRows, sErr := store.Reader().QueryContext(ctx, `
+		SELECT COALESCE(NULLIF(TRIM(attribution_source), ''), 'organic'),
+		       COALESCE(SUM(CASE WHEN amount_cny > 0 THEN amount_cny ELSE amount_usd * ? END), 0.0)
+		FROM channel_spend_logs
+		`+spendFilter+`
+		GROUP BY COALESCE(NULLIF(TRIM(attribution_source), ''), 'organic')
+	`, append([]any{fxRate}, spendArgs...)...); sErr == nil {
+		for sRows.Next() {
+			var src string
+			var spend float64
+			if sRows.Scan(&src, &spend) == nil {
+				ad, ok := attrMap[src]
+				if !ok {
+					ad = &AttributionProfitDetail{AttributionSource: src}
+					attrMap[src] = ad
+				}
+				ad.SpendCNY += spend
+			}
+		}
+		_ = sRows.Close()
 	}
 
 	// Finalize grand totals
@@ -310,6 +425,25 @@ GROUP BY channel_key, sku_code, product_name
 	}
 	sort.Slice(report.BySKU, func(i, j int) bool {
 		return report.BySKU[i].SKUCode < report.BySKU[j].SKUCode
+	})
+
+	// Finalize attribution ROI rows
+	for _, ad := range attrMap {
+		ad.GrossRevenueCNY = round2(ad.GrossRevenueCNY)
+		ad.TrueNetProfitCNY = round2(ad.TrueNetProfitCNY)
+		ad.SpendCNY = round2(ad.SpendCNY)
+		if ad.SpendCNY > 0 {
+			roi := round2(ad.TrueNetProfitCNY / ad.SpendCNY)
+			ad.ROI = &roi
+			if ad.OrderCount > 0 {
+				cac := round2(ad.SpendCNY / float64(ad.OrderCount))
+				ad.CACCNY = &cac
+			}
+		}
+		report.ByAttribution = append(report.ByAttribution, *ad)
+	}
+	sort.Slice(report.ByAttribution, func(i, j int) bool {
+		return report.ByAttribution[i].AttributionSource < report.ByAttribution[j].AttributionSource
 	})
 
 	return report, nil
