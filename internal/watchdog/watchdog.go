@@ -53,21 +53,27 @@ type ProductProbeResult struct {
 	RelistedCount       int      `json:"relisted_count,omitempty"`
 	PriceProtectedCount int      `json:"price_protected_count"`
 	PriceRestoredCount  int      `json:"price_restored_count"`
-	PriceFollowedCount  int      `json:"price_followed_count,omitempty"`
-	FollowPriceCNY      *float64 `json:"follow_price_cny,omitempty"`
-	FollowRatio         float64  `json:"follow_ratio,omitempty"`
+	PriceFollowedCount   int      `json:"price_followed_count,omitempty"`
+	FollowPriceCNY       *float64 `json:"follow_price_cny,omitempty"`
+	FollowRatio          float64  `json:"follow_ratio,omitempty"`
+	Debounced            bool     `json:"debounced,omitempty"`
+	CooldownSkippedCount int      `json:"cooldown_skipped_count,omitempty"`
+	RefundRate7d         *float64 `json:"refund_rate_7d,omitempty"`
+	RefundOrders7d       int      `json:"refund_orders_7d,omitempty"`
 }
 
 // RunReport summarizes a single watchdog sweep.
 type RunReport struct {
-	Checked        int                  `json:"checked"`
-	Alerted        int                  `json:"alerted"`
-	Downshelved    int                  `json:"downshelved"`
-	Relisted       int                  `json:"relisted,omitempty"`
-	PriceProtected int                  `json:"price_protected"`
-	PriceRestored  int                  `json:"price_restored"`
-	PriceFollowed  int                  `json:"price_followed,omitempty"`
-	Results        []ProductProbeResult `json:"results"`
+	Checked         int                  `json:"checked"`
+	Alerted         int                  `json:"alerted"`
+	Downshelved     int                  `json:"downshelved"`
+	Relisted        int                  `json:"relisted,omitempty"`
+	PriceProtected  int                  `json:"price_protected"`
+	PriceRestored   int                  `json:"price_restored"`
+	PriceFollowed   int                  `json:"price_followed,omitempty"`
+	CostDropBlocked int                  `json:"cost_drop_blocked,omitempty"`
+	RefundBroken    int                  `json:"refund_broken,omitempty"`
+	Results         []ProductProbeResult `json:"results"`
 }
 
 // Watchdog probes active supplier-mode products and optionally triggers auto-downshelf, auto-reshelf, price-hike protection, restock restore & alerts.
@@ -109,6 +115,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 		return nil, fmt.Errorf("watchdog store is nil")
 	}
 	_ = db.EnsurePhase2Migrations(ctx, w.Store.DB)
+	_ = db.EnsureAutopilotMigrations(ctx, w.Store.DB)
 
 	globalStrategy := ""
 	if raw, found, _ := w.Store.GetSetting(ctx, "watchdog_oos_strategy", ""); found {
@@ -126,12 +133,31 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			followMaxRatio = f
 		}
 	}
+	oosConfirmCount := 2
+	if raw, found, _ := w.Store.GetSetting(ctx, "watchdog_oos_confirm_count", ""); found {
+		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 1 && n <= 5 {
+			oosConfirmCount = n
+		}
+	}
+	cooldownDays := 7
+	if raw, found, _ := w.Store.GetSetting(ctx, "core_edit_cooldown_days", ""); found {
+		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 0 && n <= 30 {
+			cooldownDays = n
+		}
+	}
+	refundMinOrders := 3
+	if raw, found, _ := w.Store.GetSetting(ctx, "refund_breaker_min_orders", ""); found {
+		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 1 && n <= 100 {
+			refundMinOrders = n
+		}
+	}
 
 	rows, err := w.Store.Reader().QueryContext(ctx, `
 		SELECT id, sku_code, name, default_price_cny, supplier_id, upstream_sku,
 		       margin_guard, min_profit_cny, max_cost_cny, auto_downshelf_on_oos,
 		       COALESCE(oos_strategy, ''), COALESCE(oos_hike_price_cny, 0),
-		       price_ref_cost_cny
+		       price_ref_cost_cny, COALESCE(oos_streak, 0),
+		       COALESCE(cost_drop_guard_pct, 40), COALESCE(refund_breaker_rate, 0.20)
 		FROM products
 		WHERE active = 1
 		  AND LOWER(delivery_mode) = 'supplier'
@@ -147,15 +173,16 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 	var products []db.Product
 	for rows.Next() {
 		var (
-			p           db.Product
-			supplierID  sql.NullInt64
-			maxCost     sql.NullFloat64
-			priceRef    sql.NullFloat64
+			p          db.Product
+			supplierID sql.NullInt64
+			maxCost    sql.NullFloat64
+			priceRef   sql.NullFloat64
 		)
 		if err := rows.Scan(
 			&p.ID, &p.SKUCode, &p.Name, &p.DefaultPriceCNY, &supplierID, &p.UpstreamSKU,
 			&p.MarginGuard, &p.MinProfitCNY, &maxCost, &p.AutoDownshelfOnOOS,
-			&p.OOSStrategy, &p.OOSHikePriceCNY, &priceRef,
+			&p.OOSStrategy, &p.OOSHikePriceCNY, &priceRef, &p.OOSStreak,
+			&p.CostDropGuardPct, &p.RefundBreakerRate,
 		); err != nil {
 			return nil, fmt.Errorf("scan product: %w", err)
 		}
@@ -272,6 +299,14 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 					stockDesc = fmt.Sprintf("%d", *up.Stock)
 				}
 				probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游断货 (stock=%s)", prod.Name, prod.SKUCode, stockDesc)
+			case up.PriceCNY != nil && *up.PriceCNY > 0 && prod.PriceRefCostCNY != nil && *prod.PriceRefCostCNY > 0 && prod.CostDropGuardPct > 0 &&
+				((*prod.PriceRefCostCNY-*up.PriceCNY)/(*prod.PriceRefCostCNY))*100.0 > prod.CostDropGuardPct+1e-9:
+				dropPct := ((*prod.PriceRefCostCNY - *up.PriceCNY) / (*prod.PriceRefCostCNY)) * 100.0
+				probe.OK = false
+				probe.AlertReason = "cost_drop_anomaly"
+				probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游成本异常暴跌 %.1f%%（基准 ¥%.2f → ¥%.2f，阈值 %.0f%%），疑似错价或黑卡批次已拦截",
+					prod.Name, prod.SKUCode, dropPct, *prod.PriceRefCostCNY, *up.PriceCNY, prod.CostDropGuardPct)
+				report.CostDropBlocked++
 			case up.PriceCNY != nil && prod.MaxCostCNY != nil && *up.PriceCNY > *prod.MaxCostCNY+1e-9:
 				probe.OK = false
 				probe.AlertReason = "max_cost_breached"
@@ -286,6 +321,11 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			}
 		}
 
+		// Reset OOS streak whenever upstream probe is healthy.
+		if probe.OK && prod.OOSStreak > 0 {
+			_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
+		}
+
 		// Baseline price_ref_cost_cny on healthy probes when not yet set (allowed even in ProbeOnly).
 		if probe.OK && up != nil && up.PriceCNY != nil && *up.PriceCNY > 0 && prod.PriceRefCostCNY == nil {
 			_, _ = w.Store.DB.ExecContext(ctx, `
@@ -298,19 +338,38 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			if !runOpts.ProbeOnly {
 				isOOSReason := probe.AlertReason == "out_of_stock" || probe.AlertReason == "not_found"
 				isCostReason := probe.AlertReason == "max_cost_breached" || probe.AlertReason == "min_profit_breached"
+				isCostDropReason := probe.AlertReason == "cost_drop_anomaly"
 
 				if isOOSReason {
 					// If local unexpired cards are available, keep selling from local stock instead of 999 hike / downshelf,
-					// and restore any items that were previously OOS-protected / OOS-downshelved.
+					// reset OOS streak, and restore any items that were previously OOS-protected / OOS-downshelved.
 					localCards := w.countAvailableLocalCards(ctx, prod.ID)
 					if localCards > 0 {
+						if prod.OOSStreak > 0 {
+							_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
+						}
 						w.runRecovery(ctx, prod, &probe, report)
 						if probe.PriceRestoredCount > 0 || probe.RelistedCount > 0 {
 							probe.AlertMessage = fmt.Sprintf("%s（本地卡密余 %d 张，继续使用卡密发货，已恢复原价）", probe.AlertMessage, localCards)
 						} else {
 							probe.AlertMessage = fmt.Sprintf("%s（本地卡密余 %d 张，继续使用卡密发货）", probe.AlertMessage, localCards)
 						}
+						if w.NotifyFn != nil {
+							md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
+								prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
+							_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
+						}
 					} else {
+						// Debounce transient upstream OOS flaps: require consecutive confirmations before 999 hike/downshelf.
+						newStreak := prod.OOSStreak + 1
+						_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = ? WHERE id = ?`, newStreak, prod.ID)
+						if newStreak < oosConfirmCount {
+							probe.Debounced = true
+							probe.AlertMessage = fmt.Sprintf("%s（断货防抖第 %d/%d 次，暂不触发改价/下架）", probe.AlertMessage, newStreak, oosConfirmCount)
+							report.Results = append(report.Results, probe)
+							continue
+						}
+
 						// Permanent 404 with auto_downshelf_on_oos falls back to downshelf even under price_hike.
 						shouldDownshelf := effectiveStrategy == "downshelf" ||
 							(effectiveStrategy == "price_hike" && probe.AlertReason == "not_found" && prod.AutoDownshelfOnOOS)
@@ -354,13 +413,25 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 								}
 							}
 						}
+						if w.NotifyFn != nil {
+							md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
+								prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
+							_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
+						}
+					}
+				} else if isCostDropReason {
+					if prod.OOSStreak > 0 {
+						_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
 					}
 					if w.NotifyFn != nil {
-						md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
-							prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
-						_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
+						md := fmt.Sprintf("**上游成本异常暴跌拦截**\n- SKU：`%s` (%s)\n- 原因：%s\n- 处理：已保留原基准成本与售价，请人工核实是否错价或异常货源",
+							prod.SKUCode, prod.Name, probe.AlertMessage)
+						_ = w.NotifyFn(ctx, "watchdog_alert", "上游成本暴跌拦截", md)
 					}
 				} else if isCostReason {
+					if prod.OOSStreak > 0 {
+						_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
+					}
 					if (effectiveStrategy == "price_hike" || effectiveStrategy == "downshelf") && up != nil && up.PriceCNY != nil && *up.PriceCNY > 0 {
 						newCost := *up.PriceCNY
 						newPrice, ratio, newMaxCost, ok, reason := computeFollowPrice(
@@ -400,6 +471,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 							}
 
 							if w.RepriceFn != nil {
+								nowUTC := db.NowUTC()
 								items, qErr := w.loadOnlineBoundItems(ctx, prod.ID)
 								if qErr == nil {
 									for i := range items {
@@ -409,19 +481,25 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 										if wasProtected {
 											basePrice = *item.PreOOSPriceCNY
 										}
+										// 7-day core edit cooldown lock: skip non-emergency repricing; allow bypass ONLY when cost breaches profit floor.
+										isEmergencyLoss := basePrice-prod.MinProfitCNY < newCost-1e-9
+										if !isEmergencyLoss && cooldownDays > 0 && item.LastCoreEditAt != nil && nowUTC.Sub(*item.LastCoreEditAt) < time.Duration(cooldownDays)*24*time.Hour {
+											probe.CooldownSkippedCount++
+											continue
+										}
 										itemNew := roundPriceUp(math.Max(basePrice*ratio, newCost+prod.MinProfitCNY))
 										if rpErr := w.RepriceFn(ctx, &item, itemNew); rpErr == nil {
 											nowItem := db.FormatUTCTime(db.NowUTC())
 											if wasProtected {
 												_, _ = w.Store.DB.ExecContext(ctx, `
 													UPDATE platform_items
-													SET price_cny = ?, oos_protected = 0, pre_oos_price_cny = NULL, oos_protected_at = NULL, updated_at = ?
+													SET price_cny = ?, oos_protected = 0, pre_oos_price_cny = NULL, oos_protected_at = NULL, last_core_edit_at = ?, updated_at = ?
 													WHERE id = ?
-												`, itemNew, nowItem, item.ID)
+												`, itemNew, nowItem, nowItem, item.ID)
 											} else {
 												_, _ = w.Store.DB.ExecContext(ctx, `
-													UPDATE platform_items SET price_cny = ?, updated_at = ? WHERE id = ?
-												`, itemNew, nowItem, item.ID)
+													UPDATE platform_items SET price_cny = ?, last_core_edit_at = ?, updated_at = ? WHERE id = ?
+												`, itemNew, nowItem, nowItem, item.ID)
 											}
 											probe.PriceFollowedCount++
 											report.PriceFollowed++
@@ -435,6 +513,9 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 							probe.FollowRatio = ratio
 							probe.DefaultPriceCNY = newPrice
 							probe.AlertMessage = fmt.Sprintf("%s → 已按进货价涨幅自动跟价至 ¥%.2f", probe.AlertMessage, newPrice)
+							if probe.CooldownSkippedCount > 0 {
+								probe.AlertMessage = fmt.Sprintf("%s（%d 个商品处于 %d 天改价冷却期内已跳过）", probe.AlertMessage, probe.CooldownSkippedCount, cooldownDays)
+							}
 							if w.NotifyFn != nil {
 								oldCostStr := "基准"
 								if prod.PriceRefCostCNY != nil && *prod.PriceRefCostCNY > 0 {
@@ -442,8 +523,8 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 								} else if prod.MaxCostCNY != nil && *prod.MaxCostCNY > 0 {
 									oldCostStr = fmt.Sprintf("¥%.2f", *prod.MaxCostCNY)
 								}
-								md := fmt.Sprintf("**成本上涨自动跟价**\n- SKU：`%s` (%s)\n- 进货价：%s → ¥%.2f\n- 售价：¥%.2f → ¥%.2f（涨幅 +%.1f%%）\n- 同步改价在售商品数：%d",
-									prod.SKUCode, prod.Name, oldCostStr, newCost, effSell, newPrice, (ratio-1)*100, probe.PriceFollowedCount)
+								md := fmt.Sprintf("**成本上涨自动跟价**\n- SKU：`%s` (%s)\n- 进货价：%s → ¥%.2f\n- 售价：¥%.2f → ¥%.2f（涨幅 +%.1f%%）\n- 同步改价在售商品数：%d\n- 冷却期跳过商品数：%d",
+									prod.SKUCode, prod.Name, oldCostStr, newCost, effSell, newPrice, (ratio-1)*100, probe.PriceFollowedCount, probe.CooldownSkippedCount)
 								_ = w.NotifyFn(ctx, "watchdog_alert", "成本上涨自动跟价", md)
 							}
 						} else {
@@ -475,6 +556,9 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 
 		report.Results = append(report.Results, probe)
 	}
+
+	// Check 7-day rolling refund-rate circuit breakers across ALL active products & channels.
+	w.checkRefundRateBreakers(ctx, runOpts, refundMinOrders, report)
 
 	return report, nil
 }
@@ -651,7 +735,7 @@ func (w *Watchdog) effectiveSellPrice(ctx context.Context, prodID int64, fallbac
 func (w *Watchdog) loadOnlineBoundItems(ctx context.Context, productID int64) ([]db.PlatformItem, error) {
 	rows, err := w.Store.Reader().QueryContext(ctx, `
 		SELECT id, account_id, product_id, item_id, title, price_cny, quantity, status,
-		       COALESCE(oos_protected, 0), pre_oos_price_cny
+		       COALESCE(oos_protected, 0), pre_oos_price_cny, last_core_edit_at
 		FROM platform_items
 		WHERE product_id = ? AND LOWER(status) = 'online'
 		ORDER BY id ASC
@@ -664,13 +748,14 @@ func (w *Watchdog) loadOnlineBoundItems(ctx context.Context, productID int64) ([
 	var items []db.PlatformItem
 	for rows.Next() {
 		var (
-			it          db.PlatformItem
-			prodID      sql.NullInt64
-			preOOSPrice sql.NullFloat64
+			it           db.PlatformItem
+			prodID       sql.NullInt64
+			preOOSPrice  sql.NullFloat64
+			lastCoreEdit sql.NullString
 		)
 		if err := rows.Scan(
 			&it.ID, &it.AccountID, &prodID, &it.ItemID, &it.Title, &it.PriceCNY, &it.Quantity, &it.Status,
-			&it.OOSProtected, &preOOSPrice,
+			&it.OOSProtected, &preOOSPrice, &lastCoreEdit,
 		); err != nil {
 			return nil, err
 		}
@@ -682,11 +767,134 @@ func (w *Watchdog) loadOnlineBoundItems(ctx context.Context, productID int64) ([
 			v := preOOSPrice.Float64
 			it.PreOOSPriceCNY = &v
 		}
+		if lastCoreEdit.Valid && strings.TrimSpace(lastCoreEdit.String) != "" {
+			if t, pErr := db.ParseUTCTime(lastCoreEdit.String); pErr == nil {
+				it.LastCoreEditAt = &t
+			}
+		}
 		if strings.EqualFold(it.Status, "online") {
 			items = append(items, it)
 		}
 	}
 	return items, rows.Err()
+}
+
+// checkRefundRateBreakers evaluates rolling 7-day refund rates across ALL channels for every active SKU.
+// When orders >= minOrders and refundRate >= product.refund_breaker_rate (default 0.20), it shelves bound
+// online Xianyu listings WITHOUT setting oos_downshelved=1 so restock jobs never auto-relist them.
+func (w *Watchdog) checkRefundRateBreakers(ctx context.Context, runOpts RunOptions, minOrders int, report *RunReport) {
+	if minOrders <= 0 {
+		minOrders = 3
+	}
+	cutoff7d := db.FormatUTCTime(db.NowUTC().Add(-7 * 24 * time.Hour))
+	rows, err := w.Store.Reader().QueryContext(ctx, `
+		SELECT p.id, p.sku_code, p.name, COALESCE(p.refund_breaker_rate, 0.20),
+		       COUNT(o.id) AS total_orders,
+		       SUM(CASE WHEN LOWER(o.status) IN ('refunding', 'refunded', '退款中', '已退款') THEN 1 ELSE 0 END) AS refund_orders
+		FROM products p
+		JOIN orders o ON o.product_id = p.id
+		WHERE p.active = 1
+		  AND o.is_history = 0
+		  AND LOWER(COALESCE(o.status, '')) NOT IN ('unpaid', 'pending_pay', 'pending_payment', '待付款', 'closed', '已关闭', '交易关闭', 'cancelled', 'canceled', 'unknown')
+		  AND COALESCE(o.paid_at, o.order_created_at, o.created_at) >= ?
+		GROUP BY p.id, p.sku_code, p.name, p.refund_breaker_rate
+		HAVING COUNT(o.id) >= ?
+	`, cutoff7d, minOrders)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	type breakerRow struct {
+		prodID       int64
+		skuCode      string
+		name         string
+		threshold    float64
+		totalOrders  int
+		refundOrders int
+	}
+	var candidates []breakerRow
+	for rows.Next() {
+		var r breakerRow
+		if rows.Scan(&r.prodID, &r.skuCode, &r.name, &r.threshold, &r.totalOrders, &r.refundOrders) == nil {
+			if r.threshold <= 0 {
+				r.threshold = 0.20
+			}
+			candidates = append(candidates, r)
+		}
+	}
+
+	for _, c := range candidates {
+		rate := float64(c.refundOrders) / float64(c.totalOrders)
+		if rate < c.threshold-1e-9 {
+			continue
+		}
+		rateCopy := math.Round(rate*10000) / 100
+		probeIdx := -1
+		for i := range report.Results {
+			if report.Results[i].ProductID == c.prodID {
+				probeIdx = i
+				break
+			}
+		}
+		if probeIdx >= 0 {
+			report.Results[probeIdx].RefundRate7d = &rateCopy
+			report.Results[probeIdx].RefundOrders7d = c.refundOrders
+		}
+
+		items, _ := w.loadOnlineBoundItems(ctx, c.prodID)
+		if len(items) == 0 && runOpts.ProbeOnly {
+			continue
+		}
+		msg := fmt.Sprintf("商品 %s (%s) 近 7 天全渠道退款率 %.1f%%（%d/%d），达到熔断阈值 %.0f%%",
+			c.name, c.skuCode, rateCopy, c.refundOrders, c.totalOrders, c.threshold*100)
+
+		if probeIdx >= 0 {
+			report.Results[probeIdx].OK = false
+			report.Results[probeIdx].AlertReason = "refund_rate_breaker"
+			report.Results[probeIdx].AlertMessage = msg
+		} else {
+			report.Results = append(report.Results, ProductProbeResult{
+				ProductID:      c.prodID,
+				SKUCode:        c.skuCode,
+				ProductName:    c.name,
+				OK:             false,
+				AlertReason:    "refund_rate_breaker",
+				AlertMessage:   msg,
+				RefundRate7d:   &rateCopy,
+				RefundOrders7d: c.refundOrders,
+			})
+		}
+		report.RefundBroken++
+		report.Alerted++
+
+		if runOpts.ProbeOnly || len(items) == 0 {
+			continue
+		}
+
+		downshelved := 0
+		if w.DownshelfFn != nil {
+			for i := range items {
+				item := items[i]
+				if dsErr := w.DownshelfFn(ctx, &item); dsErr == nil {
+					nowDown := db.FormatUTCTime(db.NowUTC())
+					// Deliberately keep oos_downshelved = 0 so restock recovery never re-shelves a refund-broken SKU.
+					_, _ = w.Store.DB.ExecContext(ctx, `
+						UPDATE platform_items
+						SET status = 'offline', oos_downshelved = 0, oos_downshelved_at = NULL, updated_at = ?
+						WHERE id = ?
+					`, nowDown, item.ID)
+					downshelved++
+					report.Downshelved++
+				}
+			}
+		}
+		if w.NotifyFn != nil {
+			md := fmt.Sprintf("**高退款率自动熔断停售**\n- SKU：`%s` (%s)\n- 近 7 天：%d / %d 单退款（**%.1f%%**，阈值 %.0f%%）\n- 已自动下架闲鱼商品数：%d\n- 说明：未标记为缺货下架，补货不会自动重上架，请核查货源质量后再恢复",
+				c.skuCode, c.name, c.refundOrders, c.totalOrders, rateCopy, c.threshold*100, downshelved)
+			_ = w.NotifyFn(ctx, "watchdog_alert", "高退款率自动熔断", md)
+		}
+	}
 }
 
 func (w *Watchdog) loadOOSProtectedOnlineItems(ctx context.Context, productID int64) ([]db.PlatformItem, error) {

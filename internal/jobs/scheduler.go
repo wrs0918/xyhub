@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
@@ -54,8 +55,13 @@ type Scheduler struct {
 	runCtx         context.Context
 	cancel         context.CancelFunc
 	wg             sync.WaitGroup
-	lastWatchdogAt time.Time
-	retryBackoff   map[int64]orderRetryState
+	lastWatchdogAt     time.Time
+	retryBackoff       map[int64]orderRetryState
+	lastPolishAt       map[int64]time.Time
+	polishNextInterval map[int64]time.Duration
+	polishFailStreak   map[int64]int
+	polishNowFn        func() time.Time
+	polishItemFn       func(ctx context.Context, cookie, itemID string, opts *xianyu.MTOPOptions) *xianyu.ItemMutationResult
 
 	pollRunning      atomic.Bool
 	chatsRunning     atomic.Bool
@@ -1000,76 +1006,13 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 		return
 	}
 
-	// 1. Multi-slot Auto-polish around polish_hours (CST, default "9,13,20", fallback polish_hour)
+	// 1. Scattered human-like Auto-polish (active window 08:30–22:30 CST, max 2/tick,
+	// 15–45m random gap per account, daily hard cap per account, auto risk-pause 24h on RGV587/3 consecutive failures).
+	s.runScatteredAutoPolish(ctx)
+
 	rdb := s.Store.Reader()
 	loc := time.FixedZone("CST", 8*3600)
 	nowCST := time.Now().In(loc)
-	polishHours := s.resolvePolishHours(ctx)
-	if polishHours[nowCST.Hour()] {
-		type polishTarget struct {
-			accID          int64
-			cookie, itemID string
-		}
-		targets, pErr := func() ([]polishTarget, error) {
-			rows, qErr := rdb.QueryContext(ctx, `
-				SELECT pi.account_id, a.cookie, pi.item_id
-				FROM platform_items pi
-				JOIN accounts a ON a.id = pi.account_id
-				WHERE pi.status = 'online' AND a.enabled = 1 AND a.auto_polish = 1
-				  AND TRIM(a.cookie) != ''
-				  AND (pi.polished_at IS NULL OR pi.polished_at < ?)
-				LIMIT 15
-			`, db.FormatUTCTime(db.NowUTC().Add(-20*time.Hour)))
-			if qErr != nil {
-				return nil, qErr
-			}
-			defer rows.Close()
-			var list []polishTarget
-			for rows.Next() {
-				var t polishTarget
-				if rows.Scan(&t.accID, &t.cookie, &t.itemID) == nil {
-					if opened, decErr := s.Store.OpenCookie(t.cookie); decErr == nil {
-						t.cookie = opened
-						list = append(list, t)
-					} else {
-						slog.Warn("scheduler decrypt polish account cookie failed", "account_id", t.accID, "error", decErr)
-					}
-				}
-			}
-			return list, rows.Err()
-		}()
-		if pErr != nil {
-			slog.Warn("scheduler query auto-polish targets failed", "error", pErr)
-		} else {
-			for idx, t := range targets {
-				if ctx.Err() != nil {
-					break
-				}
-				if s.RiskGuard != nil {
-					if err := s.RiskGuard.EnforceAccountRateLimit(ctx, t.accID, 2*time.Second); err != nil {
-						continue
-					}
-				}
-				res := xianyu.PolishItem(ctx, t.cookie, t.itemID, &xianyu.MTOPOptions{
-					OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, t.accID),
-				})
-				if res.Success || res.AlreadyPolished {
-					nowStr := db.FormatUTCTime(db.NowUTC())
-					if _, uErr := s.Store.DB.ExecContext(ctx, `
-						UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?
-					`, nowStr, nowStr, t.itemID, t.accID); uErr != nil {
-						slog.Warn("scheduler update polished_at failed", "account_id", t.accID, "item_id", t.itemID, "error", uErr)
-					}
-				}
-				if idx < len(targets)-1 {
-					if !sleepJitter(ctx, 2*time.Second, 5*time.Second) {
-						break
-					}
-				}
-			}
-		}
-	}
-
 	// 2. Auto-rate completed orders (supporting `|` or `\n` separated templates, shared {{buyer_nick}} placeholders, + RiskGuard rate limit)
 	rateText := ""
 	if s.Cfg != nil {
@@ -1232,6 +1175,253 @@ func (s *Scheduler) keepAliveTick(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (s *Scheduler) resolvePolishDailyCap(ctx context.Context) int {
+	capVal := 20
+	if raw, found, err := s.Store.GetSetting(ctx, "polish_daily_cap", ""); err == nil && found {
+		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 1 && n <= 100 {
+			capVal = n
+		}
+	}
+	return capVal
+}
+
+func (s *Scheduler) isPolishRiskPaused(ctx context.Context, accID int64, nowUTC time.Time) bool {
+	key := fmt.Sprintf("polish_risk_paused_until_%d", accID)
+	raw, found, err := s.Store.GetSetting(ctx, key, "")
+	if err != nil || !found || strings.TrimSpace(raw) == "" {
+		return false
+	}
+	until, pErr := db.ParseUTCTime(raw)
+	return pErr == nil && until.After(nowUTC)
+}
+
+func (s *Scheduler) pausePolishForRisk(ctx context.Context, accID int64, nowUTC time.Time, reason string) {
+	until := nowUTC.Add(24 * time.Hour)
+	_ = s.Store.SetSetting(ctx, fmt.Sprintf("polish_risk_paused_until_%d", accID), db.FormatUTCTime(until))
+	_ = s.Store.SetSetting(ctx, fmt.Sprintf("polish_risk_reason_%d", accID), reason)
+	s.mu.Lock()
+	if s.polishFailStreak != nil {
+		s.polishFailStreak[accID] = 0
+	}
+	s.mu.Unlock()
+	if s.NotifySvc != nil {
+		nCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		s.NotifySvc.Send(nCtx, "account_risk", "自动擦亮已触发风控自停",
+			fmt.Sprintf("账号 `#%d` 检测到风控或连续擦亮失败（%s），已**自动暂停自动擦亮 24 小时**。\n订单同步、AI 客服与自动发货**不受影响**。", accID, reason), false)
+		cancel()
+	}
+}
+
+func polishScheduledMinuteCST(todayCST string, accID int64, itemID string) int {
+	// Active window: 08:30 (510m) to 22:30 (1350m) CST.
+	const startMin = 8*60 + 30
+	const endMin = 22*60 + 30
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(fmt.Sprintf("%s|%d|%s", todayCST, accID, itemID)))
+	return startMin + int(h.Sum32()%(endMin-startMin))
+}
+
+func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
+	if s == nil || s.Store == nil || s.Store.DB == nil {
+		return 0
+	}
+	nowUTC := db.NowUTC()
+	if s.polishNowFn != nil {
+		nowUTC = s.polishNowFn().UTC()
+	}
+	loc := time.FixedZone("CST", 8*3600)
+	nowCST := nowUTC.In(loc)
+	curMin := nowCST.Hour()*60 + nowCST.Minute()
+	// Active window: 08:30–22:30 CST
+	if curMin < 8*60+30 || curMin > 22*60+30 {
+		return 0
+	}
+	// If user explicitly cleared polish_hours to empty string (not absent), pause polishing.
+	if raw, found, err := s.Store.GetSetting(ctx, "polish_hours", ""); err == nil && found && strings.TrimSpace(raw) == "" {
+		return 0
+	}
+
+	todayCST := nowCST.Format("2006-01-02")
+	dayStartUTC := db.FormatUTCTime(time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), 0, 0, 0, 0, loc).UTC())
+	dailyCap := s.resolvePolishDailyCap(ctx)
+
+	polishFn := xianyu.PolishItem
+	if s.polishItemFn != nil {
+		polishFn = s.polishItemFn
+	}
+
+	type polishTarget struct {
+		accID          int64
+		cookie, itemID string
+		keepaliveStat  string
+	}
+	rows, qErr := s.Store.Reader().QueryContext(ctx, `
+		SELECT pi.account_id, a.cookie, pi.item_id, COALESCE(a.keepalive_status, '')
+		FROM platform_items pi
+		JOIN accounts a ON a.id = pi.account_id
+		WHERE LOWER(pi.status) = 'online' AND a.enabled = 1 AND a.auto_polish = 1
+		  AND TRIM(a.cookie) != ''
+		  AND (pi.polished_at IS NULL OR pi.polished_at < ?)
+		ORDER BY pi.polished_at IS NOT NULL ASC, pi.polished_at ASC, pi.id ASC
+		LIMIT 60
+	`, db.FormatUTCTime(nowUTC.Add(-20*time.Hour)))
+	if qErr != nil {
+		slog.Warn("scheduler query auto-polish targets failed", "error", qErr)
+		return 0
+	}
+	defer rows.Close()
+
+	var candidates []polishTarget
+	for rows.Next() {
+		var t polishTarget
+		if rows.Scan(&t.accID, &t.cookie, &t.itemID, &t.keepaliveStat) == nil {
+			if opened, decErr := s.Store.OpenCookie(t.cookie); decErr == nil {
+				t.cookie = opened
+				candidates = append(candidates, t)
+			} else {
+				slog.Warn("scheduler decrypt polish account cookie failed", "account_id", t.accID, "error", decErr)
+			}
+		}
+	}
+
+	todayCounts := map[int64]int{}
+	countAccountToday := func(accID int64) int {
+		if c, ok := todayCounts[accID]; ok {
+			return c
+		}
+		var cnt int
+		_ = s.Store.Reader().QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM platform_items
+			WHERE account_id = ? AND polished_at IS NOT NULL AND polished_at >= ?
+		`, accID, dayStartUTC).Scan(&cnt)
+		todayCounts[accID] = cnt
+		return cnt
+	}
+
+	polishedCount := 0
+	const maxPerTick = 2
+
+	for _, t := range candidates {
+		if ctx.Err() != nil || polishedCount >= maxPerTick {
+			break
+		}
+		if t.keepaliveStat == "risk_blocked" || t.keepaliveStat == "expired" {
+			continue
+		}
+		if s.isPolishRiskPaused(ctx, t.accID, nowUTC) {
+			continue
+		}
+		if s.RiskGuard != nil {
+			if open, _ := s.RiskGuard.IsCircuitOpen(t.accID); open {
+				continue
+			}
+		}
+		if countAccountToday(t.accID) >= dailyCap {
+			continue
+		}
+		// Check deterministic scattered minute slot for this item today.
+		if curMin < polishScheduledMinuteCST(todayCST, t.accID, t.itemID) {
+			continue
+		}
+
+		// Enforce per-account randomized 15–45 minute spacing between auto-polish calls.
+		s.mu.Lock()
+		if s.lastPolishAt == nil {
+			s.lastPolishAt = make(map[int64]time.Time)
+		}
+		if s.polishNextInterval == nil {
+			s.polishNextInterval = make(map[int64]time.Duration)
+		}
+		if s.polishFailStreak == nil {
+			s.polishFailStreak = make(map[int64]int)
+		}
+		lastAt := s.lastPolishAt[t.accID]
+		minGap := s.polishNextInterval[t.accID]
+		if minGap <= 0 {
+			minGap = time.Duration(15+rand.IntN(31)) * time.Minute
+			s.polishNextInterval[t.accID] = minGap
+		}
+		s.mu.Unlock()
+		if !lastAt.IsZero() && nowUTC.Sub(lastAt) < minGap {
+			continue
+		}
+
+		if s.RiskGuard != nil {
+			if err := s.RiskGuard.EnforceAccountRateLimit(ctx, t.accID, 2*time.Second); err != nil {
+				continue
+			}
+		}
+
+		res := polishFn(ctx, t.cookie, t.itemID, &xianyu.MTOPOptions{
+			OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, t.accID),
+		})
+		if s.RiskGuard != nil && res != nil {
+			s.RiskGuard.InspectPlatformResultForRisk(ctx, s.Store, t.accID, map[string]any{
+				"success": res.Success,
+				"message": res.Message,
+				"raw":     res.Raw,
+			})
+		}
+
+		nextGap := time.Duration(15+rand.IntN(31)) * time.Minute
+		s.mu.Lock()
+		s.lastPolishAt[t.accID] = nowUTC
+		s.polishNextInterval[t.accID] = nextGap
+		s.mu.Unlock()
+
+		if res != nil && (res.Success || res.AlreadyPolished) {
+			nowStr := db.FormatUTCTime(nowUTC)
+			if _, uErr := s.Store.DB.ExecContext(ctx, `
+				UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?
+			`, nowStr, nowStr, t.itemID, t.accID); uErr != nil {
+				slog.Warn("scheduler update polished_at failed", "account_id", t.accID, "item_id", t.itemID, "error", uErr)
+			}
+			todayCounts[t.accID] = countAccountToday(t.accID) + 1
+			s.mu.Lock()
+			s.polishFailStreak[t.accID] = 0
+			s.mu.Unlock()
+			polishedCount++
+			continue
+		}
+
+		// Failure handling: detect RGV587/risk or >= 3 consecutive failures -> auto-pause polish 24h!
+		errMsg := "擦亮失败"
+		isRisk := false
+		if res != nil {
+			if strings.TrimSpace(res.Message) != "" {
+				errMsg = res.Message
+			}
+			upper := strings.ToUpper(errMsg)
+			if strings.Contains(upper, "RGV587") || strings.Contains(upper, "USER_VALIDATE") || strings.Contains(errMsg, "滑块") || strings.Contains(errMsg, "风控") {
+				isRisk = true
+			}
+			if res.Raw != nil {
+				for _, rt := range res.Raw.Ret {
+					ru := strings.ToUpper(rt)
+					if strings.Contains(ru, "RGV587") || strings.Contains(ru, "USER_VALIDATE") {
+						isRisk = true
+						break
+					}
+				}
+			}
+		}
+
+		s.mu.Lock()
+		s.polishFailStreak[t.accID]++
+		streak := s.polishFailStreak[t.accID]
+		s.mu.Unlock()
+
+		if isRisk {
+			s.pausePolishForRisk(ctx, t.accID, nowUTC, "命中风控/滑块信号: "+errMsg)
+			continue
+		}
+		if streak >= 3 {
+			s.pausePolishForRisk(ctx, t.accID, nowUTC, fmt.Sprintf("连续擦亮失败 %d 次: %s", streak, errMsg))
+		}
+	}
+	return polishedCount
 }
 
 func (s *Scheduler) resolvePolishHours(ctx context.Context) map[int]bool {

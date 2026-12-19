@@ -45,6 +45,7 @@ func TestWatchdog_OOSAndCostBreachTriggersAutoDownshelf(t *testing.T) {
 		VALUES ('HTTP-Upstream', 'generic_http', ?, 'sk_watchdog_123', '{"fx":7.0,"currency":"USD","product":{"path":"/products/{upstream_sku}"}}', 1, ?, ?)
 	`, srv.URL+"/v1", nowStr, nowStr)
 	supID, _ := res.LastInsertId()
+	_ = store.SetSetting(ctx, "watchdog_oos_confirm_count", "1")
 
 	// Product 1: OOS + auto_downshelf_on_oos = 1
 	res, _ = store.DB.ExecContext(ctx, `
@@ -182,6 +183,7 @@ func TestWatchdog_OOSPriceHikeProtectionAndRestockAutoRestore(t *testing.T) {
 		VALUES ('P-404', 'Gone 404', 40, 'supplier', ?, 'sku-404', 1, 5, 1, 1, 'price_hike', 888, ?, ?)
 	`, supID, nowStr, nowStr)
 	prod3, _ := res.LastInsertId()
+	_ = store.SetSetting(ctx, "watchdog_oos_confirm_count", "1")
 
 	_, _ = store.DB.ExecContext(ctx, `INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, status, synced_at, created_at, updated_at) VALUES (?, ?, 'xy-hike-1', 'Custom', 35, 'online', ?, ?, ?)`, accID, prod1, nowStr, nowStr, nowStr)
 	_, _ = store.DB.ExecContext(ctx, `INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, status, synced_at, created_at, updated_at) VALUES (?, ?, 'xy-hike-2', 'Formula', 20, 'online', ?, ?, ?)`, accID, prod2, nowStr, nowStr, nowStr)

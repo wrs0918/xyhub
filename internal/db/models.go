@@ -77,6 +77,10 @@ type Product struct {
 	OOSStrategy          string     `json:"oos_strategy"`
 	OOSHikePriceCNY      float64    `json:"oos_hike_price_cny"`
 	PriceRefCostCNY      *float64   `json:"price_ref_cost_cny"`
+	OOSStreak            int        `json:"oos_streak"`
+	CostDropGuardPct     float64    `json:"cost_drop_guard_pct"`
+	RefundBreakerRate    float64    `json:"refund_breaker_rate"`
+	FAQGuide             string     `json:"faq_guide"`
 	UpstreamStock        *int       `json:"upstream_stock"`
 	UpstreamCostCNY      *float64   `json:"upstream_cost_cny"`
 	UpstreamCheckedAt    *time.Time `json:"upstream_checked_at"`
@@ -105,6 +109,8 @@ type PlatformItem struct {
 	OOSProtected   bool       `json:"oos_protected"`
 	PreOOSPriceCNY *float64   `json:"pre_oos_price_cny"`
 	OOSProtectedAt *time.Time `json:"oos_protected_at"`
+	LastCoreEditAt *time.Time `json:"last_core_edit_at"`
+	RelistRound    int        `json:"relist_round"`
 	SyncedAt       time.Time  `json:"synced_at"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
@@ -237,8 +243,10 @@ type Order struct {
 	Quantity       int        `json:"quantity"`
 	Status         string     `json:"status"`
 	Source         string     `json:"source"`
-	Channel        string     `json:"channel"` // xianyu | sellauth | digiseller | inbound | redeem
-	SKUSpec        string     `json:"sku_spec"`
+	Channel           string     `json:"channel"` // xianyu | sellauth | digiseller | inbound | redeem
+	AttributionSource string     `json:"attribution_source"`
+	ExperimentID      *int64     `json:"experiment_id"`
+	SKUSpec           string     `json:"sku_spec"`
 	IsHistory      bool       `json:"is_history"`
 	OrderCreatedAt *time.Time `json:"order_created_at"`
 	PaidAt         *time.Time `json:"paid_at"`
@@ -417,4 +425,76 @@ type ComplianceRule struct {
 	Enabled        bool   `json:"enabled"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
+}
+
+// ItemDailyMetric mirrors the `item_daily_metrics` table for daily growth snapshots.
+type ItemDailyMetric struct {
+	ID               int64   `json:"id"`
+	AccountID        int64   `json:"account_id"`
+	ItemID           string  `json:"item_id"`
+	MetricDate       string  `json:"metric_date"`
+	ExposureCount    int     `json:"exposure_count"`
+	ViewCount        int     `json:"view_count"`
+	WantCount        int     `json:"want_count"`
+	DeltaExposure    int     `json:"delta_exposure"`
+	DeltaView        int     `json:"delta_view"`
+	DeltaWant        int     `json:"delta_want"`
+	ExposureDegraded bool    `json:"exposure_degraded"`
+	ConsultCount     int     `json:"consult_count"`
+	OrderCount       int     `json:"order_count"`
+	RefundCount      int     `json:"refund_count"`
+	PriceCNY         float64 `json:"price_cny"`
+	Status           string  `json:"status"`
+	CreatedAt        string  `json:"created_at"`
+	UpdatedAt        string  `json:"updated_at"`
+}
+
+// GrowthExperiment mirrors the `growth_experiments` ledger table.
+type GrowthExperiment struct {
+	ID                 int64   `json:"id"`
+	Channel            string  `json:"channel"`
+	ExperimentType     string  `json:"experiment_type"`
+	Hypothesis         string  `json:"hypothesis"`
+	TargetRef          string  `json:"target_ref"`
+	BudgetBucket       string  `json:"budget_bucket"`
+	BudgetCapCNY       float64 `json:"budget_cap_cny"`
+	BeforeSnapshotJSON string  `json:"before_snapshot_json"`
+	SuccessMetric      string  `json:"success_metric"`
+	KillCondition      string  `json:"kill_condition"`
+	Status             string  `json:"status"`
+	ResultJSON         string  `json:"result_json"`
+	StartAt            *string `json:"start_at"`
+	EvalAt             *string `json:"eval_at"`
+	EndedAt            *string `json:"ended_at"`
+	CreatedAt          string  `json:"created_at"`
+	UpdatedAt          string  `json:"updated_at"`
+}
+
+// OptimizationPlaybook mirrors the `optimization_playbooks` table.
+type OptimizationPlaybook struct {
+	ID          int64   `json:"id"`
+	Channel     string  `json:"channel"`
+	Category    string  `json:"category"`
+	PatternType string  `json:"pattern_type"`
+	Title       string  `json:"title"`
+	RuleJSON    string  `json:"rule_json"`
+	WinCount    int     `json:"win_count"`
+	LossCount   int     `json:"loss_count"`
+	Confidence  float64 `json:"confidence"`
+	Active      bool    `json:"active"`
+	CreatedAt   string  `json:"created_at"`
+	UpdatedAt   string  `json:"updated_at"`
+}
+
+// BudgetBucket mirrors the `budget_buckets` table enforcing isolated monthly experiment caps.
+type BudgetBucket struct {
+	Code                string  `json:"code"`
+	Name                string  `json:"name"`
+	MonthlyCapUSD       float64 `json:"monthly_cap_usd"`
+	SpentUSD            float64 `json:"spent_usd"`
+	SingleCapUSD        float64 `json:"single_cap_usd"`
+	ConsecutiveFailures int     `json:"consecutive_failures"`
+	Paused              bool    `json:"paused"`
+	PauseReason         string  `json:"pause_reason"`
+	UpdatedAt           string  `json:"updated_at"`
 }

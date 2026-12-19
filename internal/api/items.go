@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/wrs0918/xyhub/internal/db"
@@ -31,9 +33,45 @@ type itemDTO struct {
 	VideoURL        *string  `json:"video_url"`
 	WantCount       int      `json:"want_count"`
 	ViewCount       int      `json:"view_count"`
-	ExposureCount   int      `json:"exposure_count"`
-	PolishedAt      *string  `json:"polished_at"`
-	SyncedAt        *string  `json:"synced_at"`
+	ExposureCount    int      `json:"exposure_count"`
+	PolishedAt       *string  `json:"polished_at"`
+	LastCoreEditAt   *string  `json:"last_core_edit_at"`
+	CooldownDaysLeft int      `json:"cooldown_days_left"`
+	SyncedAt         *string  `json:"synced_at"`
+}
+
+func computeCooldownDaysLeft(lastCoreEditRaw string, cooldownDays int) (parsedPtr *string, daysLeft int) {
+	trimmed := strings.TrimSpace(lastCoreEditRaw)
+	if trimmed == "" {
+		return nil, 0
+	}
+	parsedPtr = &trimmed
+	if cooldownDays <= 0 {
+		return parsedPtr, 0
+	}
+	t, err := db.ParseUTCTime(trimmed)
+	if err != nil {
+		return parsedPtr, 0
+	}
+	remain := time.Duration(cooldownDays)*24*time.Hour - db.NowUTC().Sub(t)
+	if remain <= 0 {
+		return parsedPtr, 0
+	}
+	days := int(remain.Hours()/24.0 + 0.9999)
+	if days < 1 {
+		days = 1
+	}
+	return parsedPtr, days
+}
+
+func (s *Server) coreEditCooldownDays(ctx context.Context) int {
+	days := 7
+	if raw, found, _ := s.Store.GetSetting(ctx, "core_edit_cooldown_days", ""); found {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= 0 && n <= 30 {
+			days = n
+		}
+	}
+	return days
 }
 
 func (s *Server) handleItemsSummary(w http.ResponseWriter, r *http.Request) {
@@ -104,6 +142,8 @@ func (s *Server) handleItemsSummary(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	_ = db.EnsurePhase2Migrations(ctx, s.Store.DB)
+	_ = db.EnsureAutopilotMigrations(ctx, s.Store.DB)
+	cooldownDays := s.coreEditCooldownDays(ctx)
 	accID := parseQueryInt64Ptr(r, "account_id")
 	prodID := parseQueryInt64Ptr(r, "product_id")
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
@@ -143,7 +183,8 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT pi.id, pi.item_id, pi.account_id, COALESCE(a.nickname, ''), pi.product_id, p.name,
 		       pi.title, pi.description, pi.price_cny, pi.quantity, pi.status, pi.category_id,
-		       pi.image_urls_json, pi.video_url, pi.want_count, pi.view_count, COALESCE(pi.exposure_count, 0), pi.polished_at, pi.synced_at
+		       pi.image_urls_json, pi.video_url, pi.want_count, pi.view_count, COALESCE(pi.exposure_count, 0),
+		       pi.polished_at, pi.last_core_edit_at, pi.synced_at
 		FROM platform_items pi
 		LEFT JOIN accounts a ON a.id = pi.account_id
 		LEFT JOIN products p ON p.id = pi.product_id
@@ -163,14 +204,16 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 			pID        sql.NullInt64
 			pName      sql.NullString
 			imgJSON    string
-			videoURL   sql.NullString
-			polishedAt sql.NullString
-			syncedAt   sql.NullString
+			videoURL     sql.NullString
+			polishedAt   sql.NullString
+			lastCoreEdit sql.NullString
+			syncedAt     sql.NullString
 		)
 		if err := rows.Scan(
 			&it.ID, &it.ItemID, &it.AccountID, &it.AccountNickname, &pID, &pName,
 			&it.Title, &it.Description, &it.PriceCNY, &it.Quantity, &it.Status, &it.CategoryID,
-			&imgJSON, &videoURL, &it.WantCount, &it.ViewCount, &it.ExposureCount, &polishedAt, &syncedAt,
+			&imgJSON, &videoURL, &it.WantCount, &it.ViewCount, &it.ExposureCount,
+			&polishedAt, &lastCoreEdit, &syncedAt,
 		); err != nil {
 			continue
 		}
@@ -186,6 +229,7 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal([]byte(imgJSON), &it.ImageURLs)
 		it.VideoURL = nullStrPtr(videoURL.String)
 		it.PolishedAt = nullStrPtr(polishedAt.String)
+		it.LastCoreEditAt, it.CooldownDaysLeft = computeCooldownDaysLeft(lastCoreEdit.String, cooldownDays)
 		it.SyncedAt = nullStrPtr(syncedAt.String)
 		out = append(out, it)
 	}
@@ -246,6 +290,8 @@ func (s *Server) handleEditItem(w http.ResponseWriter, r *http.Request) {
 		Title       *string  `json:"title"`
 		Description *string  `json:"description"`
 		DryRun      bool     `json:"dry_run"`
+		Force       bool     `json:"force"`
+		Source      string   `json:"source"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
@@ -253,9 +299,28 @@ func (s *Server) handleEditItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	_ = db.EnsureAutopilotMigrations(ctx, s.Store.DB)
 	accID, cookie, err := s.resolveItemAccount(ctx, itemID, body.AccountID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	cooldownDays := s.coreEditCooldownDays(ctx)
+	isCoreEdit := body.PriceCNY != nil || body.Title != nil || body.Description != nil
+	srcLower := strings.ToLower(strings.TrimSpace(body.Source))
+	isAutoSource := srcLower == "auto" || srcLower == "autopilot" || srcLower == "mcp"
+	var existingCoreEdit sql.NullString
+	_ = s.Store.Reader().QueryRowContext(ctx, `SELECT last_core_edit_at FROM platform_items WHERE item_id = ? AND account_id = ? LIMIT 1`, itemID, accID).Scan(&existingCoreEdit)
+	lastEditPtr, daysLeft := computeCooldownDaysLeft(existingCoreEdit.String, cooldownDays)
+
+	if !body.DryRun && isCoreEdit && isAutoSource && !body.Force && daysLeft > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":              fmt.Sprintf("该商品距上次核心修改不足 %d 天（冷却剩余 %d 天），已拦截自动修改", cooldownDays, daysLeft),
+			"code":               "COOLDOWN_ACTIVE",
+			"cooldown_days_left": daysLeft,
+			"last_core_edit_at":  lastEditPtr,
+		})
 		return
 	}
 
@@ -296,8 +361,13 @@ func (s *Server) handleEditItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = db.EnsurePhase2Migrations(ctx, s.Store.DB)
+	nowEditStr := db.FormatUTCTime(db.NowUTC())
 	sets := []string{"updated_at = ?"}
-	args := []any{db.FormatUTCTime(db.NowUTC())}
+	args := []any{nowEditStr}
+	if body.PriceCNY != nil || body.Title != nil {
+		sets = append(sets, "last_core_edit_at = ?")
+		args = append(args, nowEditStr)
+	}
 	if body.PriceCNY != nil {
 		sets = append(sets, "price_cny = ?")
 		args = append(args, *body.PriceCNY)
@@ -330,11 +400,19 @@ func (s *Server) handleEditItem(w http.ResponseWriter, r *http.Request) {
 	}
 	s.invalidateReadCache()
 
+	respCoreEditPtr := lastEditPtr
+	respDaysLeft := daysLeft
+	if body.PriceCNY != nil || body.Title != nil {
+		respCoreEditPtr = &nowEditStr
+		respDaysLeft = cooldownDays
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"dry_run": false,
-		"diff":    diff,
-		"message": res.Message,
+		"ok":                 true,
+		"dry_run":            false,
+		"diff":               diff,
+		"last_core_edit_at":  respCoreEditPtr,
+		"cooldown_days_left": respDaysLeft,
+		"message":            res.Message,
 	})
 }
 

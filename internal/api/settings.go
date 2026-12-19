@@ -26,8 +26,9 @@ var defaultNotifyEvents = []string{
 }
 
 type effectiveSettings struct {
-	AutomationEnabled    bool     `json:"automation_enabled"`
-	MessageJitterEnabled bool     `json:"message_jitter_enabled"`
+	AutomationEnabled      bool     `json:"automation_enabled"`
+	GrowthAutopilotEnabled bool     `json:"growth_autopilot_enabled"`
+	MessageJitterEnabled   bool     `json:"message_jitter_enabled"`
 	FXRateUSDCNY         float64  `json:"fx_rate_usd_cny"`
 	WatchdogIntervalSec  int      `json:"watchdog_interval_sec"`
 	APIToken             string   `json:"api_token"`
@@ -53,6 +54,7 @@ type effectiveSettings struct {
 	RateDefaultText        string   `json:"rate_default_text"`
 	PolishHour             int      `json:"polish_hour"`
 	PolishHours            string   `json:"polish_hours"`
+	PolishDailyCap         int      `json:"polish_daily_cap"`
 	PublicBaseURL          string   `json:"public_base_url"`
 	ConfirmNudgeEnabled    bool     `json:"confirm_nudge_enabled"`
 	ConfirmNudgeHours      int      `json:"confirm_nudge_hours"`
@@ -72,6 +74,7 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		return nil, err
 	}
 	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
+	growthEnabled, _ := s.Store.IsGrowthAutopilotEnabled(ctx, false)
 
 	getOr := func(key, fallback string) string {
 		v, found, _ := s.Store.GetSetting(ctx, key, "")
@@ -104,6 +107,12 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	polishHours := "9,13,20"
 	if raw, found, _ := s.Store.GetSetting(ctx, "polish_hours", ""); found && strings.TrimSpace(raw) != "" {
 		polishHours = strings.TrimSpace(raw)
+	}
+	polishDailyCap := 20
+	if raw, found, _ := s.Store.GetSetting(ctx, "polish_daily_cap", ""); found {
+		if n, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && n >= 1 && n <= 100 {
+			polishDailyCap = n
+		}
 	}
 	publicBaseURL := strings.TrimRight(strings.TrimSpace(getOr("public_base_url", "")), "/")
 
@@ -193,6 +202,7 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 
 	return &effectiveSettings{
 		AutomationEnabled:      autoEnabled,
+		GrowthAutopilotEnabled: growthEnabled,
 		MessageJitterEnabled:   messageJitterEnabled,
 		FXRateUSDCNY:           fxRate,
 		WatchdogIntervalSec:    watchdogIntervalSec,
@@ -218,6 +228,7 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		RateDefaultText:        rateDefault,
 		PolishHour:             polishHour,
 		PolishHours:            polishHours,
+		PolishDailyCap:         polishDailyCap,
 		PublicBaseURL:          publicBaseURL,
 		ConfirmNudgeEnabled:    confirmNudgeEnabled,
 		ConfirmNudgeHours:      confirmNudgeHours,
@@ -355,8 +366,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		AutomationEnabled    *bool     `json:"automation_enabled"`
-		MessageJitterEnabled *bool     `json:"message_jitter_enabled"`
+		AutomationEnabled      *bool     `json:"automation_enabled"`
+		GrowthAutopilotEnabled *bool     `json:"growth_autopilot_enabled"`
+		MessageJitterEnabled   *bool     `json:"message_jitter_enabled"`
 		FXRateUSDCNY         *float64  `json:"fx_rate_usd_cny"`
 		WatchdogIntervalSec  *int      `json:"watchdog_interval_sec"`
 		RegenerateAPIToken   bool      `json:"regenerate_api_token"`
@@ -374,6 +386,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		RateDefaultText          *string   `json:"rate_default_text"`
 		PolishHour               *int      `json:"polish_hour"`
 		PolishHours              *string   `json:"polish_hours"`
+		PolishDailyCap           *int      `json:"polish_daily_cap"`
 		PublicBaseURL            *string   `json:"public_base_url"`
 		ConfirmNudgeEnabled      *bool     `json:"confirm_nudge_enabled"`
 		ConfirmNudgeHours        *int      `json:"confirm_nudge_hours"`
@@ -408,6 +421,23 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 		}
+	}
+	if body.GrowthAutopilotEnabled != nil {
+		val := "false"
+		if *body.GrowthAutopilotEnabled {
+			val = "true"
+		}
+		_ = s.Store.SetSetting(ctx, "growth_autopilot_enabled", val)
+	}
+	if body.PolishDailyCap != nil {
+		n := *body.PolishDailyCap
+		if n < 1 {
+			n = 1
+		}
+		if n > 100 {
+			n = 100
+		}
+		_ = s.Store.SetSetting(ctx, "polish_daily_cap", strconv.Itoa(n))
 	}
 	if body.MessageJitterEnabled != nil {
 		val := "false"

@@ -152,6 +152,9 @@ func PingAndMigrate(ctx context.Context, sqlDB *sql.DB) error {
 	if err := EnsurePhase2Migrations(ctx, sqlDB); err != nil {
 		return fmt.Errorf("migrate phase2: %w", err)
 	}
+	if err := EnsureAutopilotMigrations(ctx, sqlDB); err != nil {
+		return fmt.Errorf("migrate autopilot: %w", err)
+	}
 	if err := EnsurePerfMigrations(ctx, sqlDB); err != nil {
 		return fmt.Errorf("migrate perf indexes: %w", err)
 	}
@@ -350,6 +353,24 @@ func (s *Store) InvalidateSettingsCache() {
 // falling back to envDefault when not present in the database.
 func (s *Store) IsAutomationEnabled(ctx context.Context, envDefault bool) (bool, error) {
 	raw, found, err := s.GetSetting(ctx, "automation_enabled", "")
+	if err != nil {
+		return envDefault, err
+	}
+	if !found {
+		return envDefault, nil
+	}
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+// IsGrowthAutopilotEnabled reads the DB-persisted `growth_autopilot_enabled` kill-switch,
+// falling back to envDefault (typically false) when not present in the database.
+func (s *Store) IsGrowthAutopilotEnabled(ctx context.Context, envDefault bool) (bool, error) {
+	raw, found, err := s.GetSetting(ctx, "growth_autopilot_enabled", "")
 	if err != nil {
 		return envDefault, err
 	}

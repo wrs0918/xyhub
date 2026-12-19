@@ -50,6 +50,7 @@ func TestWatchdog_ProbeOnlySkipsSideEffects(t *testing.T) {
 		VALUES ('P-OOS', 'OOS Item', 50, 'supplier', ?, 'sku-oos', 1, 5, 1, 1, 'downshelf', ?, ?)
 	`, supID, nowStr, nowStr)
 	prodID, _ := res.LastInsertId()
+	_ = store.SetSetting(ctx, "watchdog_oos_confirm_count", "1")
 
 	_, _ = store.DB.ExecContext(ctx, `
 		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, created_at, updated_at)
@@ -143,6 +144,7 @@ func TestWatchdog_DownshelfMarkerAndAutoRelistOnlyMarkedItems(t *testing.T) {
 		VALUES ('P-FIGMA', 'Figma', 39.9, 'supplier', ?, 'sku-1', 1, 5, 1, 1, 'downshelf', ?, ?)
 	`, supID, nowStr, nowStr)
 	prodID, _ := res.LastInsertId()
+	_ = store.SetSetting(ctx, "watchdog_oos_confirm_count", "1")
 
 	// Item 1: online -> watchdog downshelves and marks oos_downshelved=1
 	_, _ = store.DB.ExecContext(ctx, `
@@ -246,6 +248,7 @@ func TestWatchdog_UpstreamOOSWithLocalCardsSkipsProtection(t *testing.T) {
 		VALUES ('P-CARDS', 'Framer', 45.9, 'supplier', ?, 'sku-oos-cards', 1, 5, 1, 'price_hike', 999, ?, ?)
 	`, supID, nowStr, nowStr)
 	prodID, _ := res.LastInsertId()
+	_ = store.SetSetting(ctx, "watchdog_oos_confirm_count", "1")
 
 	_, _ = store.DB.ExecContext(ctx, `
 		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, created_at, updated_at)
@@ -326,6 +329,7 @@ func TestWatchdog_RestoresOOSProtectedPriceWhenLocalCardsExist(t *testing.T) {
 		VALUES ('P-RESTORE', 'Framer', 45.9, 'supplier', ?, 'sku-oos-restore', 1, 5, 1, 'price_hike', 999, ?, ?)
 	`, supID, nowStr, nowStr)
 	prodID, _ := res.LastInsertId()
+	_ = store.SetSetting(ctx, "watchdog_oos_confirm_count", "1")
 
 	_, _ = store.DB.ExecContext(ctx, `
 		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, oos_protected, pre_oos_price_cny, oos_protected_at, created_at, updated_at)

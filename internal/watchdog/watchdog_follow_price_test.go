@@ -114,6 +114,7 @@ func TestWatchdog_FollowPriceIntegration(t *testing.T) {
 
 	_ = store.SetSetting(ctx, "watchdog_oos_strategy", "price_hike")
 	_ = store.SetSetting(ctx, "watchdog_hike_price_cny", "999")
+	_ = store.SetSetting(ctx, "watchdog_oos_confirm_count", "1")
 	_ = db.EnsurePhase2Migrations(ctx, store.DB)
 
 	// 1. Cost breach under price_hike -> proportional follow price (49.9), NOT 999

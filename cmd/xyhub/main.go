@@ -277,6 +277,10 @@ func buildWeComBotHandler(
 			return handleWeComReloginCmd(ctx, store, connMgr, riskGuard, fulfillSvc, notifySvc, reply)
 		case "待发货", "补发":
 			return handleWeComRecoverOrdersCmd(ctx, store, connMgr, riskGuard, fulfillSvc, notifySvc)
+		case "暂停增长", "stop-growth":
+			return handleWeComGrowthSwitchCmd(ctx, store, false)
+		case "开启增长", "start-growth":
+			return handleWeComGrowthSwitchCmd(ctx, store, true)
 		case "帮助", "help", "?":
 			return weComHelpMarkdown()
 		default:
@@ -291,7 +295,25 @@ func weComHelpMarkdown() string {
 		"> `保活` / `续期` — 立即对全部启用账号执行会话续期\n" +
 		"> `重登` / `扫码` / `login` — 生成手机端免电脑重登链接并自动监听恢复\n" +
 		"> `待发货` / `补发` — 同步订单并自动补发 24h 内未发货订单\n" +
+		"> `暂停增长` / `开启增长` — 一键紧急熔断或恢复主动增长实验（不影响发货与客服）\n" +
 		"> `帮助` / `help` — 查看指令列表"
+}
+
+func handleWeComGrowthSwitchCmd(ctx context.Context, store *db.Store, enable bool) string {
+	val := "false"
+	label := "已暂停"
+	if enable {
+		val = "true"
+		label = "已开启"
+	}
+	if err := store.SetSetting(ctx, "growth_autopilot_enabled", val); err != nil {
+		return "❌ 切换主动增长开关失败：" + err.Error()
+	}
+	_ = store.LogAudit(ctx, "wecom_bot", "growth_autopilot.toggle", label)
+	if !enable {
+		return "⏸️ **主动增长已紧急暂停**（`growth_autopilot_enabled=false`）。\n> 所有自动实验、主动调价与重发已停止；基础订单同步、AI 客服与自动发货**不受影响**。"
+	}
+	return "▶️ **主动增长已恢复开启**（`growth_autopilot_enabled=true`）。"
 }
 
 func handleWeComStatusCmd(ctx context.Context, cfg *config.Settings, store *db.Store, connMgr *xianyu.ConnectionManager) string {
@@ -299,6 +321,11 @@ func handleWeComStatusCmd(ctx context.Context, cfg *config.Settings, store *db.S
 	autoText := "关闭"
 	if autoEnabled {
 		autoText = "开启"
+	}
+	growthEnabled, _ := store.IsGrowthAutopilotEnabled(ctx, false)
+	growthText := "关闭"
+	if growthEnabled {
+		growthText = "开启"
 	}
 
 	nowUTC := db.NowUTC()
@@ -335,7 +362,7 @@ func handleWeComStatusCmd(ctx context.Context, cfg *config.Settings, store *db.S
 
 	var sb strings.Builder
 	sb.WriteString("**📊 xyhub 系统运行状态**\n")
-	sb.WriteString(fmt.Sprintf("> 自动履约开关：**%s** | 待发货订单：**%d** 笔\n", autoText, pendingCount))
+	sb.WriteString(fmt.Sprintf("> 自动履约开关：**%s** | 主动增长开关：**%s** | 待发货订单：**%d** 笔\n", autoText, growthText, pendingCount))
 
 	rows, err := store.Reader().QueryContext(ctx, `
 		SELECT id, account_id, nickname, cookie_status, enabled,
@@ -370,6 +397,12 @@ func handleWeComStatusCmd(ctx context.Context, cfg *config.Settings, store *db.S
 				icon, name, id, cookieStatus, wsOK, kaStatus))
 			if lastKA != "" {
 				sb.WriteString(fmt.Sprintf(" (%s)", lastKA))
+			}
+			if rawPause, found, _ := store.GetSetting(ctx, fmt.Sprintf("polish_risk_paused_until_%d", id), ""); found && strings.TrimSpace(rawPause) != "" {
+				if until, pErr := db.ParseUTCTime(rawPause); pErr == nil && until.After(nowUTC) {
+					reason, _, _ := store.GetSetting(ctx, fmt.Sprintf("polish_risk_reason_%d", id), "")
+					sb.WriteString(fmt.Sprintf("\n> ⚠️ 自动擦亮已风控自停（%s），发货不受影响", strings.TrimSpace(reason)))
+				}
 			}
 		}
 		if rErr := rows.Err(); rErr != nil {
