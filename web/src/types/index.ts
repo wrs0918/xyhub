@@ -57,6 +57,11 @@ export interface DashboardData {
 export interface AppSettings {
   automation_enabled: boolean
   growth_autopilot_enabled?: boolean
+  autolist_enabled?: boolean
+  autolist_daily_cap?: number
+  autolist_online_cap?: number
+  autolist_min_profit_cny?: number
+  autolist_min_margin_pct?: number
   polish_daily_cap?: number
   message_jitter_enabled?: boolean
   fx_rate_usd_cny?: number
@@ -96,6 +101,11 @@ export interface AppSettings {
 export interface SettingsPatchPayload {
   automation_enabled?: boolean
   growth_autopilot_enabled?: boolean
+  autolist_enabled?: boolean
+  autolist_daily_cap?: number
+  autolist_online_cap?: number
+  autolist_min_profit_cny?: number
+  autolist_min_margin_pct?: number
   polish_daily_cap?: number
   message_jitter_enabled?: boolean
   fx_rate_usd_cny?: number
@@ -1666,4 +1676,100 @@ export interface SupplierInput {
   clear_api_key?: boolean
   config?: Record<string, unknown>
   enabled?: boolean
+}
+
+export interface AutopilotScoreBreakdown {
+  profit_score: number
+  demand_score: number
+  compliance_score: number
+  risk_score: number
+  total_score: number
+  channel_fee_cny: number
+  risk_reserve_cny: number
+  refund_rate: number
+  refund_rate_source: string
+  refund_risk_cny: number
+  warranty_type: string
+  peer_count: number
+  peer_want_sum: number
+  peer_median_price_cny: number
+  compliance_verdict: string
+  compliance_warnings: number
+  requires_probation: boolean
+  hard_gate_failed?: string
+}
+
+export interface AutopilotOpportunity {
+  id: number
+  channel: string
+  supplier_id: number
+  supplier_name?: string
+  upstream_sku: string
+  product_id: number | null
+  title: string
+  category_key: string
+  category_risk: 'safe' | 'account' | 'edu' | 'unknown' | string
+  cost_cny: number
+  suggested_price_cny: number
+  est_net_profit_cny: number
+  est_margin_pct: number
+  refund_risk_cny: number
+  demand_score: number
+  upstream_stock: number | null
+  in_stock: boolean
+  peer_count: number
+  peer_median_price_cny: number | null
+  peer_want_sum: number
+  compliance_status: string
+  score: number
+  score_breakdown?: AutopilotScoreBreakdown
+  status: 'candidate' | 'listed' | 'rejected' | 'blacklisted' | 'probation' | string
+  reject_reason: string
+  violation_reason?: string
+  listed_item_id?: string
+  listed_account_id?: number | null
+  listed_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface AutopilotCategoryBlacklist {
+  category_key: string
+  reason: string
+  created_at: string
+}
+
+export interface AutopilotSummary {
+  autolist_enabled: boolean
+  automation_enabled: boolean
+  listed_today: number
+  daily_cap: number
+  online_count: number
+  online_cap: number
+  min_profit_cny: number
+  min_margin_pct: number
+  candidate_count: number
+  listed_count: number
+  probation_count: number
+  rejected_count: number
+  blacklisted_count: number
+  blacklisted_categories_count: number
+  paused_reason?: string
+}
+
+export interface AutopilotOpportunitiesResponse {
+  items: AutopilotOpportunity[]
+  summary: AutopilotSummary
+  blacklisted_categories: AutopilotCategoryBlacklist[]
+}
+
+export interface AutopilotScanResponse {
+  ok: boolean
+  scanned: number
+  candidates: number
+  rejected: number
+  blacklisted: number
+  promoted: number
+  warnings?: string[]
+  duration_ms: number
 }

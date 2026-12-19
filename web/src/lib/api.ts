@@ -15,6 +15,8 @@ import type {
   AppSettings,
   AuditInsightsResult,
   AuthMeResponse,
+  AutopilotOpportunitiesResponse,
+  AutopilotScanResponse,
   AutoReplyRule,
   AutoReplyRuleInput,
   BrowserInteractiveState,
@@ -1118,4 +1120,10 @@ export const apiClient = {
     ),
   listNotificationLogs: (limit = 50) =>
     api<NotificationLogEntry[]>(`/notifications/logs${buildQuery({ limit })}`),
+
+  // Phase A Auto-list Flywheel
+  getAutopilotOpportunities: (params: { status?: string; category_risk?: string; limit?: number } = {}) =>
+    api<AutopilotOpportunitiesResponse>(`/autopilot/opportunities${buildQuery(params)}`),
+  runAutopilotScan: () =>
+    api<AutopilotScanResponse>('/autopilot/scan', { method: 'POST', body: {} }),
 }

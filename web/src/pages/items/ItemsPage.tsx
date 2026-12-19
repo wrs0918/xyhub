@@ -88,6 +88,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ExposurePanel } from './ExposurePanel'
+import { AutolistPanel } from './AutolistPanel'
 import { PriceSuggestPanel } from '@/pages/delivery/rules/PriceSuggestPanel'
 
 function deriveDefaultPriceKeyword(item: XianyuItem, prod?: DeliveryProduct): string {
@@ -128,6 +129,7 @@ export function ItemsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
 
   const isExposureView = searchParams.get('tab') === 'exposure'
+  const isAutolistView = searchParams.get('tab') === 'autolist'
   const productIdParam = searchParams.get('productId')
   const activeProductFilterId = useMemo(() => {
     if (!productIdParam) return null
@@ -542,7 +544,9 @@ export function ItemsPage() {
 
   return (
     <div className="space-y-4">
-      <h1 className="sr-only">{isExposureView ? '曝光擦亮' : '在售商品'}</h1>
+      <h1 className="sr-only">
+        {isExposureView ? '曝光擦亮' : isAutolistView ? '自动扩品' : '在售商品'}
+      </h1>
 
       {/* Single Clean Underline Hub Bar + Right Actions */}
       <SectionSubNav
@@ -556,6 +560,10 @@ export function ItemsPage() {
             to: '/items?tab=exposure',
             label: '曝光擦亮',
             badge: unpolishedCount > 0 ? unpolishedCount : undefined,
+          },
+          {
+            to: '/items?tab=autolist',
+            label: '自动扩品',
           },
           {
             to: '/cards',
@@ -599,6 +607,8 @@ export function ItemsPage() {
           accountId={accountFilter !== 'all' ? Number(accountFilter) : undefined}
           accountNameMap={accountNameMap}
         />
+      ) : isAutolistView ? (
+        <AutolistPanel />
       ) : (
         <>
           {/* Active Rule Filter Banner (?productId=<id>) */}
