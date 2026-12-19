@@ -92,6 +92,25 @@ func (s *Scheduler) autolistTick(ctx context.Context) {
 		}
 	}
 
+	// Delayed exact-title search shadow-ban probe (45m..24h window, max 1 item/tick, RGV587-guarded).
+	probeCtx, probeCancel := context.WithTimeout(ctx, 45*time.Second)
+	probeRep, pErr := autopilot.RunDelayedSearchProbe(probeCtx, s.Store, autopilot.DelayedProbeOptions{
+		RiskGuard: s.RiskGuard,
+		NotifySvc: s.NotifySvc,
+	})
+	probeCancel()
+	if pErr != nil {
+		slog.Warn("scheduler delayed search probe failed", "error", pErr)
+	} else if probeRep != nil && (probeRep.Probed > 0 || probeRep.BlacklistedCategory || probeRep.BlacklistedSKU) {
+		slog.Info("scheduler delayed search probe completed",
+			"item_id", probeRep.ItemID,
+			"visible", probeRep.Visible,
+			"blocked", probeRep.Blocked,
+			"blacklisted_category", probeRep.BlacklistedCategory,
+			"blacklisted_sku", probeRep.BlacklistedSKU,
+		)
+	}
+
 	aiCfg := s.loadAutolistAIConfig(ctx)
 	rep, err := autopilot.RunAutolistTick(ctx, s.Store, autopilot.AutolistTickOptions{
 		DefaultAutomationEnabled: defaultAuto,

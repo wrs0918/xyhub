@@ -132,6 +132,7 @@ func EnsureAutopilotMigrations(ctx context.Context, sqlDB *sql.DB) error {
 			title TEXT NOT NULL DEFAULT '',
 			description TEXT NOT NULL DEFAULT '',
 			image_url TEXT NOT NULL DEFAULT '',
+			supplier_params_json TEXT NOT NULL DEFAULT '{}',
 			category_key TEXT NOT NULL DEFAULT '',
 			category_risk TEXT NOT NULL DEFAULT 'unknown',
 			cost_cny REAL NOT NULL DEFAULT 0,
@@ -152,8 +153,12 @@ func EnsureAutopilotMigrations(ctx context.Context, sqlDB *sql.DB) error {
 			reject_reason TEXT NOT NULL DEFAULT '',
 			violation_reason TEXT NOT NULL DEFAULT '',
 			listed_item_id TEXT NOT NULL DEFAULT '',
+			listed_title TEXT NOT NULL DEFAULT '',
 			listed_account_id INTEGER,
 			listed_at TEXT,
+			probed_at TEXT,
+			probe_status TEXT NOT NULL DEFAULT '',
+			probe_reason TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			UNIQUE(supplier_id, upstream_sku)
@@ -225,6 +230,16 @@ func EnsureAutopilotMigrations(ctx context.Context, sqlDB *sql.DB) error {
 				{name: "cost_drop_guard_pct", ddl: `ALTER TABLE products ADD COLUMN cost_drop_guard_pct REAL NOT NULL DEFAULT 40`},
 				{name: "refund_breaker_rate", ddl: `ALTER TABLE products ADD COLUMN refund_breaker_rate REAL NOT NULL DEFAULT 0.20`},
 				{name: "faq_guide", ddl: `ALTER TABLE products ADD COLUMN faq_guide TEXT NOT NULL DEFAULT ''`},
+			},
+		},
+		{
+			table: "opportunity_pool",
+			cols: []colDef{
+				{name: "supplier_params_json", ddl: `ALTER TABLE opportunity_pool ADD COLUMN supplier_params_json TEXT NOT NULL DEFAULT '{}'`},
+				{name: "listed_title", ddl: `ALTER TABLE opportunity_pool ADD COLUMN listed_title TEXT NOT NULL DEFAULT ''`},
+				{name: "probed_at", ddl: `ALTER TABLE opportunity_pool ADD COLUMN probed_at TEXT`},
+				{name: "probe_status", ddl: `ALTER TABLE opportunity_pool ADD COLUMN probe_status TEXT NOT NULL DEFAULT ''`},
+				{name: "probe_reason", ddl: `ALTER TABLE opportunity_pool ADD COLUMN probe_reason TEXT NOT NULL DEFAULT ''`},
 			},
 		},
 	}

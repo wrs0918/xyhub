@@ -62,6 +62,7 @@ export interface AppSettings {
   autolist_online_cap?: number
   autolist_min_profit_cny?: number
   autolist_min_margin_pct?: number
+  autolist_probe_after_min?: number
   polish_daily_cap?: number
   message_jitter_enabled?: boolean
   fx_rate_usd_cny?: number
@@ -106,6 +107,7 @@ export interface SettingsPatchPayload {
   autolist_online_cap?: number
   autolist_min_profit_cny?: number
   autolist_min_margin_pct?: number
+  autolist_probe_after_min?: number
   polish_daily_cap?: number
   message_jitter_enabled?: boolean
   fx_rate_usd_cny?: number

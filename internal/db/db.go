@@ -387,21 +387,23 @@ func (s *Store) IsGrowthAutopilotEnabled(ctx context.Context, envDefault bool) (
 
 // AutolistConfig holds Phase A auto-list flywheel settings loaded from `settings`.
 type AutolistConfig struct {
-	Enabled      bool
-	DailyCap     int
-	OnlineCap    int
-	MinProfitCNY float64
-	MinMarginPct float64
+	Enabled       bool
+	DailyCap      int
+	OnlineCap     int
+	MinProfitCNY  float64
+	MinMarginPct  float64
+	ProbeAfterMin int
 }
 
 // DefaultAutolistConfig returns safe conservative defaults for the auto-list flywheel.
 func DefaultAutolistConfig() AutolistConfig {
 	return AutolistConfig{
-		Enabled:      false,
-		DailyCap:     2,
-		OnlineCap:    25,
-		MinProfitCNY: 5.0,
-		MinMarginPct: 30.0,
+		Enabled:       false,
+		DailyCap:      2,
+		OnlineCap:     25,
+		MinProfitCNY:  5.0,
+		MinMarginPct:  30.0,
+		ProbeAfterMin: 45,
 	}
 }
 
@@ -456,6 +458,14 @@ func (s *Store) GetAutolistConfig(ctx context.Context) (AutolistConfig, error) {
 	} else if found {
 		if f, pErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); pErr == nil && f >= 0 && f <= 95 {
 			cfg.MinMarginPct = f
+		}
+	}
+
+	if raw, found, gErr := s.GetSetting(ctx, "autolist_probe_after_min", ""); gErr != nil {
+		return cfg, fmt.Errorf("read autolist_probe_after_min: %w", gErr)
+	} else if found {
+		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 5 && n <= 1440 {
+			cfg.ProbeAfterMin = n
 		}
 	}
 

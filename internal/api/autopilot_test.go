@@ -35,8 +35,8 @@ func TestAutolistSettingsAndOpportunitiesAPI(t *testing.T) {
 	if initial["autolist_daily_cap"] != float64(2) || initial["autolist_online_cap"] != float64(25) {
 		t.Fatalf("unexpected default caps: daily=%v online=%v", initial["autolist_daily_cap"], initial["autolist_online_cap"])
 	}
-	if initial["autolist_min_profit_cny"] != float64(5) || initial["autolist_min_margin_pct"] != float64(30) {
-		t.Fatalf("unexpected default profit/margin: %v / %v", initial["autolist_min_profit_cny"], initial["autolist_min_margin_pct"])
+	if initial["autolist_min_profit_cny"] != float64(5) || initial["autolist_min_margin_pct"] != float64(30) || initial["autolist_probe_after_min"] != float64(45) {
+		t.Fatalf("unexpected default profit/margin/probe: %v / %v / %v", initial["autolist_min_profit_cny"], initial["autolist_min_margin_pct"], initial["autolist_probe_after_min"])
 	}
 
 	// 2. PUT /api/settings updates autolist fields independently of growth_autopilot_enabled.
@@ -75,6 +75,15 @@ func TestAutolistSettingsAndOpportunitiesAPI(t *testing.T) {
 	router.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid autolist_daily_cap, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+	badProbeBody, _ := json.Marshal(map[string]any{"autolist_probe_after_min": 2})
+	badProbeReq := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(badProbeBody))
+	badProbeReq.Header.Set("Authorization", "Bearer "+cfg.APIToken)
+	badProbeReq.Header.Set("Content-Type", "application/json")
+	badProbeRec := httptest.NewRecorder()
+	router.ServeHTTP(badProbeRec, badProbeReq)
+	if badProbeRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid autolist_probe_after_min, got %d: %s", badProbeRec.Code, badProbeRec.Body.String())
 	}
 
 	// 4. Seed supplier, opportunity_pool, online item, and category_blacklist; test GET /api/autopilot/opportunities.

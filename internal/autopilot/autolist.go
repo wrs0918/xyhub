@@ -110,18 +110,20 @@ type autolistAccount struct {
 }
 
 type opportunityRow struct {
-	id                int64
-	supplierID        int64
-	upstreamSKU       string
-	productID         sql.NullInt64
-	title             string
-	description       string
-	imageURL          string
-	categoryKey       string
-	categoryRisk      string
-	suggestedPriceCNY float64
-	complianceStatus  string
-	score             float64
+	id                 int64
+	supplierID         int64
+	upstreamSKU        string
+	supplierParamsJSON string
+	productID          sql.NullInt64
+	title              string
+	description        string
+	imageURL           string
+	categoryKey        string
+	categoryRisk       string
+	costCNY            float64
+	suggestedPriceCNY  float64
+	complianceStatus   string
+	score              float64
 }
 
 // PauseAutolist disables `autolist_enabled`, records reason in settings & audit_logs,
@@ -501,9 +503,27 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 			return rep, stageErr
 		}
 
+		// P0: Atomically ensure an active supplier-mode `products` fulfillment rule exists
+		// BEFORE calling PublishItem so a paid order can never land on an unbound item.
+		ruleRes, ruleErr := EnsureProductRuleForOpportunity(ctx, store, opp, cfg.MinProfitCNY, nowUTC)
+		if ruleErr != nil {
+			reason := "自动创建发货规则失败（已阻止上架）：" + ruleErr.Error()
+			if _, uErr := store.DB.ExecContext(ctx, `
+				UPDATE opportunity_pool SET status = 'rejected', reject_reason = ?, updated_at = ? WHERE id = ?
+			`, reason, db.FormatUTCTime(nowUTC), opp.id); uErr != nil {
+				slog.Warn("update rejected opportunity after rule error failed", "opp_id", opp.id, "error", uErr)
+			}
+			rep.Rejected++
+			continue
+		}
+		boundProductID := ruleRes.ProductID
+
 		// Enforce RiskGuard mutation rate limit before publishing.
 		if opts.RiskGuard != nil {
 			if rlErr := opts.RiskGuard.EnforceAccountRateLimit(ctx, target.id, 0); rlErr != nil {
+				if ruleRes.DeactivateOnFail {
+					DeactivateOrphanProductRule(ctx, store, boundProductID, nowUTC)
+				}
 				reason := fmt.Sprintf("账号 #%d 触发风控限流：%v", target.id, rlErr)
 				_ = PauseAutolist(ctx, store, opts.NotifySvc, reason)
 				rep.Paused = true
@@ -535,6 +555,9 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		})
 
 		if pubRes == nil || !pubRes.Success || strings.TrimSpace(pubRes.ItemID) == "" {
+			if ruleRes.DeactivateOnFail {
+				DeactivateOrphanProductRule(ctx, store, boundProductID, nowUTC)
+			}
 			errMsg := "发布失败"
 			if pubRes != nil && strings.TrimSpace(pubRes.Message) != "" {
 				errMsg = strings.TrimSpace(pubRes.Message)
@@ -567,21 +590,18 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 			return rep, nil
 		}
 
-		// Publish succeeded! Persist platform_items with last_core_edit_at to activate Phase 0's 7-day cooldown.
+		// Publish succeeded! Persist platform_items bound to boundProductID (never NULL)
+		// and with last_core_edit_at to activate Phase 0's 7-day cooldown.
 		newItemID := strings.TrimSpace(pubRes.ItemID)
 		nowStr := db.FormatUTCTime(nowUTC)
 		imgJSONBytes, _ := json.Marshal([]string{imgRelPath})
-		var prodIDArg any
-		if opp.productID.Valid && opp.productID.Int64 > 0 {
-			prodIDArg = opp.productID.Int64
-		}
 		if _, iErr := store.DB.ExecContext(ctx, `
 			INSERT INTO platform_items (
 				account_id, product_id, item_id, title, description, price_cny, quantity,
 				status, image_urls_json, last_core_edit_at, synced_at, created_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, 1, 'online', ?, ?, ?, ?, ?)
 			ON CONFLICT(account_id, item_id) DO UPDATE SET
-				product_id = COALESCE(excluded.product_id, platform_items.product_id),
+				product_id = excluded.product_id,
 				title = excluded.title,
 				description = excluded.description,
 				price_cny = excluded.price_cny,
@@ -590,7 +610,7 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 				last_core_edit_at = excluded.last_core_edit_at,
 				synced_at = excluded.synced_at,
 				updated_at = excluded.updated_at
-		`, target.id, prodIDArg, newItemID, chosenTitle, desc, opp.suggestedPriceCNY, string(imgJSONBytes), nowStr, nowStr, nowStr, nowStr); iErr != nil {
+		`, target.id, boundProductID, newItemID, chosenTitle, desc, opp.suggestedPriceCNY, string(imgJSONBytes), nowStr, nowStr, nowStr, nowStr); iErr != nil {
 			return rep, fmt.Errorf("persist autolist platform_item %s: %w", newItemID, iErr)
 		}
 
@@ -601,9 +621,9 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		}
 		if _, uErr := store.DB.ExecContext(ctx, `
 			UPDATE opportunity_pool
-			SET status = ?, listed_item_id = ?, listed_account_id = ?, listed_at = ?, reject_reason = '', updated_at = ?
+			SET status = ?, product_id = ?, listed_item_id = ?, listed_title = ?, listed_account_id = ?, listed_at = ?, reject_reason = '', updated_at = ?
 			WHERE id = ?
-		`, newStatus, newItemID, target.id, nowStr, nowStr, opp.id); uErr != nil {
+		`, newStatus, boundProductID, newItemID, chosenTitle, target.id, nowStr, nowStr, opp.id); uErr != nil {
 			return rep, fmt.Errorf("update opportunity_pool %d after publish: %w", opp.id, uErr)
 		}
 
@@ -621,20 +641,20 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		}
 
 		if logErr := store.LogAudit(ctx, "autopilot", "autolist.publish", fmt.Sprintf(
-			"item=%s opp=%d sku=%s category=%s status=%s price=%.2f score=%.1f",
-			newItemID, opp.id, opp.upstreamSKU, opp.categoryKey, newStatus, opp.suggestedPriceCNY, opp.score,
+			"item=%s opp=%d product=%d sku=%s auto_sku=%s category=%s status=%s price=%.2f score=%.1f",
+			newItemID, opp.id, boundProductID, opp.upstreamSKU, ruleRes.SKUCode, opp.categoryKey, newStatus, opp.suggestedPriceCNY, opp.score,
 		)); logErr != nil {
 			slog.Warn("log autolist.publish audit failed", "error", logErr)
 		}
 		if opts.NotifySvc != nil {
-			bindHint := "已关联发货规则"
-			if !opp.productID.Valid || opp.productID.Int64 <= 0 {
-				bindHint = "请在「在售商品」页绑定发货规则"
+			ruleHint := fmt.Sprintf("已自动绑定发货规则 `#%d`（`%s`）", boundProductID, ruleRes.SKUCode)
+			if !ruleRes.CreatedNew {
+				ruleHint = fmt.Sprintf("已复用发货规则 `#%d`（`%s`）", boundProductID, ruleRes.SKUCode)
 			}
 			nCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			opts.NotifySvc.Send(nCtx, "publish_result", "自动扩品已上架新商品",
 				fmt.Sprintf("已上架 **%s**（`%s`），售价 **¥%.2f**，状态：`%s`，得分 **%.1f**。\n> %s",
-					chosenTitle, newItemID, opp.suggestedPriceCNY, newStatus, opp.score, bindHint), false)
+					chosenTitle, newItemID, opp.suggestedPriceCNY, newStatus, opp.score, ruleHint), false)
 			cancel()
 		}
 
@@ -862,9 +882,9 @@ func isAccountAutolistReady(ctx context.Context, store *db.Store, accID int64, n
 
 func loadCandidateOpportunities(ctx context.Context, store *db.Store) ([]opportunityRow, error) {
 	rows, err := store.Reader().QueryContext(ctx, `
-		SELECT id, supplier_id, upstream_sku, product_id, title, COALESCE(description, ''),
-		       COALESCE(image_url, ''), category_key, category_risk, suggested_price_cny,
-		       compliance_status, score
+		SELECT id, supplier_id, upstream_sku, COALESCE(supplier_params_json, '{}'), product_id,
+		       title, COALESCE(description, ''), COALESCE(image_url, ''), category_key, category_risk,
+		       cost_cny, suggested_price_cny, compliance_status, score
 		FROM opportunity_pool
 		WHERE status = 'candidate' AND compliance_status != 'block'
 		ORDER BY score DESC, id ASC
@@ -879,9 +899,9 @@ func loadCandidateOpportunities(ctx context.Context, store *db.Store) ([]opportu
 	for rows.Next() {
 		var o opportunityRow
 		if scanErr := rows.Scan(
-			&o.id, &o.supplierID, &o.upstreamSKU, &o.productID, &o.title, &o.description,
-			&o.imageURL, &o.categoryKey, &o.categoryRisk, &o.suggestedPriceCNY,
-			&o.complianceStatus, &o.score,
+			&o.id, &o.supplierID, &o.upstreamSKU, &o.supplierParamsJSON, &o.productID,
+			&o.title, &o.description, &o.imageURL, &o.categoryKey, &o.categoryRisk,
+			&o.costCNY, &o.suggestedPriceCNY, &o.complianceStatus, &o.score,
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan candidate opportunity: %w", scanErr)
 		}

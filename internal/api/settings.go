@@ -33,6 +33,7 @@ type effectiveSettings struct {
 	AutolistOnlineCap      int      `json:"autolist_online_cap"`
 	AutolistMinProfitCNY   float64  `json:"autolist_min_profit_cny"`
 	AutolistMinMarginPct   float64  `json:"autolist_min_margin_pct"`
+	AutolistProbeAfterMin  int      `json:"autolist_probe_after_min"`
 	MessageJitterEnabled   bool     `json:"message_jitter_enabled"`
 	FXRateUSDCNY         float64  `json:"fx_rate_usd_cny"`
 	WatchdogIntervalSec  int      `json:"watchdog_interval_sec"`
@@ -217,6 +218,7 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		AutolistOnlineCap:      autolistCfg.OnlineCap,
 		AutolistMinProfitCNY:   autolistCfg.MinProfitCNY,
 		AutolistMinMarginPct:   autolistCfg.MinMarginPct,
+		AutolistProbeAfterMin:  autolistCfg.ProbeAfterMin,
 		MessageJitterEnabled:   messageJitterEnabled,
 		FXRateUSDCNY:           fxRate,
 		WatchdogIntervalSec:    watchdogIntervalSec,
@@ -387,6 +389,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		AutolistOnlineCap      *int      `json:"autolist_online_cap"`
 		AutolistMinProfitCNY   *float64  `json:"autolist_min_profit_cny"`
 		AutolistMinMarginPct   *float64  `json:"autolist_min_margin_pct"`
+		AutolistProbeAfterMin  *int      `json:"autolist_probe_after_min"`
 		MessageJitterEnabled   *bool     `json:"message_jitter_enabled"`
 		FXRateUSDCNY         *float64  `json:"fx_rate_usd_cny"`
 		WatchdogIntervalSec  *int      `json:"watchdog_interval_sec"`
@@ -501,6 +504,16 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.Store.SetSetting(ctx, "autolist_min_margin_pct", strconv.FormatFloat(*body.AutolistMinMarginPct, 'f', -1, 64)); err != nil {
 			writeInternalError(w, r, "save autolist_min_margin_pct", err)
+			return
+		}
+	}
+	if body.AutolistProbeAfterMin != nil {
+		if *body.AutolistProbeAfterMin < 5 || *body.AutolistProbeAfterMin > 1440 {
+			writeError(w, http.StatusBadRequest, "autolist_probe_after_min 必须在 5~1440 分钟之间")
+			return
+		}
+		if err := s.Store.SetSetting(ctx, "autolist_probe_after_min", strconv.Itoa(*body.AutolistProbeAfterMin)); err != nil {
+			writeInternalError(w, r, "save autolist_probe_after_min", err)
 			return
 		}
 	}
