@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wrs0918/xyhub/internal/autopilot"
 	"github.com/wrs0918/xyhub/internal/compliance"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/suppliers"
@@ -269,8 +270,9 @@ func isBookOrMerchNoise(title string) bool {
 
 func (s *Server) handleComplianceProbeKeyword(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Keyword   string `json:"keyword"`
-		AccountID *int64 `json:"account_id"`
+		Keyword     string `json:"keyword"`
+		CategoryKey string `json:"category_key"`
+		AccountID   *int64 `json:"account_id"`
 	}
 	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Keyword) == "" {
 		writeError(w, http.StatusBadRequest, "keyword 不能为空")
@@ -339,6 +341,13 @@ func (s *Server) handleComplianceProbeKeyword(w http.ResponseWriter, r *http.Req
 	if len(items) == 0 {
 		verdict = "blocked"
 		msg = "闲鱼实时搜索返回 0 条结果，该词极可能已被平台搜索屏蔽。"
+		if catKey := strings.TrimSpace(body.CategoryKey); catKey != "" {
+			if bErr := autopilot.BlacklistCategory(ctx, s.Store, s.NotifySvc, catKey, 0, fmt.Sprintf("精准搜索探针「%s」返回 0 条（疑似搜索屏蔽）", kw)); bErr != nil {
+				writeInternalError(w, r, "blacklist category on probe failure", bErr)
+				return
+			}
+			msg += fmt.Sprintf(" 已自动拉黑品类「%s」。", catKey)
+		}
 	} else if len(items) >= 2 && bookNoise*4 >= len(items)*3 {
 		verdict = "shadow_filtered"
 		msg = fmt.Sprintf("返回 %d 条中 %d 条为实体书/周边噪声（≥75%%），虚拟数字商品可能被搜索折叠。", len(items), bookNoise)

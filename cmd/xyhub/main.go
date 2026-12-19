@@ -281,6 +281,10 @@ func buildWeComBotHandler(
 			return handleWeComGrowthSwitchCmd(ctx, store, false)
 		case "开启增长", "start-growth":
 			return handleWeComGrowthSwitchCmd(ctx, store, true)
+		case "暂停扩品", "stop-autolist":
+			return handleWeComAutolistSwitchCmd(ctx, store, false)
+		case "开启扩品", "start-autolist":
+			return handleWeComAutolistSwitchCmd(ctx, store, true)
 		case "帮助", "help", "?":
 			return weComHelpMarkdown()
 		default:
@@ -295,7 +299,8 @@ func weComHelpMarkdown() string {
 		"> `保活` / `续期` — 立即对全部启用账号执行会话续期\n" +
 		"> `重登` / `扫码` / `login` — 生成手机端免电脑重登链接并自动监听恢复\n" +
 		"> `待发货` / `补发` — 同步订单并自动补发 24h 内未发货订单\n" +
-		"> `暂停增长` / `开启增长` — 一键紧急熔断或恢复主动增长实验（不影响发货与客服）\n" +
+		"> `暂停增长` / `开启增长` — 一键紧急熔断或恢复主动增长实验（暂停增长会同步停掉自动扩品）\n" +
+		"> `暂停扩品` / `开启扩品` — 单独暂停或恢复 Phase A 自动扩品上架\n" +
 		"> `帮助` / `help` — 查看指令列表"
 }
 
@@ -311,9 +316,35 @@ func handleWeComGrowthSwitchCmd(ctx context.Context, store *db.Store, enable boo
 	}
 	_ = store.LogAudit(ctx, "wecom_bot", "growth_autopilot.toggle", label)
 	if !enable {
-		return "⏸️ **主动增长已紧急暂停**（`growth_autopilot_enabled=false`）。\n> 所有自动实验、主动调价与重发已停止；基础订单同步、AI 客服与自动发货**不受影响**。"
+		if err := store.SetSetting(ctx, "autolist_enabled", "false"); err != nil {
+			return "❌ 暂停自动扩品失败：" + err.Error()
+		}
+		_ = store.LogAudit(ctx, "wecom_bot", "autolist.toggle", "随暂停增长同步暂停")
+		return "⏸️ **主动增长与自动扩品已紧急暂停**（`growth_autopilot_enabled=false`，`autolist_enabled=false`）。\n> 所有自动实验、主动调价、重发与自动扩品上架已停止；基础订单同步、AI 客服与自动发货**不受影响**。"
 	}
-	return "▶️ **主动增长已恢复开启**（`growth_autopilot_enabled=true`）。"
+	return "▶️ **主动增长已恢复开启**（`growth_autopilot_enabled=true`）。\n> 自动扩品保持当前独立开关状态；如需恢复请单独发送 `开启扩品`。"
+}
+
+func handleWeComAutolistSwitchCmd(ctx context.Context, store *db.Store, enable bool) string {
+	val := "false"
+	label := "已暂停"
+	if enable {
+		val = "true"
+		label = "已开启"
+	}
+	if err := store.SetSetting(ctx, "autolist_enabled", val); err != nil {
+		return "❌ 切换自动扩品开关失败：" + err.Error()
+	}
+	if enable {
+		if err := store.SetSetting(ctx, "autolist_paused_reason", ""); err != nil {
+			slog.Warn("clear autolist_paused_reason failed", "error", err)
+		}
+	}
+	_ = store.LogAudit(ctx, "wecom_bot", "autolist.toggle", label)
+	if !enable {
+		return "⏸️ **自动扩品已暂停**（`autolist_enabled=false`）。\n> 不会再自动上架新商品；订单同步、AI 客服与自动发货**不受影响**。"
+	}
+	return "▶️ **自动扩品已开启**（`autolist_enabled=true`）。\n> 仅在 `24小时自动发货` 总开关开启、08:30–22:30 CST 且未达日/在售上限时限速上架。"
 }
 
 func handleWeComStatusCmd(ctx context.Context, cfg *config.Settings, store *db.Store, connMgr *xianyu.ConnectionManager) string {
@@ -326,6 +357,11 @@ func handleWeComStatusCmd(ctx context.Context, cfg *config.Settings, store *db.S
 	growthText := "关闭"
 	if growthEnabled {
 		growthText = "开启"
+	}
+	autolistEnabled, _ := store.IsAutolistEnabled(ctx, false)
+	autolistText := "关闭"
+	if autolistEnabled {
+		autolistText = "开启"
 	}
 
 	nowUTC := db.NowUTC()
@@ -362,7 +398,7 @@ func handleWeComStatusCmd(ctx context.Context, cfg *config.Settings, store *db.S
 
 	var sb strings.Builder
 	sb.WriteString("**📊 xyhub 系统运行状态**\n")
-	sb.WriteString(fmt.Sprintf("> 自动履约开关：**%s** | 主动增长开关：**%s** | 待发货订单：**%d** 笔\n", autoText, growthText, pendingCount))
+	sb.WriteString(fmt.Sprintf("> 自动履约开关：**%s** | 主动增长开关：**%s** | 自动扩品开关：**%s** | 待发货订单：**%d** 笔\n", autoText, growthText, autolistText, pendingCount))
 
 	rows, err := store.Reader().QueryContext(ctx, `
 		SELECT id, account_id, nickname, cookie_status, enabled,

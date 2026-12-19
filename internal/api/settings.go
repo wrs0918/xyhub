@@ -28,6 +28,11 @@ var defaultNotifyEvents = []string{
 type effectiveSettings struct {
 	AutomationEnabled      bool     `json:"automation_enabled"`
 	GrowthAutopilotEnabled bool     `json:"growth_autopilot_enabled"`
+	AutolistEnabled        bool     `json:"autolist_enabled"`
+	AutolistDailyCap       int      `json:"autolist_daily_cap"`
+	AutolistOnlineCap      int      `json:"autolist_online_cap"`
+	AutolistMinProfitCNY   float64  `json:"autolist_min_profit_cny"`
+	AutolistMinMarginPct   float64  `json:"autolist_min_margin_pct"`
 	MessageJitterEnabled   bool     `json:"message_jitter_enabled"`
 	FXRateUSDCNY         float64  `json:"fx_rate_usd_cny"`
 	WatchdogIntervalSec  int      `json:"watchdog_interval_sec"`
@@ -75,6 +80,10 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	}
 	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg.AutomationEnabled)
 	growthEnabled, _ := s.Store.IsGrowthAutopilotEnabled(ctx, false)
+	autolistCfg, alErr := s.Store.GetAutolistConfig(ctx)
+	if alErr != nil {
+		return nil, alErr
+	}
 
 	getOr := func(key, fallback string) string {
 		v, found, _ := s.Store.GetSetting(ctx, key, "")
@@ -203,6 +212,11 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	return &effectiveSettings{
 		AutomationEnabled:      autoEnabled,
 		GrowthAutopilotEnabled: growthEnabled,
+		AutolistEnabled:        autolistCfg.Enabled,
+		AutolistDailyCap:       autolistCfg.DailyCap,
+		AutolistOnlineCap:      autolistCfg.OnlineCap,
+		AutolistMinProfitCNY:   autolistCfg.MinProfitCNY,
+		AutolistMinMarginPct:   autolistCfg.MinMarginPct,
 		MessageJitterEnabled:   messageJitterEnabled,
 		FXRateUSDCNY:           fxRate,
 		WatchdogIntervalSec:    watchdogIntervalSec,
@@ -368,6 +382,11 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AutomationEnabled      *bool     `json:"automation_enabled"`
 		GrowthAutopilotEnabled *bool     `json:"growth_autopilot_enabled"`
+		AutolistEnabled        *bool     `json:"autolist_enabled"`
+		AutolistDailyCap       *int      `json:"autolist_daily_cap"`
+		AutolistOnlineCap      *int      `json:"autolist_online_cap"`
+		AutolistMinProfitCNY   *float64  `json:"autolist_min_profit_cny"`
+		AutolistMinMarginPct   *float64  `json:"autolist_min_margin_pct"`
 		MessageJitterEnabled   *bool     `json:"message_jitter_enabled"`
 		FXRateUSDCNY         *float64  `json:"fx_rate_usd_cny"`
 		WatchdogIntervalSec  *int      `json:"watchdog_interval_sec"`
@@ -428,6 +447,62 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			val = "true"
 		}
 		_ = s.Store.SetSetting(ctx, "growth_autopilot_enabled", val)
+	}
+	if body.AutolistEnabled != nil {
+		val := "false"
+		if *body.AutolistEnabled {
+			val = "true"
+		}
+		if err := s.Store.SetSetting(ctx, "autolist_enabled", val); err != nil {
+			writeInternalError(w, r, "save autolist_enabled", err)
+			return
+		}
+		if *body.AutolistEnabled {
+			if err := s.Store.SetSetting(ctx, "autolist_paused_reason", ""); err != nil {
+				writeInternalError(w, r, "clear autolist_paused_reason", err)
+				return
+			}
+		}
+	}
+	if body.AutolistDailyCap != nil {
+		if *body.AutolistDailyCap < 1 || *body.AutolistDailyCap > 25 {
+			writeError(w, http.StatusBadRequest, "autolist_daily_cap 必须在 1~25 之间")
+			return
+		}
+		if err := s.Store.SetSetting(ctx, "autolist_daily_cap", strconv.Itoa(*body.AutolistDailyCap)); err != nil {
+			writeInternalError(w, r, "save autolist_daily_cap", err)
+			return
+		}
+	}
+	if body.AutolistOnlineCap != nil {
+		if *body.AutolistOnlineCap < 1 || *body.AutolistOnlineCap > 50 {
+			writeError(w, http.StatusBadRequest, "autolist_online_cap 必须在 1~50 之间")
+			return
+		}
+		if err := s.Store.SetSetting(ctx, "autolist_online_cap", strconv.Itoa(*body.AutolistOnlineCap)); err != nil {
+			writeInternalError(w, r, "save autolist_online_cap", err)
+			return
+		}
+	}
+	if body.AutolistMinProfitCNY != nil {
+		if *body.AutolistMinProfitCNY < 0 || *body.AutolistMinProfitCNY > 10000 {
+			writeError(w, http.StatusBadRequest, "autolist_min_profit_cny 必须在 0~10000 之间")
+			return
+		}
+		if err := s.Store.SetSetting(ctx, "autolist_min_profit_cny", strconv.FormatFloat(*body.AutolistMinProfitCNY, 'f', -1, 64)); err != nil {
+			writeInternalError(w, r, "save autolist_min_profit_cny", err)
+			return
+		}
+	}
+	if body.AutolistMinMarginPct != nil {
+		if *body.AutolistMinMarginPct < 0 || *body.AutolistMinMarginPct > 95 {
+			writeError(w, http.StatusBadRequest, "autolist_min_margin_pct 必须在 0~95 之间")
+			return
+		}
+		if err := s.Store.SetSetting(ctx, "autolist_min_margin_pct", strconv.FormatFloat(*body.AutolistMinMarginPct, 'f', -1, 64)); err != nil {
+			writeInternalError(w, r, "save autolist_min_margin_pct", err)
+			return
+		}
 	}
 	if body.PolishDailyCap != nil {
 		n := *body.PolishDailyCap
@@ -603,6 +678,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	s.EmitEvent("settings.updated", map[string]any{
 		"automation_enabled": eff.AutomationEnabled,
+		"autolist_enabled":   eff.AutolistEnabled,
 	})
 	writeJSON(w, http.StatusOK, eff.redactedForAPI(body.RegenerateAPIToken))
 }

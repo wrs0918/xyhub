@@ -545,7 +545,10 @@ func (s *Server) Router() http.Handler {
 			// Settings, Notifications & Audit Logs
 			priv.Get("/settings", s.handleGetSettings)
 			priv.Patch("/settings", s.handlePatchSettings)
+			priv.Put("/settings", s.handlePatchSettings)
 			priv.Post("/settings/test-notify", s.handleTestNotify)
+			priv.Get("/autopilot/opportunities", s.handleAutopilotOpportunities)
+			priv.Post("/autopilot/scan", s.handleAutopilotScan)
 			priv.Get("/notifications/channels", s.handleListNotificationChannels)
 			priv.Put("/notifications/channels/{id}", s.handleUpdateNotificationChannel)
 			priv.Post("/notifications/channels/{id}/test", s.handleTestNotificationChannel)

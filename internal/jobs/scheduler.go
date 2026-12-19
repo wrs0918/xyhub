@@ -56,6 +56,7 @@ type Scheduler struct {
 	cancel         context.CancelFunc
 	wg             sync.WaitGroup
 	lastWatchdogAt     time.Time
+	lastDiscoveryDate  string
 	retryBackoff       map[int64]orderRetryState
 	lastPolishAt       map[int64]time.Time
 	polishNextInterval map[int64]time.Duration
@@ -69,6 +70,7 @@ type Scheduler struct {
 	watchdogRunning  atomic.Bool
 	maintRunning     atomic.Bool
 	keepAliveRunning atomic.Bool
+	autolistRunning  atomic.Bool
 }
 
 // NewScheduler constructs a background job scheduler.
@@ -144,6 +146,9 @@ func (s *Scheduler) Start(ctx context.Context) {
 
 	// 5. Maintenance loop: polish / auto-rate / scheduled drafts (every 5 minutes when automation_enabled=true)
 	s.spawnLoop(runCtx, 5*time.Minute, 4*time.Minute, s.maintenanceTick)
+
+	// 5b. Phase A auto-list flywheel loop (every 15 minutes; strictly gated by automation_enabled && autolist_enabled)
+	s.spawnLoop(runCtx, 15*time.Minute, 4*time.Minute, s.autolistTick)
 
 	// 6. Session Keep-Alive loop: every 25 minutes + initial run 45s after boot
 	s.wg.Add(1)
