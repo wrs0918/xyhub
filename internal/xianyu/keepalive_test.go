@@ -352,3 +352,102 @@ func TestXianyuLive_ZombieWSAuthProbeDisconnects(t *testing.T) {
 		t.Fatalf("expected LWP auth probe disconnect error, got: %v", runErr)
 	}
 }
+
+func TestRenewAccountSession_ClearsStaleLastErrorAndCircuitOnSuccess(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "40002", "unb=40002; cookie2=c2_init; _m_h5_tk=tk_init_1")
+
+	// Seed stale last_error alongside cookie_status='valid' and failed keepalive fields.
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	if _, err := store.DB.ExecContext(ctx, `
+		UPDATE accounts
+		SET cookie_status = 'valid', last_error = 'FAIL_SYS_SESSION_EXPIRED::Session过期',
+		    keepalive_status = 'failed', keepalive_error = 'old keepalive error', updated_at = ?
+		WHERE id = ?
+	`, nowStr, accID); err != nil {
+		t.Fatalf("seed stale error: %v", err)
+	}
+
+	guard := NewRiskGuard(time.Millisecond, nil)
+	guard.OpenCircuit(accID)
+
+	var rotateCookie atomicBool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hasLogin.do" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":{"success":true}}`))
+			return
+		}
+		if rotateCookie.Load() {
+			w.Header().Add("Set-Cookie", "cookie2=c2_rotated; Path=/; Domain=.goofish.com")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ret":["SUCCESS::调用成功"],"data":{"accessToken":"tok-ok"}}`))
+	}))
+	defer srv.Close()
+
+	origHasLogin := passportHasLoginURL
+	passportHasLoginURL = srv.URL + "/hasLogin.do"
+	defer func() { passportHasLoginURL = origHasLogin }()
+
+	for _, tc := range []struct {
+		name   string
+		rotate bool
+	}{
+		{name: "non-rotated", rotate: false},
+		{name: "rotated", rotate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rotateCookie.Store(tc.rotate)
+			if _, err := store.DB.ExecContext(ctx, `
+				UPDATE accounts
+				SET cookie_status = 'valid', last_error = 'FAIL_SYS_SESSION_EXPIRED::Session过期',
+				    keepalive_status = 'failed', keepalive_error = 'old keepalive error'
+				WHERE id = ?
+			`, accID); err != nil {
+				t.Fatalf("re-seed stale error: %v", err)
+			}
+			guard.OpenCircuit(accID)
+
+			res := RenewAccountSession(ctx, store, guard, accID, &MTOPOptions{
+				BaseURL:    srv.URL,
+				HTTPClient: srv.Client(),
+			})
+			if !res.Success {
+				t.Fatalf("expected RenewAccountSession success, got %+v", res)
+			}
+			if open, _ := guard.IsCircuitOpen(accID); open {
+				t.Fatalf("expected RiskGuard circuit to be cleared on keepalive success")
+			}
+
+			var cookieStatus, kaStatus, kaErr, lastErr string
+			if err := store.DB.QueryRowContext(ctx, `
+				SELECT cookie_status, keepalive_status, keepalive_error, last_error FROM accounts WHERE id = ?
+			`, accID).Scan(&cookieStatus, &kaStatus, &kaErr, &lastErr); err != nil {
+				t.Fatalf("query account: %v", err)
+			}
+			if cookieStatus != "valid" || kaStatus != "ok" || kaErr != "" || lastErr != "" {
+				t.Fatalf("unexpected account state after %s keepalive: cookie_status=%q keepalive_status=%q keepalive_error=%q last_error=%q",
+					tc.name, cookieStatus, kaStatus, kaErr, lastErr)
+			}
+		})
+	}
+}
+
+type atomicBool struct {
+	mu sync.Mutex
+	v  bool
+}
+
+func (b *atomicBool) Load() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.v
+}
+
+func (b *atomicBool) Store(v bool) {
+	b.mu.Lock()
+	b.v = v
+	b.mu.Unlock()
+}

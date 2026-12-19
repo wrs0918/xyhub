@@ -1248,7 +1248,7 @@ func persistBrowserCookies(ctx context.Context, store *db.Store, accountDBID int
 	if rotated {
 		_, err := store.DB.ExecContext(ctx, `
 			UPDATE accounts
-			SET cookie_status = 'valid', keepalive_status = 'ok', keepalive_error = '',
+			SET cookie_status = 'valid', keepalive_status = 'ok', keepalive_error = '', last_error = '',
 			    last_keepalive_at = ?, session_refreshed_at = ?, updated_at = ?
 			WHERE id = ?
 		`, nowStr, nowStr, nowStr, accountDBID)
@@ -1256,7 +1256,7 @@ func persistBrowserCookies(ctx context.Context, store *db.Store, accountDBID int
 	}
 	_, err := store.DB.ExecContext(ctx, `
 		UPDATE accounts
-		SET cookie_status = 'valid', keepalive_status = 'ok', keepalive_error = '',
+		SET cookie_status = 'valid', keepalive_status = 'ok', keepalive_error = '', last_error = '',
 		    last_keepalive_at = ?, updated_at = ?
 		WHERE id = ?
 	`, nowStr, nowStr, accountDBID)

@@ -683,3 +683,35 @@ func TestBrowserKeeper_FallbackGetAllCookiesStopAndJSONContract(t *testing.T) {
 	}
 }
 
+func TestPersistBrowserCookies_ClearsStaleLastError(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	accID := insertTestAccount(t, store, "80004", "unb=80004; cookie2=init")
+
+	for _, rotated := range []bool{true, false} {
+		if _, err := store.DB.ExecContext(ctx, `
+			UPDATE accounts
+			SET cookie_status = 'expired', keepalive_status = 'failed',
+			    keepalive_error = 'old browser error', last_error = 'FAIL_SYS_SESSION_EXPIRED::Session过期'
+			WHERE id = ?
+		`, accID); err != nil {
+			t.Fatalf("seed stale error (rotated=%v): %v", rotated, err)
+		}
+
+		if err := persistBrowserCookies(ctx, store, accID, "unb=80004; cookie2=fresh", rotated); err != nil {
+			t.Fatalf("persistBrowserCookies(rotated=%v): %v", rotated, err)
+		}
+
+		var cookieStatus, kaStatus, kaErr, lastErr string
+		if err := store.DB.QueryRowContext(ctx, `
+			SELECT cookie_status, keepalive_status, keepalive_error, last_error FROM accounts WHERE id = ?
+		`, accID).Scan(&cookieStatus, &kaStatus, &kaErr, &lastErr); err != nil {
+			t.Fatalf("query account: %v", err)
+		}
+		if cookieStatus != "valid" || kaStatus != "ok" || kaErr != "" || lastErr != "" {
+			t.Fatalf("unexpected state after persistBrowserCookies(rotated=%v): cookie_status=%q keepalive_status=%q keepalive_error=%q last_error=%q",
+				rotated, cookieStatus, kaStatus, kaErr, lastErr)
+		}
+	}
+}
+

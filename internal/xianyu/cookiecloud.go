@@ -429,6 +429,11 @@ func ApplyCookieCloudPayload(
 				slog.Warn("reset account cookie_status before cookiecloud merge failed", "account_id", accDBID, "err", uErr)
 			}
 		}
+		if _, uErr := store.DB.ExecContext(ctx, `
+			UPDATE accounts SET keepalive_status = 'ok', keepalive_error = '' WHERE id = ?
+		`, accDBID); uErr != nil {
+			slog.Warn("clear account keepalive_error on cookiecloud sync failed", "account_id", accDBID, "err", uErr)
+		}
 		if err := UpdateAccountCookiesByDBID(ctx, store, accDBID, cookieHeader); err != nil {
 			return nil, fmt.Errorf("更新账号 Cookie 失败: %w", err)
 		}

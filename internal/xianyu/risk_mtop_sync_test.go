@@ -139,3 +139,64 @@ func TestSyncAccountItems_BackfillsProductIDOnExistingRow(t *testing.T) {
 		t.Fatalf("expected product_id=%d to be backfilled, got %+v", prodID, gotProdID)
 	}
 }
+
+func TestRiskGuard_SuccessClearsStaleLastErrorEvenWhenAlreadyValid(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	defer store.Close()
+
+	accID := insertTestAccount(t, store, "10002", "unb=10002; cookie2=ok")
+	if _, err := store.DB.ExecContext(ctx, `
+		UPDATE accounts SET cookie_status = 'valid', last_error = 'FAIL_SYS_SESSION_EXPIRED::Session过期' WHERE id = ?
+	`, accID); err != nil {
+		t.Fatalf("seed stale last_error: %v", err)
+	}
+
+	var recoveryCalls atomic.Int32
+	guard := NewRiskGuard(time.Millisecond, nil)
+	guard.OnRecovery = func(ctx context.Context, id int64, nickname string) {
+		recoveryCalls.Add(1)
+	}
+
+	// Case 1: cookie_status is already 'valid', but last_error is stale and circuit is open.
+	guard.OpenCircuit(accID)
+	if status := guard.InspectPlatformResultForRisk(ctx, store, accID, map[string]any{"success": true}); status != "valid" {
+		t.Fatalf("expected status=valid, got %q", status)
+	}
+	if open, _ := guard.IsCircuitOpen(accID); open {
+		t.Fatalf("expected circuit breaker to be cleared even when cookie_status was already valid")
+	}
+	if recoveryCalls.Load() != 0 {
+		t.Fatalf("expected OnRecovery not to fire when wasDown=false, got %d", recoveryCalls.Load())
+	}
+	var lastErr string
+	if err := store.DB.QueryRowContext(ctx, `SELECT last_error FROM accounts WHERE id = ?`, accID).Scan(&lastErr); err != nil {
+		t.Fatalf("query last_error: %v", err)
+	}
+	if lastErr != "" {
+		t.Fatalf("expected stale last_error to be cleared, got %q", lastErr)
+	}
+
+	// Case 2: cookie_status is 'expired' (wasDown=true) -> clears last_error, circuit, AND invokes OnRecovery once.
+	if _, err := store.DB.ExecContext(ctx, `
+		UPDATE accounts SET cookie_status = 'expired', last_error = 'FAIL_SYS_SESSION_EXPIRED::Session过期' WHERE id = ?
+	`, accID); err != nil {
+		t.Fatalf("seed expired state: %v", err)
+	}
+	guard.OpenCircuit(accID)
+	if status := guard.InspectPlatformResultForRisk(ctx, store, accID, map[string]any{"success": true}); status != "valid" {
+		t.Fatalf("expected status=valid, got %q", status)
+	}
+	if open, _ := guard.IsCircuitOpen(accID); open {
+		t.Fatalf("expected circuit breaker to be cleared on recovery")
+	}
+	if recoveryCalls.Load() != 1 {
+		t.Fatalf("expected OnRecovery to fire once when wasDown=true, got %d", recoveryCalls.Load())
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT last_error FROM accounts WHERE id = ?`, accID).Scan(&lastErr); err != nil {
+		t.Fatalf("query last_error after recovery: %v", err)
+	}
+	if lastErr != "" {
+		t.Fatalf("expected last_error to be cleared on recovery, got %q", lastErr)
+	}
+}

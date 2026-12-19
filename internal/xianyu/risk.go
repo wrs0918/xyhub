@@ -254,21 +254,13 @@ func (g *RiskGuard) InspectPlatformResultForRisk(ctx context.Context, store *db.
 			wasDown := prevStatus.String == "expired" || prevStatus.String == "risk_control"
 
 			nowStr := db.FormatUTCTime(db.NowUTC())
-			if wasDown {
-				g.mu.Lock()
-				delete(g.circuitOpenUntil, accountDBID)
-				g.mu.Unlock()
-				if _, uErr := store.DB.ExecContext(ctx, `
-					UPDATE accounts SET cookie_status = 'valid', last_error = '', last_seen_at = ?, updated_at = ? WHERE id = ?
-				`, nowStr, nowStr, accountDBID); uErr != nil {
-					slog.Warn("clear recovered account risk status failed", "account_id", accountDBID, "err", uErr)
-				}
-			} else {
-				if _, uErr := store.DB.ExecContext(ctx, `
-					UPDATE accounts SET cookie_status = 'valid', last_seen_at = ?, updated_at = ? WHERE id = ?
-				`, nowStr, nowStr, accountDBID); uErr != nil {
-					slog.Warn("update account valid seen status failed", "account_id", accountDBID, "err", uErr)
-				}
+			g.mu.Lock()
+			delete(g.circuitOpenUntil, accountDBID)
+			g.mu.Unlock()
+			if _, uErr := store.DB.ExecContext(ctx, `
+				UPDATE accounts SET cookie_status = 'valid', last_error = '', last_seen_at = ?, updated_at = ? WHERE id = ?
+			`, nowStr, nowStr, accountDBID); uErr != nil {
+				slog.Warn("clear recovered account risk status failed", "account_id", accountDBID, "err", uErr)
 			}
 
 			if wasDown && g.OnRecovery != nil {

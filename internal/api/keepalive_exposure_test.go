@@ -378,3 +378,40 @@ func TestExposureInsightsDiagnosisAndNotificationLogs(t *testing.T) {
 		t.Fatalf("unexpected older log: %+v", logs[1])
 	}
 }
+
+func TestReplaceAccountCookie_ClearsLastErrorAndKeepaliveError(t *testing.T) {
+	srv, router, cfg := setupTestServer(t)
+	authHeaders := map[string]string{"Authorization": "Bearer " + cfg.APIToken}
+	ctx := context.Background()
+	nowStr := db.FormatUTCTime(db.NowUTC())
+
+	res, err := srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO accounts (
+			account_id, nickname, cookie, seller_type, enabled, ws_connected, status,
+			cookie_status, last_error, keepalive_status, keepalive_error, created_at, updated_at
+		) VALUES ('30001', '替换测试号', 'unb=30001; cookie2=old', 'personal', 1, 0, 'offline',
+		          'expired', 'FAIL_SYS_SESSION_EXPIRED::Session过期', 'failed', 'keepalive failed', ?, ?)
+	`, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	accID, _ := res.LastInsertId()
+
+	rec := doJSON(t, router, http.MethodPut, fmt.Sprintf("/api/accounts/%d/cookie", accID), map[string]any{
+		"cookie": "unb=30001; cookie2=new_valid_cookie",
+	}, authHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/accounts/%d/cookie = %d: %s", accID, rec.Code, rec.Body.String())
+	}
+
+	var cookieStatus, lastErr, kaStatus, kaErr string
+	if err := srv.Store.DB.QueryRowContext(ctx, `
+		SELECT cookie_status, last_error, keepalive_status, keepalive_error FROM accounts WHERE id = ?
+	`, accID).Scan(&cookieStatus, &lastErr, &kaStatus, &kaErr); err != nil {
+		t.Fatalf("query account: %v", err)
+	}
+	if cookieStatus != "valid" || lastErr != "" || kaStatus != "ok" || kaErr != "" {
+		t.Fatalf("unexpected account state after replace cookie: cookie_status=%q last_error=%q keepalive_status=%q keepalive_error=%q",
+			cookieStatus, lastErr, kaStatus, kaErr)
+	}
+}

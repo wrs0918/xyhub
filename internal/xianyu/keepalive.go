@@ -462,7 +462,13 @@ func RenewAccountSession(ctx context.Context, store *db.Store, guard *RiskGuard,
 		cookieRotated = true
 	}
 
-	// Stage (c): Persist merged cookies & update accounts keepalive columns
+	// Stage (c): On success, let RiskGuard observe any prior expired/risk_control state
+	// BEFORE persisting rotated cookies (which flips cookie_status to 'valid').
+	if mtopRes.Success && guard != nil {
+		guard.InspectMTOPResult(ctx, store, accountDBID, mtopRes)
+	}
+
+	// Persist merged cookies & update accounts keepalive columns
 	if cookieRotated {
 		if err := UpdateAccountCookiesByDBID(ctx, store, accountDBID, currentCookie); err != nil {
 			slog.Error("persist rotated keepalive cookies failed", "account_id", accountDBID, "err", err)
@@ -479,7 +485,7 @@ func RenewAccountSession(ctx context.Context, store *db.Store, guard *RiskGuard,
 			result.Message = "会话保活成功（Cookie 已刷新）"
 			if _, uErr := store.DB.ExecContext(ctx, `
 				UPDATE accounts
-				SET last_keepalive_at = ?, keepalive_status = 'ok', keepalive_error = '',
+				SET last_keepalive_at = ?, keepalive_status = 'ok', keepalive_error = '', last_error = '',
 				    session_refreshed_at = ?, cookie_status = 'valid', updated_at = ?
 				WHERE id = ?
 			`, checkedAt, checkedAt, checkedAt, accountDBID); uErr != nil {
@@ -489,7 +495,7 @@ func RenewAccountSession(ctx context.Context, store *db.Store, guard *RiskGuard,
 			result.Message = "会话保活成功"
 			if _, uErr := store.DB.ExecContext(ctx, `
 				UPDATE accounts
-				SET last_keepalive_at = ?, keepalive_status = 'ok', keepalive_error = '',
+				SET last_keepalive_at = ?, keepalive_status = 'ok', keepalive_error = '', last_error = '',
 				    cookie_status = 'valid', updated_at = ?
 				WHERE id = ?
 			`, checkedAt, checkedAt, accountDBID); uErr != nil {

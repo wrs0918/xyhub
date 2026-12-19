@@ -179,7 +179,10 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	err := s.Store.DB.QueryRowContext(ctx, `SELECT id FROM accounts WHERE account_id = ?`, accKey).Scan(&existingID)
 	if err == nil {
 		_, err = s.Store.DB.ExecContext(ctx, `
-			UPDATE accounts SET nickname = ?, cookie = ?, cookie_status = 'valid', last_error = '', updated_at = ? WHERE id = ?
+			UPDATE accounts
+			SET nickname = ?, cookie = ?, cookie_status = 'valid', last_error = '',
+			    keepalive_status = 'ok', keepalive_error = '', updated_at = ?
+			WHERE id = ?
 		`, nick, sealedCookie, nowStr, existingID)
 		if err != nil {
 			writeInternalError(w, r, "api", err)
@@ -325,11 +328,17 @@ func (s *Server) handleReplaceCookie(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Nickname != nil && strings.TrimSpace(*body.Nickname) != "" {
 		_, err = s.Store.DB.ExecContext(ctx, `
-			UPDATE accounts SET cookie = ?, nickname = ?, cookie_status = 'valid', last_error = '', updated_at = ? WHERE id = ?
+			UPDATE accounts
+			SET cookie = ?, nickname = ?, cookie_status = 'valid', last_error = '',
+			    keepalive_status = 'ok', keepalive_error = '', updated_at = ?
+			WHERE id = ?
 		`, sealedCookie, strings.TrimSpace(*body.Nickname), nowStr, id)
 	} else {
 		_, err = s.Store.DB.ExecContext(ctx, `
-			UPDATE accounts SET cookie = ?, cookie_status = 'valid', last_error = '', updated_at = ? WHERE id = ?
+			UPDATE accounts
+			SET cookie = ?, cookie_status = 'valid', last_error = '',
+			    keepalive_status = 'ok', keepalive_error = '', updated_at = ?
+			WHERE id = ?
 		`, sealedCookie, nowStr, id)
 	}
 	if err != nil {
@@ -405,9 +414,20 @@ func (s *Server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
 	if !capRes.Success {
 		errText = capRes.Message
 	}
-	if _, uErr := s.Store.DB.ExecContext(ctx, `
-		UPDATE accounts SET seller_type = ?, cookie_status = ?, last_seen_at = ?, last_error = ?, updated_at = ? WHERE id = ?
-	`, sellerType, cookieStatus, nowStr, errText, nowStr, id); uErr != nil {
+	var uErr error
+	if capRes.Success {
+		_, uErr = s.Store.DB.ExecContext(ctx, `
+			UPDATE accounts
+			SET seller_type = ?, cookie_status = 'valid', last_seen_at = ?, last_error = '',
+			    keepalive_status = 'ok', keepalive_error = '', updated_at = ?
+			WHERE id = ?
+		`, sellerType, nowStr, nowStr, id)
+	} else {
+		_, uErr = s.Store.DB.ExecContext(ctx, `
+			UPDATE accounts SET seller_type = ?, cookie_status = ?, last_seen_at = ?, last_error = ?, updated_at = ? WHERE id = ?
+		`, sellerType, cookieStatus, nowStr, errText, nowStr, id)
+	}
+	if uErr != nil {
 		slog.Error("update account capability verify result failed", "account_id", id, "err", uErr)
 		writeInternalError(w, r, "保存验证状态失败", uErr)
 		return
