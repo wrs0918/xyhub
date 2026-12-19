@@ -103,4 +103,56 @@ func TestEnsureAutopilotMigrations_IdempotentAndSeedsBuckets(t *testing.T) {
 	if err != nil || !enabled {
 		t.Fatalf("expected growth_autopilot_enabled=true, got enabled=%v err=%v", enabled, err)
 	}
+
+	// Verify Phase A tables: opportunity_pool & category_blacklist.
+	for _, tbl := range []string{"opportunity_pool", "category_blacklist"} {
+		var name string
+		if err := store.DB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
+			t.Fatalf("missing phase-a table %s: %v", tbl, err)
+		}
+	}
+
+	// Verify UNIQUE(supplier_id, upstream_sku) on opportunity_pool and default channel='xianyu'.
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO opportunity_pool (supplier_id, upstream_sku, title, created_at, updated_at)
+		VALUES (1, 'sku-1', 'Test Opportunity', ?, ?)
+	`, nowStr, nowStr); err != nil {
+		t.Fatalf("insert opportunity_pool #1: %v", err)
+	}
+	var oppCh, oppStatus string
+	if err := store.DB.QueryRowContext(ctx, `SELECT channel, status FROM opportunity_pool WHERE supplier_id = 1 AND upstream_sku = 'sku-1'`).Scan(&oppCh, &oppStatus); err != nil {
+		t.Fatalf("query opportunity_pool: %v", err)
+	}
+	if oppCh != "xianyu" || oppStatus != "candidate" {
+		t.Fatalf("expected opportunity default channel=xianyu status=candidate, got %s/%s", oppCh, oppStatus)
+	}
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO opportunity_pool (supplier_id, upstream_sku, title, created_at, updated_at)
+		VALUES (1, 'sku-1', 'Duplicate Opportunity', ?, ?)
+	`, nowStr, nowStr); err == nil {
+		t.Fatalf("expected UNIQUE constraint error on duplicate (supplier_id, upstream_sku)")
+	}
+
+	// Verify autolist_enabled is independent of growth_autopilot_enabled and defaults to false.
+	alEnabled, err := store.IsAutolistEnabled(ctx, false)
+	if err != nil || alEnabled {
+		t.Fatalf("expected autolist_enabled=false even when growth_autopilot_enabled=true, got enabled=%v err=%v", alEnabled, err)
+	}
+	cfg, err := store.GetAutolistConfig(ctx)
+	if err != nil {
+		t.Fatalf("GetAutolistConfig: %v", err)
+	}
+	if cfg.Enabled || cfg.DailyCap != 2 || cfg.OnlineCap != 25 || cfg.MinProfitCNY != 5.0 || cfg.MinMarginPct != 30.0 {
+		t.Fatalf("unexpected default AutolistConfig: %+v", cfg)
+	}
+	if err := store.SetSetting(ctx, "autolist_enabled", "true"); err != nil {
+		t.Fatalf("set autolist_enabled: %v", err)
+	}
+	if err := store.SetSetting(ctx, "growth_autopilot_enabled", "false"); err != nil {
+		t.Fatalf("set growth_autopilot_enabled=false: %v", err)
+	}
+	alEnabled, err = store.IsAutolistEnabled(ctx, false)
+	if err != nil || !alEnabled {
+		t.Fatalf("expected autolist_enabled=true independently of growth_autopilot_enabled=false, got enabled=%v err=%v", alEnabled, err)
+	}
 }

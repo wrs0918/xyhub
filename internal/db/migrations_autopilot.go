@@ -121,6 +121,51 @@ func EnsureAutopilotMigrations(ctx context.Context, sqlDB *sql.DB) error {
 			pause_reason TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL
 		)`,
+
+		// Phase A: Auto-list flywheel opportunity pool & category blacklist.
+		`CREATE TABLE IF NOT EXISTS opportunity_pool (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			channel TEXT NOT NULL DEFAULT 'xianyu',
+			supplier_id INTEGER NOT NULL,
+			upstream_sku TEXT NOT NULL,
+			product_id INTEGER,
+			title TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			image_url TEXT NOT NULL DEFAULT '',
+			category_key TEXT NOT NULL DEFAULT '',
+			category_risk TEXT NOT NULL DEFAULT 'unknown',
+			cost_cny REAL NOT NULL DEFAULT 0,
+			suggested_price_cny REAL NOT NULL DEFAULT 0,
+			est_net_profit_cny REAL NOT NULL DEFAULT 0,
+			est_margin_pct REAL NOT NULL DEFAULT 0,
+			refund_risk_cny REAL NOT NULL DEFAULT 0,
+			demand_score REAL NOT NULL DEFAULT 0,
+			upstream_stock INTEGER,
+			in_stock INTEGER NOT NULL DEFAULT 0,
+			peer_count INTEGER NOT NULL DEFAULT 0,
+			peer_median_price_cny REAL,
+			peer_want_sum INTEGER NOT NULL DEFAULT 0,
+			compliance_status TEXT NOT NULL DEFAULT 'pending',
+			score REAL NOT NULL DEFAULT 0,
+			score_breakdown_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL DEFAULT 'candidate',
+			reject_reason TEXT NOT NULL DEFAULT '',
+			violation_reason TEXT NOT NULL DEFAULT '',
+			listed_item_id TEXT NOT NULL DEFAULT '',
+			listed_account_id INTEGER,
+			listed_at TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(supplier_id, upstream_sku)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_opportunity_pool_status_score ON opportunity_pool(status, score DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_opportunity_pool_category ON opportunity_pool(category_key, status)`,
+
+		`CREATE TABLE IF NOT EXISTS category_blacklist (
+			category_key TEXT PRIMARY KEY,
+			reason TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		)`,
 	}
 	for _, ddl := range tableDDLs {
 		if _, err := sqlDB.ExecContext(ctx, ddl); err != nil {

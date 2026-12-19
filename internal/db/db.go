@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -349,6 +350,15 @@ func (s *Store) InvalidateSettingsCache() {
 	s.settingsMu.Unlock()
 }
 
+func parseBoolSetting(raw string) bool {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsAutomationEnabled reads the DB-persisted `automation_enabled` switch,
 // falling back to envDefault when not present in the database.
 func (s *Store) IsAutomationEnabled(ctx context.Context, envDefault bool) (bool, error) {
@@ -359,12 +369,7 @@ func (s *Store) IsAutomationEnabled(ctx context.Context, envDefault bool) (bool,
 	if !found {
 		return envDefault, nil
 	}
-	switch strings.TrimSpace(strings.ToLower(raw)) {
-	case "1", "true", "yes", "on":
-		return true, nil
-	default:
-		return false, nil
-	}
+	return parseBoolSetting(raw), nil
 }
 
 // IsGrowthAutopilotEnabled reads the DB-persisted `growth_autopilot_enabled` kill-switch,
@@ -377,12 +382,84 @@ func (s *Store) IsGrowthAutopilotEnabled(ctx context.Context, envDefault bool) (
 	if !found {
 		return envDefault, nil
 	}
-	switch strings.TrimSpace(strings.ToLower(raw)) {
-	case "1", "true", "yes", "on":
-		return true, nil
-	default:
-		return false, nil
+	return parseBoolSetting(raw), nil
+}
+
+// AutolistConfig holds Phase A auto-list flywheel settings loaded from `settings`.
+type AutolistConfig struct {
+	Enabled      bool
+	DailyCap     int
+	OnlineCap    int
+	MinProfitCNY float64
+	MinMarginPct float64
+}
+
+// DefaultAutolistConfig returns safe conservative defaults for the auto-list flywheel.
+func DefaultAutolistConfig() AutolistConfig {
+	return AutolistConfig{
+		Enabled:      false,
+		DailyCap:     2,
+		OnlineCap:    25,
+		MinProfitCNY: 5.0,
+		MinMarginPct: 30.0,
 	}
+}
+
+// IsAutolistEnabled reads the DB-persisted `autolist_enabled` switch,
+// completely independent of `growth_autopilot_enabled`.
+func (s *Store) IsAutolistEnabled(ctx context.Context, envDefault bool) (bool, error) {
+	raw, found, err := s.GetSetting(ctx, "autolist_enabled", "")
+	if err != nil {
+		return envDefault, err
+	}
+	if !found {
+		return envDefault, nil
+	}
+	return parseBoolSetting(raw), nil
+}
+
+// GetAutolistConfig reads all Phase A auto-list flywheel thresholds with safe defaults.
+func (s *Store) GetAutolistConfig(ctx context.Context) (AutolistConfig, error) {
+	cfg := DefaultAutolistConfig()
+	enabled, err := s.IsAutolistEnabled(ctx, false)
+	if err != nil {
+		return cfg, fmt.Errorf("read autolist_enabled: %w", err)
+	}
+	cfg.Enabled = enabled
+
+	if raw, found, gErr := s.GetSetting(ctx, "autolist_daily_cap", ""); gErr != nil {
+		return cfg, fmt.Errorf("read autolist_daily_cap: %w", gErr)
+	} else if found {
+		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 1 && n <= 25 {
+			cfg.DailyCap = n
+		}
+	}
+
+	if raw, found, gErr := s.GetSetting(ctx, "autolist_online_cap", ""); gErr != nil {
+		return cfg, fmt.Errorf("read autolist_online_cap: %w", gErr)
+	} else if found {
+		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 1 && n <= 50 {
+			cfg.OnlineCap = n
+		}
+	}
+
+	if raw, found, gErr := s.GetSetting(ctx, "autolist_min_profit_cny", ""); gErr != nil {
+		return cfg, fmt.Errorf("read autolist_min_profit_cny: %w", gErr)
+	} else if found {
+		if f, pErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); pErr == nil && f >= 0 {
+			cfg.MinProfitCNY = f
+		}
+	}
+
+	if raw, found, gErr := s.GetSetting(ctx, "autolist_min_margin_pct", ""); gErr != nil {
+		return cfg, fmt.Errorf("read autolist_min_margin_pct: %w", gErr)
+	} else if found {
+		if f, pErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); pErr == nil && f >= 0 && f <= 95 {
+			cfg.MinMarginPct = f
+		}
+	}
+
+	return cfg, nil
 }
 
 // LogAudit appends an audit entry to `audit_logs`, truncating detail to 4000 runes.

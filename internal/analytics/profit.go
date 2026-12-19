@@ -138,6 +138,33 @@ func loadChannelFeeRules(ctx context.Context, rdb *sql.DB) map[string]channelFee
 	return out
 }
 
+const (
+	// DefaultXianyuFeeRate is the fallback Xianyu commission rate (0.6%).
+	DefaultXianyuFeeRate = 0.006
+	// DefaultXianyuFeeCapCNY is the fallback Xianyu per-order fee cap (¥60).
+	DefaultXianyuFeeCapCNY = 60.0
+)
+
+// XianyuChannelFeeCNY returns the Xianyu platform commission fee (0.6% capped at ¥60/order).
+func XianyuChannelFeeCNY(amount float64) float64 {
+	if amount <= 0 {
+		return 0
+	}
+	return math.Min(amount*DefaultXianyuFeeRate, DefaultXianyuFeeCapCNY)
+}
+
+// OrderRiskReserveCNY returns the risk reserve provision for an order amount and warranty type
+// (15% for first_login, 5% otherwise).
+func OrderRiskReserveCNY(amount float64, warrantyType string) float64 {
+	if amount <= 0 {
+		return 0
+	}
+	if strings.EqualFold(strings.TrimSpace(warrantyType), "first_login") {
+		return amount * 0.15
+	}
+	return amount * 0.05
+}
+
 func computeOrderChannelFee(channelKey string, amount float64, rules map[string]channelFeeRule) float64 {
 	if amount <= 0 {
 		return 0
@@ -151,7 +178,7 @@ func computeOrderChannelFee(channelKey string, amount float64, rules map[string]
 	}
 	switch channelKey {
 	case "xianyu":
-		return math.Min(amount*0.006, 60.0)
+		return XianyuChannelFeeCNY(amount)
 	case "ggsel", "digiseller":
 		return amount * 0.12
 	case "sellauth":
@@ -268,11 +295,7 @@ WHERE LOWER(o.status) NOT IN ('unpaid', 'pending_pay', 'pending_payment', '待�
 			refundLoss = grossRev
 		} else {
 			channelFee = computeOrderChannelFee(channelKey, grossRev, feeRules)
-			if warrantyType == "first_login" {
-				riskReserve = grossRev * 0.15
-			} else {
-				riskReserve = grossRev * 0.05
-			}
+			riskReserve = OrderRiskReserveCNY(grossRev, warrantyType)
 		}
 		netDelta := grossRev - upstreamCost - channelFee - riskReserve - refundLoss
 
