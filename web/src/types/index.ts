@@ -1739,6 +1739,9 @@ export interface AutopilotOpportunity {
   score_breakdown?: AutopilotScoreBreakdown
   status: 'candidate' | 'listed' | 'rejected' | 'blacklisted' | 'probation' | string
   reject_reason: string
+  image_fail_count?: number
+  image_fail_reason?: string
+  image_next_retry_at?: string | null
   eligibility_reason?: string
   violation_reason?: string
   listed_item_id?: string

@@ -364,8 +364,8 @@ func TestComplianceV21Endpoints(t *testing.T) {
 	}
 	var rules []map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &rules)
-	if len(rules) != 37 {
-		t.Fatalf("expected 37 seeded rules, got %d", len(rules))
+	if len(rules) != 55 {
+		t.Fatalf("expected 55 seeded rules, got %d", len(rules))
 	}
 
 	// 2. Scan returns replacement, reason, evidence_source, sanitized_title

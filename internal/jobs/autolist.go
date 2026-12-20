@@ -75,9 +75,10 @@ func (s *Scheduler) autolistTick(ctx context.Context) {
 	if shouldScan {
 		discCtx, discCancel := context.WithTimeout(ctx, 2*time.Minute)
 		discRep, dErr := autopilot.DiscoverOpportunities(discCtx, s.Store, autopilot.DiscoveryOptions{
-			RiskGuard: s.RiskGuard,
-			NotifySvc: s.NotifySvc,
-			AIConfig:  aiCfg,
+			RiskGuard:  s.RiskGuard,
+			NotifySvc:  s.NotifySvc,
+			AIConfig:   aiCfg,
+			StaticRoot: staticRoot,
 		})
 		discCancel()
 		if dErr != nil {

@@ -572,7 +572,7 @@ export function AutolistPanel() {
                       {item.score.toFixed(1)}
                     </TableCell>
                     <TableCell className="max-w-[260px] text-xs text-muted-foreground">
-                      <div>
+                      <div className={cn(item.image_fail_count && item.image_fail_count > 0 ? 'text-amber-700 dark:text-amber-300 font-medium' : '')}>
                         {item.eligibility_reason ||
                           (item.listed_item_id ? `已发链接 ${item.listed_item_id}` : item.reject_reason || '符合上架条件')}
                       </div>
@@ -635,7 +635,7 @@ export function AutolistPanel() {
                     </div>
                   </div>
                 </div>
-                <p className="text-[11px] text-muted-foreground">
+                <p className={cn('text-[11px]', item.image_fail_count && item.image_fail_count > 0 ? 'text-amber-700 dark:text-amber-300 font-medium' : 'text-muted-foreground')}>
                   {item.eligibility_reason ||
                     (item.listed_item_id ? `已发链接：${item.listed_item_id}` : item.reject_reason || '符合上架条件')}
                   {(item.product_id || item.preset_id) && (

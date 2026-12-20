@@ -39,6 +39,7 @@ type DiscoveryOptions struct {
 	RiskGuard      *xianyu.RiskGuard
 	NotifySvc      *notify.Service
 	AIConfig       xianyu.AIConfig
+	StaticRoot     string
 }
 
 // DiscoveryReport summarizes an opportunity discovery scan.
@@ -387,10 +388,13 @@ func DiscoverOpportunities(ctx context.Context, store *db.Store, opts DiscoveryO
 					score_breakdown_json = excluded.score_breakdown_json,
 					status = CASE
 						WHEN opportunity_pool.status IN ('blacklisted', 'listed', 'probation') THEN opportunity_pool.status
+						WHEN opportunity_pool.status = 'rejected' AND COALESCE(opportunity_pool.image_fail_count, 0) >= 4 AND excluded.status = 'candidate' THEN opportunity_pool.status
 						ELSE excluded.status
 					END,
 					reject_reason = CASE
 						WHEN opportunity_pool.status IN ('blacklisted', 'listed', 'probation') THEN opportunity_pool.reject_reason
+						WHEN opportunity_pool.status = 'rejected' AND COALESCE(opportunity_pool.image_fail_count, 0) >= 4 AND excluded.status = 'candidate' THEN opportunity_pool.reject_reason
+						WHEN opportunity_pool.status = 'candidate' AND COALESCE(opportunity_pool.image_fail_count, 0) > 0 AND excluded.status = 'candidate' THEN opportunity_pool.reject_reason
 						ELSE excluded.reject_reason
 					END,
 					updated_at = excluded.updated_at
@@ -417,6 +421,13 @@ func DiscoverOpportunities(ctx context.Context, store *db.Store, opts DiscoveryO
 		report.Warnings = append(report.Warnings, fmt.Sprintf("存量机会池合规重扫失败: %v", reErr))
 	} else if reBlocked > 0 {
 		slog.Info("reevaluated existing opportunity_pool compliance", "newly_blocked", reBlocked)
+	}
+
+	// Recover image-failed rejected entries once the seller adds a local image to their preset template.
+	if recCnt, recErr := RecoverImageFailedCandidates(ctx, store, opts.StaticRoot); recErr != nil {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("检查模板补图恢复失败: %v", recErr))
+	} else if recCnt > 0 {
+		slog.Info("recovered image-failed opportunities after local preset image added", "count", recCnt)
 	}
 
 	// Requirement 2: Auto-generate fulfillment rules + preset templates for eligible candidates when enabled.

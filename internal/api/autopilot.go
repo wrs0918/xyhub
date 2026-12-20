@@ -40,6 +40,9 @@ type opportunityDTO struct {
 	ScoreBreakdown     *autopilot.ScoreBreakdown `json:"score_breakdown,omitempty"`
 	Status             string                    `json:"status"`
 	RejectReason       string                    `json:"reject_reason"`
+	ImageFailCount     int                       `json:"image_fail_count,omitempty"`
+	ImageFailReason    string                    `json:"image_fail_reason,omitempty"`
+	ImageNextRetryAt   *string                   `json:"image_next_retry_at,omitempty"`
 	EligibilityReason  string                    `json:"eligibility_reason,omitempty"`
 	ViolationReason    string                    `json:"violation_reason,omitempty"`
 	ListedItemID       string                    `json:"listed_item_id,omitempty"`
@@ -216,6 +219,7 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 		       o.est_net_profit_cny, o.est_margin_pct, o.refund_risk_cny, o.demand_score,
 		       o.upstream_stock, o.in_stock, o.peer_count, o.peer_median_price_cny, o.peer_want_sum,
 		       o.compliance_status, o.score, o.score_breakdown_json, o.status, o.reject_reason,
+		       COALESCE(o.image_fail_count, 0), COALESCE(o.image_fail_reason, ''), o.image_next_retry_at,
 		       o.violation_reason, o.listed_item_id, o.listed_account_id, o.listed_at,
 		       (SELECT l.id FROM listings l WHERE l.product_id = o.product_id AND l.is_preset = 1 ORDER BY l.id ASC LIMIT 1) AS preset_id,
 		       o.created_at, o.updated_at
@@ -250,6 +254,7 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 			listedAccID   sql.NullInt64
 			listedAt      sql.NullString
 			presetID      sql.NullInt64
+			imgNextRetry  sql.NullString
 		)
 		if scanErr := rows.Scan(
 			&d.ID, &d.Channel, &d.SupplierID, &d.SupplierName, &d.UpstreamSKU, &prodID,
@@ -257,6 +262,7 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 			&d.EstNetProfitCNY, &d.EstMarginPct, &d.RefundRiskCNY, &d.DemandScore,
 			&upStock, &inStockInt, &d.PeerCount, &peerMedian, &d.PeerWantSum,
 			&d.ComplianceStatus, &d.Score, &breakdownJSON, &d.Status, &d.RejectReason,
+			&d.ImageFailCount, &d.ImageFailReason, &imgNextRetry,
 			&d.ViolationReason, &d.ListedItemID, &listedAccID, &listedAt, &presetID,
 			&d.CreatedAt, &d.UpdatedAt,
 		); scanErr != nil {
@@ -288,6 +294,10 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 		if presetID.Valid && presetID.Int64 > 0 {
 			v := presetID.Int64
 			d.PresetID = &v
+		}
+		if imgNextRetry.Valid && strings.TrimSpace(imgNextRetry.String) != "" {
+			v := imgNextRetry.String
+			d.ImageNextRetryAt = &v
 		}
 		if strings.TrimSpace(breakdownJSON) != "" && breakdownJSON != "{}" {
 			var bd autopilot.ScoreBreakdown
@@ -393,6 +403,7 @@ func (s *Server) handleAutopilotScan(w http.ResponseWriter, r *http.Request) {
 		SupplierOpts: s.SupplierOpts,
 		RiskGuard:    s.RiskGuard,
 		NotifySvc:    s.NotifySvc,
+		StaticRoot:   s.Cfg.DataDir,
 	})
 	if err != nil {
 		writeInternalError(w, r, "autopilot opportunity scan", err)
@@ -441,6 +452,9 @@ func buildEligibilityReason(d opportunityDTO) string {
 		}
 		return "未满足选品硬门槛"
 	default:
+		if d.ImageFailCount > 0 && strings.TrimSpace(d.RejectReason) != "" {
+			return d.RejectReason
+		}
 		if d.ScoreBreakdown != nil && d.ScoreBreakdown.RequiresProbation {
 			return fmt.Sprintf("入选（净利 ¥%.2f / 毛利 %.1f%%，同行 %d 家/%d 人想要）；账号/教育/未分类品类首件先试水", d.EstNetProfitCNY, d.EstMarginPct, d.PeerCount, d.PeerWantSum)
 		}

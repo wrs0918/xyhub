@@ -119,6 +119,9 @@ type opportunityRow struct {
 	title              string
 	description        string
 	imageURL           string
+	imageFailCount     int
+	imageFailReason    string
+	imageNextRetryAt   sql.NullString
 	categoryKey        string
 	categoryRisk       string
 	costCNY            float64
@@ -463,26 +466,55 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 			continue
 		}
 
-		// Prepare image(s) and perceptual dHash.
-		if strings.TrimSpace(opp.imageURL) == "" {
-			_, _ = store.DB.ExecContext(ctx, `
-				UPDATE opportunity_pool SET status = 'rejected', reject_reason = '缺少可用主图', updated_at = ? WHERE id = ?
-			`, db.FormatUTCTime(nowUTC), opp.id)
-			rep.Rejected++
-			continue
+		// Prepare image(s) with priority:
+		//   1) Existing is_preset=1 template local image (/uploads/ or /listing_images/) — zero remote fetch.
+		//   2) Remote opp.imageURL via imgLoader with exponential backoff (15m -> 1h -> 6h -> 24h, max 4 tries).
+		var (
+			rawImg []byte
+			imgExt string
+		)
+		usedLocalPresetImg := false
+		if opp.productID.Valid && opp.productID.Int64 > 0 {
+			if lBytes, lExt, foundLocal := loadLocalPresetImageForProduct(ctx, store, opp.productID.Int64, opts.StaticRoot); foundLocal {
+				rawImg = lBytes
+				imgExt = lExt
+				usedLocalPresetImg = true
+			}
 		}
-		rawImg, imgExt, imgErr := imgLoader(ctx, opp.imageURL)
-		if imgErr != nil {
-			slog.Warn("autolist load image failed", "opp_id", opp.id, "error", imgErr)
-			continue
+
+		if !usedLocalPresetImg {
+			if opp.imageNextRetryAt.Valid && strings.TrimSpace(opp.imageNextRetryAt.String) != "" {
+				if nextAt, pErr := db.ParseUTCTime(opp.imageNextRetryAt.String); pErr == nil && nowUTC.Before(nextAt) {
+					continue
+				}
+			}
+			if strings.TrimSpace(opp.imageURL) == "" {
+				if recordImageFetchFailure(ctx, store, opp, "上游未提供主图链接", nowUTC) {
+					rep.Rejected++
+				}
+				continue
+			}
+			fetchedImg, fetchedExt, imgErr := imgLoader(ctx, opp.imageURL)
+			if imgErr != nil {
+				slog.Warn("autolist load image failed", "opp_id", opp.id, "fail_count", opp.imageFailCount+1, "error", imgErr)
+				if recordImageFetchFailure(ctx, store, opp, "远程主图下载失败（超时或不可达）", nowUTC) {
+					rep.Rejected++
+				}
+				continue
+			}
+			rawImg = fetchedImg
+			imgExt = fetchedExt
 		}
+
 		candHash, hErr := ComputeDHashBytes(rawImg)
 		if hErr != nil {
-			_, _ = store.DB.ExecContext(ctx, `
-				UPDATE opportunity_pool SET status = 'rejected', reject_reason = '主图无法解码，无法校验重复图', updated_at = ? WHERE id = ?
-			`, db.FormatUTCTime(nowUTC), opp.id)
-			rep.Rejected++
+			if recordImageFetchFailure(ctx, store, opp, "主图格式不支持或无法解码", nowUTC) {
+				rep.Rejected++
+			}
 			continue
+		}
+		if opp.imageFailCount > 0 || opp.imageNextRetryAt.Valid {
+			clearImageFetchFailure(ctx, store, opp.id, nowUTC)
 		}
 
 		// Mandatory Dedup Gate (title similarity + perceptual image hash).
@@ -934,8 +966,9 @@ func isAccountAutolistReady(ctx context.Context, store *db.Store, accID int64, n
 func loadCandidateOpportunities(ctx context.Context, store *db.Store) ([]opportunityRow, error) {
 	rows, err := store.Reader().QueryContext(ctx, `
 		SELECT id, supplier_id, upstream_sku, COALESCE(supplier_params_json, '{}'), product_id,
-		       title, COALESCE(description, ''), COALESCE(image_url, ''), category_key, category_risk,
-		       cost_cny, suggested_price_cny, compliance_status, score
+		       title, COALESCE(description, ''), COALESCE(image_url, ''),
+		       COALESCE(image_fail_count, 0), COALESCE(image_fail_reason, ''), image_next_retry_at,
+		       category_key, category_risk, cost_cny, suggested_price_cny, compliance_status, score
 		FROM opportunity_pool
 		WHERE status = 'candidate' AND compliance_status != 'block'
 		ORDER BY score DESC, id ASC
@@ -951,8 +984,9 @@ func loadCandidateOpportunities(ctx context.Context, store *db.Store) ([]opportu
 		var o opportunityRow
 		if scanErr := rows.Scan(
 			&o.id, &o.supplierID, &o.upstreamSKU, &o.supplierParamsJSON, &o.productID,
-			&o.title, &o.description, &o.imageURL, &o.categoryKey, &o.categoryRisk,
-			&o.costCNY, &o.suggestedPriceCNY, &o.complianceStatus, &o.score,
+			&o.title, &o.description, &o.imageURL,
+			&o.imageFailCount, &o.imageFailReason, &o.imageNextRetryAt,
+			&o.categoryKey, &o.categoryRisk, &o.costCNY, &o.suggestedPriceCNY, &o.complianceStatus, &o.score,
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan candidate opportunity: %w", scanErr)
 		}
