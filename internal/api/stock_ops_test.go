@@ -563,6 +563,22 @@ func TestStockOps_ExportTxtCsv_ThresholdSync_AndRestockReArm(t *testing.T) {
 	if prod.MinPriceCNY != 18.8 || prod.LowStockThreshold != 3 || prod.LowStockAlert != 3 {
 		t.Fatalf("unexpected product fields: %+v", prod)
 	}
+	// Bind an online listing so Requirement 5 online-scoped external webhook alert fires.
+	stNowStr := db.FormatUTCTime(db.NowUTC())
+	stAccRes, stErr := srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO accounts (account_id, nickname, cookie, seller_type, enabled, created_at, updated_at)
+		VALUES ('acc-stockops', 'StockOpsShop', 'unb=1', 'personal', 1, ?, ?)
+	`, stNowStr, stNowStr)
+	if stErr != nil {
+		t.Fatalf("insert account: %v", stErr)
+	}
+	stAccID, _ := stAccRes.LastInsertId()
+	if _, stErr = srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, status, created_at, updated_at)
+		VALUES (?, ?, 'item-zoom-online', 'Zoom Pro Online', 39.9, 'online', ?, ?)
+	`, stAccID, prod.ID, stNowStr, stNowStr); stErr != nil {
+		t.Fatalf("insert online platform_item: %v", stErr)
+	}
 
 	// 2. PUT /api/products/{id} updates both min_price_cny and low_stock_threshold
 	putRec := stockReq(t, h, http.MethodPut, fmt.Sprintf("/api/products/%d", prod.ID), map[string]any{

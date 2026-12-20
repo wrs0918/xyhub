@@ -257,6 +257,10 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 			notifySvc.Send(ctx, event, title, markdown, false)
 			return nil
 		},
+		NotifyInternalFn: func(ctx context.Context, event, title, markdown string) error {
+			notifySvc.SendInternalOnly(ctx, event, title, markdown)
+			return nil
+		},
 		OnReport: func(report *watchdog.RunReport, duration time.Duration, err error) {
 			s.recordWatchdogReport(report, duration, err)
 		},

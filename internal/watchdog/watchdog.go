@@ -73,18 +73,50 @@ type RunReport struct {
 	PriceFollowed   int                  `json:"price_followed,omitempty"`
 	CostDropBlocked int                  `json:"cost_drop_blocked,omitempty"`
 	RefundBroken    int                  `json:"refund_broken,omitempty"`
+	ArchivedCount   int                  `json:"archived_count,omitempty"`
+	DeletedCount    int                  `json:"deleted_count,omitempty"`
 	Results         []ProductProbeResult `json:"results"`
 }
 
 // Watchdog probes active supplier-mode products and optionally triggers auto-downshelf, auto-reshelf, price-hike protection, restock restore & alerts.
 type Watchdog struct {
-	Store        *db.Store
-	DownshelfFn  DownshelfFn
-	ShelveFn     ShelveFn
-	RepriceFn    RepriceFn
-	NotifyFn     NotifyFn
-	OnReport     func(report *RunReport, duration time.Duration, err error)
-	SupplierOpts []suppliers.BuildOption
+	Store            *db.Store
+	DownshelfFn      DownshelfFn
+	ShelveFn         ShelveFn
+	RepriceFn        RepriceFn
+	NotifyFn         NotifyFn
+	NotifyInternalFn NotifyFn
+	OnReport         func(report *RunReport, duration time.Duration, err error)
+	SupplierOpts     []suppliers.BuildOption
+}
+
+func (w *Watchdog) hasOnlineBoundItem(ctx context.Context, productID int64) bool {
+	if w == nil || w.Store == nil || productID <= 0 {
+		return false
+	}
+	var cnt int
+	if err := w.Store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM platform_items WHERE product_id = ? AND LOWER(status) = 'online'
+	`, productID).Scan(&cnt); err != nil {
+		return false
+	}
+	return cnt > 0
+}
+
+// emitScopedAlert routes watchdog alerts to external channels (WeCom etc.) ONLY when the
+// affected SKU currently has an online bound listing (or forceExternal is true for
+// in-flight order / money-safety alerts); otherwise it writes strictly to internal-only
+// notification_logs via NotifyInternalFn.
+func (w *Watchdog) emitScopedAlert(ctx context.Context, productID int64, forceExternal bool, event, title, markdown string) {
+	if forceExternal || w.hasOnlineBoundItem(ctx, productID) {
+		if w.NotifyFn != nil {
+			_ = w.NotifyFn(ctx, event, title, markdown)
+		}
+		return
+	}
+	if w.NotifyInternalFn != nil {
+		_ = w.NotifyInternalFn(ctx, event, title, markdown)
+	}
 }
 
 // RunOnce is a convenience entry point that runs one watchdog sweep with the given downshelf callback.
@@ -157,9 +189,11 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 		       margin_guard, min_profit_cny, max_cost_cny, auto_downshelf_on_oos,
 		       COALESCE(oos_strategy, ''), COALESCE(oos_hike_price_cny, 0),
 		       price_ref_cost_cny, COALESCE(oos_streak, 0),
-		       COALESCE(cost_drop_guard_pct, 40), COALESCE(refund_breaker_rate, 0.20)
+		       COALESCE(cost_drop_guard_pct, 40), COALESCE(refund_breaker_rate, 0.20),
+		       COALESCE(upstream_gone_streak, 0), upstream_gone_since
 		FROM products
 		WHERE active = 1
+		  AND archived_at IS NULL
 		  AND LOWER(delivery_mode) = 'supplier'
 		  AND supplier_id IS NOT NULL
 		  AND TRIM(upstream_sku) != ''
@@ -177,14 +211,21 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			supplierID sql.NullInt64
 			maxCost    sql.NullFloat64
 			priceRef   sql.NullFloat64
+			goneSince  sql.NullString
 		)
 		if err := rows.Scan(
 			&p.ID, &p.SKUCode, &p.Name, &p.DefaultPriceCNY, &supplierID, &p.UpstreamSKU,
 			&p.MarginGuard, &p.MinProfitCNY, &maxCost, &p.AutoDownshelfOnOOS,
 			&p.OOSStrategy, &p.OOSHikePriceCNY, &priceRef, &p.OOSStreak,
 			&p.CostDropGuardPct, &p.RefundBreakerRate,
+			&p.UpstreamGoneStreak, &goneSince,
 		); err != nil {
 			return nil, fmt.Errorf("scan product: %w", err)
+		}
+		if goneSince.Valid {
+			if t, pErr := db.ParseUTCTime(goneSince.String); pErr == nil {
+				p.UpstreamGoneSince = &t
+			}
 		}
 		if supplierID.Valid {
 			v := supplierID.Int64
@@ -229,6 +270,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 
 		effectiveStrategy := resolveOOSStrategy(prod, globalStrategy)
 		effSell := w.effectiveSellPrice(ctx, prod.ID, prod.DefaultPriceCNY)
+		hadOnline := w.hasOnlineBoundItem(ctx, prod.ID)
 
 		report.Checked++
 		probe := ProductProbeResult{
@@ -321,9 +363,23 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			}
 		}
 
-		// Reset OOS streak whenever upstream probe is healthy.
-		if probe.OK && prod.OOSStreak > 0 {
-			_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
+		// Reset OOS & upstream-gone streaks whenever upstream probe is healthy.
+		if probe.OK {
+			if prod.OOSStreak > 0 {
+				_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
+			}
+			if prod.UpstreamGoneStreak > 0 || prod.UpstreamGoneSince != nil {
+				ResetUpstreamGone(ctx, w.Store, prod.ID)
+			}
+		}
+
+		// Track consecutive upstream gone observations (not_found / out_of_stock ONLY; NEVER lookup_failed).
+		if !probe.OK && (probe.AlertReason == "not_found" || probe.AlertReason == "out_of_stock") {
+			if w.countAvailableLocalCards(ctx, prod.ID) > 0 {
+				ResetUpstreamGone(ctx, w.Store, prod.ID)
+			} else {
+				RecordUpstreamGone(ctx, w.Store, prod.ID, db.NowUTC())
+			}
 		}
 
 		// Baseline price_ref_cost_cny on healthy probes when not yet set (allowed even in ProbeOnly).
@@ -354,11 +410,9 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 						} else {
 							probe.AlertMessage = fmt.Sprintf("%s（本地卡密余 %d 张，继续使用卡密发货）", probe.AlertMessage, localCards)
 						}
-						if w.NotifyFn != nil {
-							md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
-								prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
-							_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
-						}
+						md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
+							prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
+						w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
 					} else {
 						// Debounce transient upstream OOS flaps: require consecutive confirmations before 999 hike/downshelf.
 						newStreak := prod.OOSStreak + 1
@@ -413,21 +467,17 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 								}
 							}
 						}
-						if w.NotifyFn != nil {
-							md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
-								prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
-							_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
-						}
+						md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
+							prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
+						w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
 					}
 				} else if isCostDropReason {
 					if prod.OOSStreak > 0 {
 						_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
 					}
-					if w.NotifyFn != nil {
-						md := fmt.Sprintf("**上游成本异常暴跌拦截**\n- SKU：`%s` (%s)\n- 原因：%s\n- 处理：已保留原基准成本与售价，请人工核实是否错价或异常货源",
-							prod.SKUCode, prod.Name, probe.AlertMessage)
-						_ = w.NotifyFn(ctx, "watchdog_alert", "上游成本暴跌拦截", md)
-					}
+					md := fmt.Sprintf("**上游成本异常暴跌拦截**\n- SKU：`%s` (%s)\n- 原因：%s\n- 处理：已保留原基准成本与售价，请人工核实是否错价或异常货源",
+						prod.SKUCode, prod.Name, probe.AlertMessage)
+					w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "上游成本暴跌拦截", md)
 				} else if isCostReason {
 					if prod.OOSStreak > 0 {
 						_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
@@ -516,37 +566,33 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 							if probe.CooldownSkippedCount > 0 {
 								probe.AlertMessage = fmt.Sprintf("%s（%d 个商品处于 %d 天改价冷却期内已跳过）", probe.AlertMessage, probe.CooldownSkippedCount, cooldownDays)
 							}
-							if w.NotifyFn != nil {
-								oldCostStr := "基准"
-								if prod.PriceRefCostCNY != nil && *prod.PriceRefCostCNY > 0 {
-									oldCostStr = fmt.Sprintf("¥%.2f", *prod.PriceRefCostCNY)
-								} else if prod.MaxCostCNY != nil && *prod.MaxCostCNY > 0 {
-									oldCostStr = fmt.Sprintf("¥%.2f", *prod.MaxCostCNY)
-								}
-								md := fmt.Sprintf("**成本上涨自动跟价**\n- SKU：`%s` (%s)\n- 进货价：%s → ¥%.2f\n- 售价：¥%.2f → ¥%.2f（涨幅 +%.1f%%）\n- 同步改价在售商品数：%d\n- 冷却期跳过商品数：%d",
-									prod.SKUCode, prod.Name, oldCostStr, newCost, effSell, newPrice, (ratio-1)*100, probe.PriceFollowedCount, probe.CooldownSkippedCount)
-								_ = w.NotifyFn(ctx, "watchdog_alert", "成本上涨自动跟价", md)
+							oldCostStr := "基准"
+							if prod.PriceRefCostCNY != nil && *prod.PriceRefCostCNY > 0 {
+								oldCostStr = fmt.Sprintf("¥%.2f", *prod.PriceRefCostCNY)
+							} else if prod.MaxCostCNY != nil && *prod.MaxCostCNY > 0 {
+								oldCostStr = fmt.Sprintf("¥%.2f", *prod.MaxCostCNY)
 							}
+							md := fmt.Sprintf("**成本上涨自动跟价**\n- SKU：`%s` (%s)\n- 进货价：%s → ¥%.2f\n- 售价：¥%.2f → ¥%.2f（涨幅 +%.1f%%）\n- 同步改价在售商品数：%d\n- 冷却期跳过商品数：%d",
+								prod.SKUCode, prod.Name, oldCostStr, newCost, effSell, newPrice, (ratio-1)*100, probe.PriceFollowedCount, probe.CooldownSkippedCount)
+							w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "成本上涨自动跟价", md)
 						} else {
 							if reason != "" {
 								probe.AlertMessage = fmt.Sprintf("%s（%s）", probe.AlertMessage, reason)
 							}
-							if w.NotifyFn != nil {
-								md := fmt.Sprintf("**上游成本异常告警（未自动改价）**\n- SKU：`%s` (%s)\n- 原因：%s",
-									prod.SKUCode, prod.Name, probe.AlertMessage)
-								_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
-							}
+							md := fmt.Sprintf("**上游成本异常告警（未自动改价）**\n- SKU：`%s` (%s)\n- 原因：%s",
+								prod.SKUCode, prod.Name, probe.AlertMessage)
+							w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
 						}
-					} else if w.NotifyFn != nil {
+					} else {
 						md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s",
 							prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage)
-						_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
+						w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
 					}
-				} else if w.NotifyFn != nil {
+				} else {
 					// lookup_failed
 					md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s",
 						prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage)
-					_ = w.NotifyFn(ctx, "watchdog_alert", "货源巡检告警", md)
+					w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
 				}
 			}
 		} else if !runOpts.ProbeOnly {
@@ -559,6 +605,16 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 
 	// Check 7-day rolling refund-rate circuit breakers across ALL active products & channels.
 	w.checkRefundRateBreakers(ctx, runOpts, refundMinOrders, report)
+
+	// Requirement 1: Clean up debounced orphan supplier rules (>=3 consecutive gone & >=24h, zero bindings).
+	if !runOpts.ProbeOnly {
+		if cRep, cErr := CleanOrphanSupplierRules(ctx, w.Store, OrphanCleanupOptions{
+			NotifyInternalFn: w.NotifyInternalFn,
+		}); cErr == nil && cRep != nil {
+			report.ArchivedCount = cRep.Archived
+			report.DeletedCount = cRep.Deleted
+		}
+	}
 
 	return report, nil
 }
@@ -585,10 +641,10 @@ func (w *Watchdog) runRecovery(ctx context.Context, prod db.Product, probe *Prod
 				}
 			}
 		}
-		if probe.PriceRestoredCount > 0 && w.NotifyFn != nil {
+		if probe.PriceRestoredCount > 0 {
 			md := fmt.Sprintf("**库存可用自动恢复原价**\n- SKU：`%s` (%s)\n- 恢复原价闲鱼商品数：%d",
 				prod.SKUCode, prod.Name, probe.PriceRestoredCount)
-			_ = w.NotifyFn(ctx, "watchdog_restored", "库存可用自动恢复原价", md)
+			w.emitScopedAlert(ctx, prod.ID, true, "watchdog_restored", "库存可用自动恢复原价", md)
 		}
 	}
 	if w.ShelveFn != nil {
@@ -608,10 +664,10 @@ func (w *Watchdog) runRecovery(ctx context.Context, prod db.Product, probe *Prod
 				}
 			}
 		}
-		if probe.RelistedCount > 0 && w.NotifyFn != nil {
+		if probe.RelistedCount > 0 {
 			md := fmt.Sprintf("**库存可用自动重新上架**\n- SKU：`%s` (%s)\n- 重新上架闲鱼商品数：%d",
 				prod.SKUCode, prod.Name, probe.RelistedCount)
-			_ = w.NotifyFn(ctx, "watchdog_restored", "库存可用自动重新上架", md)
+			w.emitScopedAlert(ctx, prod.ID, true, "watchdog_restored", "库存可用自动重新上架", md)
 		}
 	}
 }

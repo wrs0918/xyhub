@@ -54,6 +54,9 @@ type productDTO struct {
 	UpstreamCostCNY      *float64          `json:"upstream_cost_cny"`
 	PriceRefCostCNY      *float64          `json:"price_ref_cost_cny,omitempty"`
 	UpstreamCheckedAt    *string           `json:"upstream_checked_at"`
+	UpstreamGoneStreak   int               `json:"upstream_gone_streak,omitempty"`
+	UpstreamGoneSince    *string           `json:"upstream_gone_since,omitempty"`
+	ArchivedAt           *string           `json:"archived_at,omitempty"`
 	ListingOnlineCount   int               `json:"listing_online_count"`
 	ListingTotalCount    int               `json:"listing_total_count"`
 	ListingMinPriceCNY   *float64          `json:"listing_min_price_cny"`
@@ -61,6 +64,10 @@ type productDTO struct {
 }
 
 func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productDTO, error) {
+	return s.queryProductsFiltered(ctx, singleID, false)
+}
+
+func (s *Server) queryProductsFiltered(ctx context.Context, singleID *int64, includeArchived bool) ([]productDTO, error) {
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
 		return nil, err
 	}
@@ -70,6 +77,9 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 	if err := db.EnsurePhase2Migrations(ctx, s.Store.DB); err != nil {
 		return nil, err
 	}
+	if err := db.EnsureAutopilotMigrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
 
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	where := ""
@@ -77,6 +87,8 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 	if singleID != nil {
 		where = "WHERE p.id = ?"
 		args = append(args, *singleID)
+	} else if !includeArchived {
+		where = "WHERE p.archived_at IS NULL"
 	}
 	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT p.id, p.sku_code, p.name, p.default_price_cny, COALESCE(p.min_price_cny, 0),
@@ -90,6 +102,7 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 		       s.name, s.adapter, p.warranty_type, p.auto_downshelf_on_oos,
 		       COALESCE(p.oos_strategy, ''), COALESCE(p.oos_hike_price_cny, 0),
 		       p.upstream_stock, p.upstream_cost_cny, p.price_ref_cost_cny, p.upstream_checked_at,
+		       COALESCE(p.upstream_gone_streak, 0), p.upstream_gone_since, p.archived_at,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND COALESCE(NULLIF(TRIM(i.status), ''), 'available') = 'available' AND i.consumed_at IS NULL AND (i.expires_at IS NULL OR TRIM(i.expires_at) = '' OR julianday(i.expires_at) > julianday(?)) THEN 1 ELSE 0 END), 0) AS stock_avail,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.status = 'locked' AND i.consumed_at IS NULL THEN 1 ELSE 0 END), 0) AS stock_locked,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND (i.consumed_at IS NOT NULL OR i.status = 'consumed') THEN 1 ELSE 0 END), 0) AS stock_used,
@@ -125,6 +138,8 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			upCost        sql.NullFloat64
 			priceRefCost  sql.NullFloat64
 			upChecked     sql.NullString
+			goneSince     sql.NullString
+			archivedAt    sql.NullString
 			listingMin    sql.NullFloat64
 			listingMax    sql.NullFloat64
 		)
@@ -140,6 +155,7 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			&supName, &supAdapter, &d.WarrantyType, &d.AutoDownshelfOnOOS,
 			&d.OOSStrategy, &d.OOSHikePriceCNY,
 			&upStock, &upCost, &priceRefCost, &upChecked,
+			&d.UpstreamGoneStreak, &goneSince, &archivedAt,
 			&d.StockAvailable, &d.StockLocked, &d.StockUsed, &d.StockExpired,
 			&d.ListingOnlineCount, &d.ListingTotalCount, &listingMin, &listingMax,
 		); err != nil {
@@ -194,13 +210,19 @@ func (s *Server) queryProducts(ctx context.Context, singleID *int64) ([]productD
 			d.ListingMaxPriceCNY = &v
 		}
 		d.UpstreamCheckedAt = nullStrPtr(upChecked.String)
+		d.UpstreamGoneSince = nullStrPtr(goneSince.String)
+		d.ArchivedAt = nullStrPtr(archivedAt.String)
 		out = append(out, d)
 	}
 	return out, nil
 }
 
 func (s *Server) handleListProducts(w http.ResponseWriter, r *http.Request) {
-	list, err := s.queryProducts(r.Context(), nil)
+	includeArchived := false
+	if v := parseQueryBoolPtr(r, "include_archived"); v != nil {
+		includeArchived = *v
+	}
+	list, err := s.queryProductsFiltered(r.Context(), nil, includeArchived)
 	if err != nil {
 		writeInternalError(w, r, "api", err)
 		return
