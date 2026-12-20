@@ -92,7 +92,8 @@ func EnsurePresetTemplateForProduct(ctx context.Context, store *db.Store, in Pre
 			desc = genDesc
 		}
 	}
-	title = truncateRunes(title, 30)
+	title = truncateRunes(SanitizeListingText(title), 30)
+	desc = SanitizeListingText(desc)
 
 	scanRes, sErr := compliance.ScanContentWithStore(ctx, store, title, desc)
 	if sErr != nil {

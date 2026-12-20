@@ -406,6 +406,19 @@ func DiscoverOpportunities(ctx context.Context, store *db.Store, opts DiscoveryO
 		}
 	}
 
+	// Ensure any newly shipped built-in compliance rules are seeded before scanning.
+	if cErr := compliance.EnsureDefaultRules(ctx, store); cErr != nil {
+		slog.Warn("ensure default compliance rules before discovery failed", "error", cErr)
+	}
+
+	// Re-evaluate existing candidate/rejected rows against latest compliance rules
+	// (e.g. newly added Proxy redlines must downgrade existing candidates to block).
+	if reBlocked, reErr := ReevaluateExistingCompliance(ctx, store, scanFn); reErr != nil {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("存量机会池合规重扫失败: %v", reErr))
+	} else if reBlocked > 0 {
+		slog.Info("reevaluated existing opportunity_pool compliance", "newly_blocked", reBlocked)
+	}
+
 	// Requirement 2: Auto-generate fulfillment rules + preset templates for eligible candidates when enabled.
 	if agRep, agErr := AutoGenerateRulesAndPresets(ctx, store, AutogenOptions{
 		AIConfig:  opts.AIConfig,

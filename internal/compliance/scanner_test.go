@@ -190,8 +190,30 @@ func TestComplianceStore_SeedCRUDAndScan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRules: %v", err)
 	}
-	if len(all) != 37 {
-		t.Fatalf("expected 37 default rules, got %d", len(all))
+	if len(all) != 55 {
+		t.Fatalf("expected 55 default rules, got %d", len(all))
+	}
+
+	// Verify newly added proxy/VPN-adjacent redline rules hard-block without false-positive on "approx".
+	for _, bad := range []string{
+		"Premium Rotating Proxy",
+		"Residential Proxy 1GB",
+		"海外住宅代理月卡",
+		"优质代理IP",
+		"动态代理/静态IP/IP池",
+		"Clash 配置文件",
+		"V2Ray 订阅",
+		"Shadowsocks 节点",
+		"科学上网工具",
+	} {
+		r := ScanContent(bad, "")
+		if r.Verdict != VerdictBlock || r.Passed {
+			t.Fatalf("expected %q to be blocked, got verdict=%s passed=%v", bad, r.Verdict, r.Passed)
+		}
+	}
+	clean := ScanContent("Udemy Personal Plan 1个月", "Approx 26000 courses")
+	if !clean.Passed || clean.Verdict != VerdictPass {
+		t.Fatalf("expected clean title/desc to pass, got %+v", clean)
 	}
 
 	// Upsert a custom rule

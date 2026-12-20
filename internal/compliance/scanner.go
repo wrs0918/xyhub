@@ -68,15 +68,33 @@ func (r ScanResult) ToDTO() types.ComplianceScanResult {
 	}
 }
 
-// DefaultRules returns the 37 built-in Xianyu compliance rules with clean drop-in replacements.
+// DefaultRules returns the 55 built-in Xianyu compliance rules with clean drop-in replacements.
 func DefaultRules() []Rule {
 	return []Rule{
-		// 1. Redline (platform ban / legal redline) — 9 rules
+		// 1. Redline (platform ban / legal redline) — 27 rules
 		{Term: "VPN", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理类商品，请直接删除", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "Proxy", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理类商品，请直接删除", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "Rotating Proxy", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售动态/轮换代理类商品，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "Residential Proxy", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售住宅代理类商品，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "住宅代理", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理类商品，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "代理IP", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售代理IP类商品，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "动态代理", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售动态代理类商品，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "静态IP", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售静态IP代理类商品，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "IP池", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售IP池代理类商品，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
 		{Term: "机场", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "涉网络代理红线词，严禁发布，请直接删除", EvidenceSource: EvidenceOfficialRule, Enabled: true},
 		{Term: "梯子", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "涉网络代理红线词，严禁发布，请直接删除", EvidenceSource: EvidenceOfficialRule, Enabled: true},
 		{Term: "节点", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "线路配置", Reason: "易触发网络代理风控，建议替换为「线路配置」", EvidenceSource: EvidenceOfficialRule, Enabled: true},
 		{Term: "翻墙", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售词，请直接删除", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "科学上网", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理类商品，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "魔法上网", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理类商品，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "Shadowsocks", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理工具，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "SSR", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理工具，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "V2Ray", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理工具，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "VMess", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理协议，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "VLESS", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理协议，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "Trojan", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理协议，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "Clash", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理工具，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
+		{Term: "WireGuard", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售网络代理协议，严禁发布", EvidenceSource: EvidenceOfficialRule, Enabled: true},
 		{Term: "破解", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "涉盗版侵权红线词，请直接删除并仅描述正版权益", EvidenceSource: EvidenceOfficialRule, Enabled: true},
 		{Term: "盗版", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "涉盗版侵权红线词，请直接删除并仅描述正版权益", EvidenceSource: EvidenceOfficialRule, Enabled: true},
 		{Term: "外挂", Mode: ModeRule, Category: BucketRedline, Severity: "high", Penalty: 50, Replacement: "", Reason: "平台红线禁售词，请直接删除", EvidenceSource: EvidenceOfficialRule, Enabled: true},

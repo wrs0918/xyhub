@@ -415,17 +415,37 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		}
 
 		// Generate listing copy (AI if configured, else deterministic SEO + FAQ template).
-		title, desc := buildAutolistCopy(ctx, opts.AIConfig, opp)
+		// Strip external URLs, emails, and QQ/WeChat/phone contacts before final compliance gate.
+		rawTitleCheck, rawDescCheck := opp.title, opp.description
+		rawScan, rawScanErr := scanFn(ctx, rawTitleCheck, rawDescCheck)
+		if rawScanErr != nil {
+			rawScan = compliance.ScanContent(rawTitleCheck, rawDescCheck)
+		}
+		if !rawScan.Passed || rawScan.Verdict == compliance.VerdictBlock {
+			reason := "合规闸门拦截：命中红线或站外引流词"
+			if len(rawScan.Hits) > 0 && rawScan.Hits[0].Term != "" {
+				reason = fmt.Sprintf("合规闸门拦截：命中违禁词「%s」", rawScan.Hits[0].Term)
+			}
+			_, _ = store.DB.ExecContext(ctx, `
+				UPDATE opportunity_pool SET status = 'rejected', compliance_status = 'block', score = 0, reject_reason = ?, updated_at = ? WHERE id = ?
+			`, reason, db.FormatUTCTime(nowUTC), opp.id)
+			rep.Rejected++
+			continue
+		}
 
-		// Mandatory Compliance Gate.
+		title, desc := buildAutolistCopy(ctx, opts.AIConfig, opp)
+		title = truncateRunes(SanitizeListingText(title), 30)
+		desc = SanitizeListingText(desc)
+
+		// Mandatory Compliance Gate (on sanitized final copy).
 		scanRes, sErr := scanFn(ctx, title, desc)
 		if sErr != nil {
 			slog.Warn("autolist compliance scan fallback", "opp_id", opp.id, "error", sErr)
 			scanRes = compliance.ScanContent(title, desc)
 		}
 		if scanRes.Verdict == compliance.VerdictWarn {
-			title = truncateRunes(scanRes.SanitizedTitle, 30)
-			desc = scanRes.SanitizedDescription
+			title = truncateRunes(SanitizeListingText(scanRes.SanitizedTitle), 30)
+			desc = SanitizeListingText(scanRes.SanitizedDescription)
 			scanRes, sErr = scanFn(ctx, title, desc)
 			if sErr != nil {
 				scanRes = compliance.ScanContent(title, desc)
@@ -712,24 +732,29 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 }
 
 func buildAutolistCopy(ctx context.Context, aiCfg xianyu.AIConfig, opp opportunityRow) (string, string) {
+	cleanOppTitle := SanitizeListingText(opp.title)
+	cleanOppDesc := SanitizeListingText(opp.description)
+	if cleanOppTitle == "" {
+		cleanOppTitle = "精选数字权益服务"
+	}
 	if aiCfg.IsConfigured() {
 		price := opp.suggestedPriceCNY
-		if gen, err := xianyu.GenerateListing(ctx, aiCfg, opp.title, opp.description, &price); err == nil && gen != nil {
-			t := truncateRunes(strings.TrimSpace(gen.Title), 30)
-			d := strings.TrimSpace(gen.Description)
+		if gen, err := xianyu.GenerateListing(ctx, aiCfg, cleanOppTitle, cleanOppDesc, &price); err == nil && gen != nil {
+			t := truncateRunes(SanitizeListingText(gen.Title), 30)
+			d := SanitizeListingText(gen.Description)
 			if t != "" && d != "" {
 				return t, d + "\n\n【常见问题】\n• 下单后怎么收？拍下后站内消息及时交付，平台全程担保。\n• 遇到问题怎么办？请先站内私信留言，我会第一时间协助核查处理。"
 			}
 		}
 	}
-	variants := CandidateTitleVariants(opp.title)
-	title := truncateRunes(opp.title, 30)
+	variants := CandidateTitleVariants(cleanOppTitle)
+	title := truncateRunes(cleanOppTitle, 30)
 	if len(variants) > 0 {
 		title = variants[int(opp.id)%len(variants)]
 	}
-	detail := strings.TrimSpace(opp.description)
+	detail := cleanOppDesc
 	if detail == "" {
-		detail = strings.TrimSpace(opp.title)
+		detail = cleanOppTitle
 	}
 	lines := []string{
 		"【权益说明】" + truncateRunes(detail, 320),
