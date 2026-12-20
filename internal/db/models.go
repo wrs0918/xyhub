@@ -84,6 +84,9 @@ type Product struct {
 	UpstreamStock        *int       `json:"upstream_stock"`
 	UpstreamCostCNY      *float64   `json:"upstream_cost_cny"`
 	UpstreamCheckedAt    *time.Time `json:"upstream_checked_at"`
+	UpstreamGoneStreak   int        `json:"upstream_gone_streak"`
+	UpstreamGoneSince    *time.Time `json:"upstream_gone_since"`
+	ArchivedAt           *time.Time `json:"archived_at"`
 	CreatedAt            time.Time  `json:"created_at"`
 	UpdatedAt            time.Time  `json:"updated_at"`
 }

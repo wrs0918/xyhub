@@ -137,7 +137,17 @@ func NotifyStockChange(ctx context.Context, store *db.Store, notifier *notify.Se
 		defer func() { <-stockAlertSem }()
 
 		sendFn := func(nCtx context.Context, event, title, markdown string) error {
-			nSvc.Send(nCtx, event, title, markdown, false)
+			var onlineCnt int
+			if qErr := store.Reader().QueryRowContext(nCtx, `
+				SELECT COUNT(*) FROM platform_items WHERE product_id = ? AND LOWER(status) = 'online'
+			`, productID).Scan(&onlineCnt); qErr != nil {
+				slog.Warn("check online items for low_stock scope failed (fallback internal)", "product_id", productID, "error", qErr)
+			}
+			if onlineCnt > 0 {
+				nSvc.Send(nCtx, event, title, markdown, false)
+			} else {
+				nSvc.SendInternalOnly(nCtx, event, title, markdown)
+			}
 			return nil
 		}
 

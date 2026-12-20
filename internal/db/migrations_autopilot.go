@@ -230,6 +230,9 @@ func EnsureAutopilotMigrations(ctx context.Context, sqlDB *sql.DB) error {
 				{name: "cost_drop_guard_pct", ddl: `ALTER TABLE products ADD COLUMN cost_drop_guard_pct REAL NOT NULL DEFAULT 40`},
 				{name: "refund_breaker_rate", ddl: `ALTER TABLE products ADD COLUMN refund_breaker_rate REAL NOT NULL DEFAULT 0.20`},
 				{name: "faq_guide", ddl: `ALTER TABLE products ADD COLUMN faq_guide TEXT NOT NULL DEFAULT ''`},
+				{name: "upstream_gone_streak", ddl: `ALTER TABLE products ADD COLUMN upstream_gone_streak INTEGER NOT NULL DEFAULT 0`},
+				{name: "upstream_gone_since", ddl: `ALTER TABLE products ADD COLUMN upstream_gone_since TEXT`},
+				{name: "archived_at", ddl: `ALTER TABLE products ADD COLUMN archived_at TEXT`},
 			},
 		},
 		{

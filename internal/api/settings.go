@@ -34,6 +34,10 @@ type effectiveSettings struct {
 	AutolistMinProfitCNY   float64  `json:"autolist_min_profit_cny"`
 	AutolistMinMarginPct   float64  `json:"autolist_min_margin_pct"`
 	AutolistProbeAfterMin  int      `json:"autolist_probe_after_min"`
+	RulesAutocleanEnabled  bool     `json:"rules_autoclean_enabled"`
+	RulesAutogenEnabled    bool     `json:"rules_autogen_enabled"`
+	RulesAutogenBatchCap   int      `json:"rules_autogen_batch_cap"`
+	RulesAutogenTotalCap   int      `json:"rules_autogen_total_cap"`
 	MessageJitterEnabled   bool     `json:"message_jitter_enabled"`
 	FXRateUSDCNY         float64  `json:"fx_rate_usd_cny"`
 	WatchdogIntervalSec  int      `json:"watchdog_interval_sec"`
@@ -219,6 +223,10 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		AutolistMinProfitCNY:   autolistCfg.MinProfitCNY,
 		AutolistMinMarginPct:   autolistCfg.MinMarginPct,
 		AutolistProbeAfterMin:  autolistCfg.ProbeAfterMin,
+		RulesAutocleanEnabled:  autolistCfg.RulesAutocleanEnabled,
+		RulesAutogenEnabled:    autolistCfg.RulesAutogenEnabled,
+		RulesAutogenBatchCap:   autolistCfg.RulesAutogenBatchCap,
+		RulesAutogenTotalCap:   autolistCfg.RulesAutogenTotalCap,
 		MessageJitterEnabled:   messageJitterEnabled,
 		FXRateUSDCNY:           fxRate,
 		WatchdogIntervalSec:    watchdogIntervalSec,
@@ -390,6 +398,10 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		AutolistMinProfitCNY   *float64  `json:"autolist_min_profit_cny"`
 		AutolistMinMarginPct   *float64  `json:"autolist_min_margin_pct"`
 		AutolistProbeAfterMin  *int      `json:"autolist_probe_after_min"`
+		RulesAutocleanEnabled  *bool     `json:"rules_autoclean_enabled"`
+		RulesAutogenEnabled    *bool     `json:"rules_autogen_enabled"`
+		RulesAutogenBatchCap   *int      `json:"rules_autogen_batch_cap"`
+		RulesAutogenTotalCap   *int      `json:"rules_autogen_total_cap"`
 		MessageJitterEnabled   *bool     `json:"message_jitter_enabled"`
 		FXRateUSDCNY         *float64  `json:"fx_rate_usd_cny"`
 		WatchdogIntervalSec  *int      `json:"watchdog_interval_sec"`
@@ -514,6 +526,46 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.Store.SetSetting(ctx, "autolist_probe_after_min", strconv.Itoa(*body.AutolistProbeAfterMin)); err != nil {
 			writeInternalError(w, r, "save autolist_probe_after_min", err)
+			return
+		}
+	}
+	if body.RulesAutocleanEnabled != nil {
+		val := "false"
+		if *body.RulesAutocleanEnabled {
+			val = "true"
+		}
+		if err := s.Store.SetSetting(ctx, "rules_autoclean_enabled", val); err != nil {
+			writeInternalError(w, r, "save rules_autoclean_enabled", err)
+			return
+		}
+	}
+	if body.RulesAutogenEnabled != nil {
+		val := "false"
+		if *body.RulesAutogenEnabled {
+			val = "true"
+		}
+		if err := s.Store.SetSetting(ctx, "rules_autogen_enabled", val); err != nil {
+			writeInternalError(w, r, "save rules_autogen_enabled", err)
+			return
+		}
+	}
+	if body.RulesAutogenBatchCap != nil {
+		if *body.RulesAutogenBatchCap < 1 || *body.RulesAutogenBatchCap > 100 {
+			writeError(w, http.StatusBadRequest, "rules_autogen_batch_cap 必须在 1~100 之间")
+			return
+		}
+		if err := s.Store.SetSetting(ctx, "rules_autogen_batch_cap", strconv.Itoa(*body.RulesAutogenBatchCap)); err != nil {
+			writeInternalError(w, r, "save rules_autogen_batch_cap", err)
+			return
+		}
+	}
+	if body.RulesAutogenTotalCap != nil {
+		if *body.RulesAutogenTotalCap < 1 || *body.RulesAutogenTotalCap > 2000 {
+			writeError(w, http.StatusBadRequest, "rules_autogen_total_cap 必须在 1~2000 之间")
+			return
+		}
+		if err := s.Store.SetSetting(ctx, "rules_autogen_total_cap", strconv.Itoa(*body.RulesAutogenTotalCap)); err != nil {
+			writeInternalError(w, r, "save rules_autogen_total_cap", err)
 			return
 		}
 	}

@@ -385,26 +385,59 @@ func (s *Store) IsGrowthAutopilotEnabled(ctx context.Context, envDefault bool) (
 	return parseBoolSetting(raw), nil
 }
 
-// AutolistConfig holds Phase A auto-list flywheel settings loaded from `settings`.
+// AutolistConfig holds Phase A auto-list flywheel and Phase A2 rule-lifecycle settings.
 type AutolistConfig struct {
-	Enabled       bool
-	DailyCap      int
-	OnlineCap     int
-	MinProfitCNY  float64
-	MinMarginPct  float64
-	ProbeAfterMin int
+	Enabled               bool
+	DailyCap              int
+	OnlineCap             int
+	MinProfitCNY          float64
+	MinMarginPct          float64
+	ProbeAfterMin         int
+	RulesAutocleanEnabled bool
+	RulesAutogenEnabled   bool
+	RulesAutogenBatchCap  int
+	RulesAutogenTotalCap  int
 }
 
-// DefaultAutolistConfig returns safe conservative defaults for the auto-list flywheel.
+// DefaultAutolistConfig returns safe conservative defaults for the auto-list flywheel
+// and rule-lifecycle automation.
 func DefaultAutolistConfig() AutolistConfig {
 	return AutolistConfig{
-		Enabled:       false,
-		DailyCap:      2,
-		OnlineCap:     25,
-		MinProfitCNY:  5.0,
-		MinMarginPct:  30.0,
-		ProbeAfterMin: 45,
+		Enabled:               false,
+		DailyCap:              2,
+		OnlineCap:             25,
+		MinProfitCNY:          5.0,
+		MinMarginPct:          30.0,
+		ProbeAfterMin:         45,
+		RulesAutocleanEnabled: true,
+		RulesAutogenEnabled:   false,
+		RulesAutogenBatchCap:  20,
+		RulesAutogenTotalCap:  200,
 	}
+}
+
+// IsRulesAutocleanEnabled reads `rules_autoclean_enabled` (default true).
+func (s *Store) IsRulesAutocleanEnabled(ctx context.Context, envDefault bool) (bool, error) {
+	raw, found, err := s.GetSetting(ctx, "rules_autoclean_enabled", "")
+	if err != nil {
+		return envDefault, err
+	}
+	if !found {
+		return envDefault, nil
+	}
+	return parseBoolSetting(raw), nil
+}
+
+// IsRulesAutogenEnabled reads `rules_autogen_enabled` (default false).
+func (s *Store) IsRulesAutogenEnabled(ctx context.Context, envDefault bool) (bool, error) {
+	raw, found, err := s.GetSetting(ctx, "rules_autogen_enabled", "")
+	if err != nil {
+		return envDefault, err
+	}
+	if !found {
+		return envDefault, nil
+	}
+	return parseBoolSetting(raw), nil
 }
 
 // IsAutolistEnabled reads the DB-persisted `autolist_enabled` switch,
@@ -466,6 +499,34 @@ func (s *Store) GetAutolistConfig(ctx context.Context) (AutolistConfig, error) {
 	} else if found {
 		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 5 && n <= 1440 {
 			cfg.ProbeAfterMin = n
+		}
+	}
+
+	if autoclean, acErr := s.IsRulesAutocleanEnabled(ctx, true); acErr != nil {
+		return cfg, fmt.Errorf("read rules_autoclean_enabled: %w", acErr)
+	} else {
+		cfg.RulesAutocleanEnabled = autoclean
+	}
+
+	if autogen, agErr := s.IsRulesAutogenEnabled(ctx, false); agErr != nil {
+		return cfg, fmt.Errorf("read rules_autogen_enabled: %w", agErr)
+	} else {
+		cfg.RulesAutogenEnabled = autogen
+	}
+
+	if raw, found, gErr := s.GetSetting(ctx, "rules_autogen_batch_cap", ""); gErr != nil {
+		return cfg, fmt.Errorf("read rules_autogen_batch_cap: %w", gErr)
+	} else if found {
+		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 1 && n <= 100 {
+			cfg.RulesAutogenBatchCap = n
+		}
+	}
+
+	if raw, found, gErr := s.GetSetting(ctx, "rules_autogen_total_cap", ""); gErr != nil {
+		return cfg, fmt.Errorf("read rules_autogen_total_cap: %w", gErr)
+	} else if found {
+		if n, pErr := strconv.Atoi(strings.TrimSpace(raw)); pErr == nil && n >= 1 && n <= 2000 {
+			cfg.RulesAutogenTotalCap = n
 		}
 	}
 

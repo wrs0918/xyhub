@@ -296,6 +296,22 @@ func TestStockAlert_100ConcurrentBursts_WebhookNoFlood(t *testing.T) {
 	}
 	prodID, _ := res.LastInsertId()
 
+	// Bind an online listing so Requirement 5 online-scoped external alert delivery fires webhook.
+	accRes, err := store.DB.ExecContext(ctx, `
+		INSERT INTO accounts (account_id, nickname, cookie, seller_type, enabled, created_at, updated_at)
+		VALUES ('acc-burst', 'BurstShop', 'unb=1', 'personal', 1, ?, ?)
+	`, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	accID, _ := accRes.LastInsertId()
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, status, created_at, updated_at)
+		VALUES (?, ?, 'item-burst-1', 'Burst Online Item', 19.9, 'online', ?, ?)
+	`, accID, prodID, nowStr, nowStr); err != nil {
+		t.Fatalf("insert online platform_item: %v", err)
+	}
+
 	for i := 0; i < 20; i++ {
 		_, _ = store.DB.ExecContext(ctx, `
 			INSERT INTO inventory_items (product_id, content, content_hash, created_at)

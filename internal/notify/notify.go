@@ -240,6 +240,39 @@ func (s *Service) logDelivery(ctx context.Context, event, title, channel string,
 	}
 }
 
+// NotifyScope controls whether a notification dispatches externally or stays in-app only.
+type NotifyScope int
+
+const (
+	// ScopeExternalAndInternal dispatches to all enabled external channels and logs to notification_logs.
+	ScopeExternalAndInternal NotifyScope = iota
+	// ScopeInternalOnly persists the notification to notification_logs (channel="in_app") without
+	// invoking WeCom or any external webhook/email/push channel.
+	ScopeInternalOnly
+)
+
+// SendInternalOnly records an in-app notification in `notification_logs` without calling
+// WeCom or any external notification channel.
+func (s *Service) SendInternalOnly(ctx context.Context, event, title, markdown string) (bool, string) {
+	if s == nil || s.Store == nil {
+		return false, "通知服务未绑定数据库"
+	}
+	plain := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(markdown, "**", ""), "> ", ""))
+	if len([]rune(plain)) > 1000 {
+		plain = string([]rune(plain)[:1000])
+	}
+	s.logDelivery(ctx, event, title, "in_app", true, plain)
+	return true, "已记录站内通知（未推送外部渠道）"
+}
+
+// SendWithScope dispatches a notification according to scope.
+func (s *Service) SendWithScope(ctx context.Context, scope NotifyScope, event, title, markdown string, force bool) (bool, string) {
+	if scope == ScopeInternalOnly {
+		return s.SendInternalOnly(ctx, event, title, markdown)
+	}
+	return s.Send(ctx, event, title, markdown, force)
+}
+
 // Send dispatches an operational notification using DB-stored settings.
 func (s *Service) Send(ctx context.Context, event, title, markdown string, force bool) (bool, string) {
 	if s == nil || s.Store == nil {
