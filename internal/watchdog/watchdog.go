@@ -34,14 +34,25 @@ type RunOptions struct {
 	ProbeOnly bool
 }
 
+// UpstreamState classifies upstream SKU existence distinctly from temporary stock depletion.
+type UpstreamState string
+
+const (
+	UpstreamStateUnknown UpstreamState = "unknown"
+	UpstreamStateHealthy UpstreamState = "healthy"
+	UpstreamStateOOS     UpstreamState = "oos"
+	UpstreamStateGone    UpstreamState = "gone"
+)
+
 // ProductProbeResult records the outcome of probing a single supplier-mode product.
 type ProductProbeResult struct {
-	ProductID           int64    `json:"product_id"`
-	SKUCode             string   `json:"sku_code"`
-	ProductName         string   `json:"product_name,omitempty"`
-	SupplierName        string   `json:"supplier_name,omitempty"`
-	UpstreamSKU         string   `json:"upstream_sku"`
-	OK                  bool     `json:"ok"`
+	ProductID           int64         `json:"product_id"`
+	SKUCode             string        `json:"sku_code"`
+	ProductName         string        `json:"product_name,omitempty"`
+	SupplierName        string        `json:"supplier_name,omitempty"`
+	UpstreamSKU         string        `json:"upstream_sku"`
+	OK                  bool          `json:"ok"`
+	UpstreamState       UpstreamState `json:"upstream_state,omitempty"`
 	InStock             *bool    `json:"in_stock,omitempty"`
 	AlertReason         string   `json:"alert_reason,omitempty"`
 	AlertMessage        string   `json:"alert_message,omitempty"`
@@ -292,6 +303,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 				zero := 0
 				f := false
 				probe.OK = false
+				probe.UpstreamState = UpstreamStateGone
 				probe.InStock = &f
 				probe.UpstreamStock = &zero
 				probe.AlertReason = "not_found"
@@ -301,6 +313,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 				`, nowStr, nowStr, prod.ID)
 			} else {
 				probe.OK = false
+				probe.UpstreamState = UpstreamStateUnknown
 				probe.AlertReason = "lookup_failed"
 				probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游巡检失败: %v", prod.Name, prod.SKUCode, err)
 				_, _ = w.Store.DB.ExecContext(ctx, `
@@ -332,6 +345,11 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			isOOS := (up.InStock != nil && !*up.InStock) || (up.Stock != nil && *up.Stock <= 0)
 			inStockVal := !isOOS
 			probe.InStock = &inStockVal
+			if isOOS {
+				probe.UpstreamState = UpstreamStateOOS
+			} else {
+				probe.UpstreamState = UpstreamStateHealthy
+			}
 			switch {
 			case isOOS:
 				probe.OK = false
@@ -363,22 +381,24 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			}
 		}
 
-		// Reset OOS & upstream-gone streaks whenever upstream probe is healthy.
-		if probe.OK {
-			if prod.OOSStreak > 0 {
-				_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
-			}
-			if prod.UpstreamGoneStreak > 0 || prod.UpstreamGoneSince != nil {
-				ResetUpstreamGone(ctx, w.Store, prod.ID)
-			}
+		// Reset OOS streak whenever upstream probe is healthy.
+		if probe.OK && prod.OOSStreak > 0 {
+			_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
 		}
 
-		// Track consecutive upstream gone observations (not_found / out_of_stock ONLY; NEVER lookup_failed).
-		if !probe.OK && (probe.AlertReason == "not_found" || probe.AlertReason == "out_of_stock") {
+		// Track upstream absence ONLY when SKU is truly gone (404 / delisted / missing from catalog).
+		// Temporary OOS (SKU still exists with stock=0) and healthy probes MUST reset the streak;
+		// network/API errors (UpstreamStateUnknown) leave it untouched.
+		switch probe.UpstreamState {
+		case UpstreamStateGone:
 			if w.countAvailableLocalCards(ctx, prod.ID) > 0 {
 				ResetUpstreamGone(ctx, w.Store, prod.ID)
 			} else {
 				RecordUpstreamGone(ctx, w.Store, prod.ID, db.NowUTC())
+			}
+		case UpstreamStateOOS, UpstreamStateHealthy:
+			if prod.UpstreamGoneStreak > 0 || prod.UpstreamGoneSince != nil {
+				ResetUpstreamGone(ctx, w.Store, prod.ID)
 			}
 		}
 

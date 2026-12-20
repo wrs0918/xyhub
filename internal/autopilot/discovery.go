@@ -430,19 +430,15 @@ func DiscoverOpportunities(ctx context.Context, store *db.Store, opts DiscoveryO
 }
 
 func syncCatalogGoneState(ctx context.Context, store *db.Store, supplierID int64, catalog []types.UpstreamProduct, nowUTC time.Time) {
-	catalogStock := make(map[string]bool, len(catalog))
+	// Only SKU presence matters for upstream_gone tracking: temporary OOS (present in catalog
+	// with stock=0) is NOT "gone" and must reset any accumulated gone streak.
+	catalogPresent := make(map[string]bool, len(catalog))
 	for _, p := range catalog {
 		sku := strings.TrimSpace(p.SKU)
 		if sku == "" {
 			continue
 		}
-		inStock := true
-		if p.InStock != nil {
-			inStock = *p.InStock
-		} else if p.Stock != nil {
-			inStock = *p.Stock > 0
-		}
-		catalogStock[sku] = inStock
+		catalogPresent[sku] = true
 	}
 	type ruleRef struct {
 		id  int64
@@ -465,8 +461,7 @@ func syncCatalogGoneState(ctx context.Context, store *db.Store, supplierID int64
 	}
 	_ = rows.Close()
 	for _, r := range refs {
-		inStock, found := catalogStock[strings.TrimSpace(r.sku)]
-		if found && inStock {
+		if catalogPresent[strings.TrimSpace(r.sku)] {
 			watchdog.ResetUpstreamGone(ctx, store, r.id)
 		} else {
 			watchdog.RecordUpstreamGone(ctx, store, r.id, nowUTC)

@@ -32,7 +32,8 @@ type OrphanCleanupReport struct {
 }
 
 // RecordUpstreamGone increments upstream_gone_streak and sets upstream_gone_since if absent.
-// Network/API errors must NEVER call this helper.
+// Call ONLY when upstream explicitly reports 404/delisted/deleted or SKU is absent from a
+// complete non-empty catalog response. Temporary OOS and network/API errors must NEVER call this.
 func RecordUpstreamGone(ctx context.Context, store *db.Store, productID int64, nowUTC time.Time) {
 	if store == nil || store.DB == nil || productID <= 0 {
 		return

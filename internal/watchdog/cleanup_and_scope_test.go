@@ -173,6 +173,9 @@ func TestWatchdog_ScopedAlertsAndGoneTracking(t *testing.T) {
 		case "/products/err-sku":
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(`{"error":"upstream 502"}`))
+		case "/products/gone-404":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not found"}`))
 		case "/products/oos-online", "/products/oos-offline":
 			sku := r.URL.Path[len("/products/"):]
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": sku, "price": 10.0, "stock": 0, "inStock": false})
@@ -205,11 +208,13 @@ func TestWatchdog_ScopedAlertsAndGoneTracking(t *testing.T) {
 		VALUES (?, ?, 'it-on', 'On Item', 39.9, 'online', ?, ?)
 	`, accID, prodOn, nowStr, nowStr)
 
-	// 2. Unbound OOS -> internal-only NotifyInternalFn (zero external NotifyFn!)
+	// 2. Unbound OOS (with pre-existing streak=2 from old logic) -> internal-only AND resets upstream_gone_streak=0!
 	resOff, _ := store.DB.ExecContext(ctx, `
-		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, supplier_id, upstream_sku, active, created_at, updated_at)
-		VALUES ('S-OFF', 'Unbound OOS', 39.9, 'supplier', ?, 'oos-offline', 1, ?, ?)
-	`, supID, nowStr, nowStr)
+		INSERT INTO products (
+			sku_code, name, default_price_cny, delivery_mode, supplier_id, upstream_sku, active,
+			upstream_gone_streak, upstream_gone_since, created_at, updated_at
+		) VALUES ('S-OFF', 'Unbound OOS', 39.9, 'supplier', ?, 'oos-offline', 1, 2, ?, ?, ?)
+	`, supID, nowStr, nowStr, nowStr)
 	prodOff, _ := resOff.LastInsertId()
 
 	// 3. Network error (lookup_failed) on unbound -> internal-only AND must NOT increment upstream_gone_streak!
@@ -218,6 +223,13 @@ func TestWatchdog_ScopedAlertsAndGoneTracking(t *testing.T) {
 		VALUES ('S-ERR', 'Err SKU', 39.9, 'supplier', ?, 'err-sku', 1, ?, ?)
 	`, supID, nowStr, nowStr)
 	prodErr, _ := resErr.LastInsertId()
+
+	// 4. HTTP 404 (not_found / delisted) on unbound -> internal-only AND increments upstream_gone_streak=1!
+	res404, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, default_price_cny, delivery_mode, supplier_id, upstream_sku, active, created_at, updated_at)
+		VALUES ('S-404', 'Gone 404 SKU', 39.9, 'supplier', ?, 'gone-404', 1, ?, ?)
+	`, supID, nowStr, nowStr)
+	prod404, _ := res404.LastInsertId()
 
 	var mu sync.Mutex
 	var extAlerts, intAlerts []string
@@ -244,17 +256,22 @@ func TestWatchdog_ScopedAlertsAndGoneTracking(t *testing.T) {
 	if len(extAlerts) != 1 {
 		t.Fatalf("expected exactly 1 external alert (online SKU only), got %d: %v", len(extAlerts), extAlerts)
 	}
-	if len(intAlerts) != 2 {
-		t.Fatalf("expected 2 internal-only alerts (unbound OOS + lookup_failed), got %d: %v", len(intAlerts), intAlerts)
+	if len(intAlerts) != 3 {
+		t.Fatalf("expected 3 internal-only alerts (unbound OOS + lookup_failed + 404), got %d: %v", len(intAlerts), intAlerts)
 	}
 
-	var streakOff, streakErr int
-	_ = store.DB.QueryRowContext(ctx, `SELECT upstream_gone_streak FROM products WHERE id = ?`, prodOff).Scan(&streakOff)
+	var streakOff, streakErr, streak404 int
+	var sinceOff *string
+	_ = store.DB.QueryRowContext(ctx, `SELECT upstream_gone_streak, upstream_gone_since FROM products WHERE id = ?`, prodOff).Scan(&streakOff, &sinceOff)
 	_ = store.DB.QueryRowContext(ctx, `SELECT upstream_gone_streak FROM products WHERE id = ?`, prodErr).Scan(&streakErr)
-	if streakOff != 1 {
-		t.Fatalf("expected OOS to increment upstream_gone_streak=1, got %d", streakOff)
+	_ = store.DB.QueryRowContext(ctx, `SELECT upstream_gone_streak FROM products WHERE id = ?`, prod404).Scan(&streak404)
+	if streakOff != 0 || sinceOff != nil {
+		t.Fatalf("expected OOS to NOT increment and reset existing streak/since to 0/NULL, got streak=%d since=%v", streakOff, sinceOff)
 	}
 	if streakErr != 0 {
 		t.Fatalf("expected lookup_failed NOT to increment upstream_gone_streak, got %d", streakErr)
+	}
+	if streak404 != 1 {
+		t.Fatalf("expected 404 not_found to increment upstream_gone_streak=1, got %d", streak404)
 	}
 }
