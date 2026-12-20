@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -192,5 +193,43 @@ func TestAutolistSettingsAndOpportunitiesAPI(t *testing.T) {
 	}
 	if scanResp["ok"] != true {
 		t.Fatalf("expected scan ok=true, got %+v", scanResp)
+	}
+}
+
+func TestPatchProduct_FAQGuideOnly(t *testing.T) {
+	ctx := context.Background()
+	srv, router, cfg := setupTestServer(t)
+	_ = db.EnsureAutopilotMigrations(ctx, srv.Store.DB)
+	nowStr := db.FormatUTCTime(db.NowUTC())
+	res, err := srv.Store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, delivery_mode, delivery_template, min_profit_cny, active, created_at, updated_at)
+		VALUES ('faq-sku', 'FAQ Prod', 'supplier', 'OLD_TPL', 9.5, 1, ?, ?)
+	`, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert product: %v", err)
+	}
+	pid, _ := res.LastInsertId()
+
+	body, _ := json.Marshal(map[string]any{
+		"delivery_template": "NEW_TPL {content}",
+		"faq_guide":         "1. 免密验证码登录",
+	})
+	req := httptest.NewRequest(http.MethodPatch, "/api/products/"+strconv.FormatInt(pid, 10), bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+cfg.APIToken)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/products = %d: %s", rec.Code, rec.Body.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode product: %v", err)
+	}
+	if got["delivery_template"] != "NEW_TPL {content}" || got["faq_guide"] != "1. 免密验证码登录" {
+		t.Fatalf("expected updated template & faq_guide, got %+v", got)
+	}
+	if got["min_profit_cny"] != float64(9.5) || got["sku_code"] != "faq-sku" || got["active"] != true {
+		t.Fatalf("unrelated fields must remain unchanged: %+v", got)
 	}
 }

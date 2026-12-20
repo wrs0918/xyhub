@@ -57,6 +57,7 @@ type productDTO struct {
 	UpstreamGoneStreak   int               `json:"upstream_gone_streak,omitempty"`
 	UpstreamGoneSince    *string           `json:"upstream_gone_since,omitempty"`
 	ArchivedAt           *string           `json:"archived_at,omitempty"`
+	FAQGuide             string            `json:"faq_guide"`
 	ListingOnlineCount   int               `json:"listing_online_count"`
 	ListingTotalCount    int               `json:"listing_total_count"`
 	ListingMinPriceCNY   *float64          `json:"listing_min_price_cny"`
@@ -103,6 +104,7 @@ func (s *Server) queryProductsFiltered(ctx context.Context, singleID *int64, inc
 		       COALESCE(p.oos_strategy, ''), COALESCE(p.oos_hike_price_cny, 0),
 		       p.upstream_stock, p.upstream_cost_cny, p.price_ref_cost_cny, p.upstream_checked_at,
 		       COALESCE(p.upstream_gone_streak, 0), p.upstream_gone_since, p.archived_at,
+		       COALESCE(p.faq_guide, ''),
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND COALESCE(NULLIF(TRIM(i.status), ''), 'available') = 'available' AND i.consumed_at IS NULL AND (i.expires_at IS NULL OR TRIM(i.expires_at) = '' OR julianday(i.expires_at) > julianday(?)) THEN 1 ELSE 0 END), 0) AS stock_avail,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.status = 'locked' AND i.consumed_at IS NULL THEN 1 ELSE 0 END), 0) AS stock_locked,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND (i.consumed_at IS NOT NULL OR i.status = 'consumed') THEN 1 ELSE 0 END), 0) AS stock_used,
@@ -155,7 +157,7 @@ func (s *Server) queryProductsFiltered(ctx context.Context, singleID *int64, inc
 			&supName, &supAdapter, &d.WarrantyType, &d.AutoDownshelfOnOOS,
 			&d.OOSStrategy, &d.OOSHikePriceCNY,
 			&upStock, &upCost, &priceRefCost, &upChecked,
-			&d.UpstreamGoneStreak, &goneSince, &archivedAt,
+			&d.UpstreamGoneStreak, &goneSince, &archivedAt, &d.FAQGuide,
 			&d.StockAvailable, &d.StockLocked, &d.StockUsed, &d.StockExpired,
 			&d.ListingOnlineCount, &d.ListingTotalCount, &listingMin, &listingMax,
 		); err != nil {
@@ -379,6 +381,10 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, r, "api", err)
 		return
 	}
+	if err := db.EnsureAutopilotMigrations(r.Context(), s.Store.DB); err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
 
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
@@ -405,6 +411,7 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 		"webhook_response_field": "webhook_response_field",
 		"upstream_sku":           "upstream_sku",
 		"warranty_type":          "warranty_type",
+		"faq_guide":              "faq_guide",
 	}
 	for k, col := range strFields {
 		if v, ok := raw[k]; ok && v != nil {
