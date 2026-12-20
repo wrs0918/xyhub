@@ -346,7 +346,7 @@ export function AutolistPanel() {
             <p className="text-muted-foreground leading-relaxed">
               仅在 <strong className="text-foreground">08:30–22:30</strong> 自动扫货并限速上架，同一账号两次发品至少间隔 1 小时（随机抖动）。
               候选须同时满足：合规通过 + 上游实时有货 + 扣费与历史退款风险后净利 ≥ ¥{summary?.min_profit_cny ?? 5} 且毛利率 ≥ {summary?.min_margin_pct ?? 30}% + 同行有真实在售/想要信号 + 不在黑名单。
-              账号/教育/未分类品类首件先「试水观察」，出单且无违规才放量。
+              账号/教育/未分类品类首件先「试水观察」，出单且无违规才放量。自动上架时会同时自动建好发货规则和商品模板。
             </p>
           </div>
           <div className="rounded-md border border-border/70 bg-muted/30 p-3 space-y-2 text-xs">
@@ -576,6 +576,13 @@ export function AutolistPanel() {
                         {item.eligibility_reason ||
                           (item.listed_item_id ? `已发链接 ${item.listed_item_id}` : item.reject_reason || '符合上架条件')}
                       </div>
+                      {(item.product_id || item.preset_id) && (
+                        <div className="mt-0.5 text-[11px] tabular-nums text-muted-foreground/90">
+                          {item.product_id ? `规则 #${item.product_id}` : ''}
+                          {item.product_id && item.preset_id ? ' · ' : ''}
+                          {item.preset_id ? `模板 #${item.preset_id}` : ''}
+                        </div>
+                      )}
                       {item.score_breakdown && (
                         <div className="mt-0.5 text-[11px] tabular-nums text-muted-foreground/80">
                           利{item.score_breakdown.profit_score.toFixed(0)} / 需{item.score_breakdown.demand_score.toFixed(0)} / 合{item.score_breakdown.compliance_score.toFixed(0)} / 险{item.score_breakdown.risk_score.toFixed(0)}
@@ -631,6 +638,11 @@ export function AutolistPanel() {
                 <p className="text-[11px] text-muted-foreground">
                   {item.eligibility_reason ||
                     (item.listed_item_id ? `已发链接：${item.listed_item_id}` : item.reject_reason || '符合上架条件')}
+                  {(item.product_id || item.preset_id) && (
+                    <span className="ml-1.5 tabular-nums">
+                      ({[item.product_id ? `规则 #${item.product_id}` : '', item.preset_id ? `模板 #${item.preset_id}` : ''].filter(Boolean).join(' · ')})
+                    </span>
+                  )}
                 </p>
               </div>
             ))}

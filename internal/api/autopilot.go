@@ -20,6 +20,7 @@ type opportunityDTO struct {
 	SupplierName       string                    `json:"supplier_name,omitempty"`
 	UpstreamSKU        string                    `json:"upstream_sku"`
 	ProductID          *int64                    `json:"product_id"`
+	PresetID           *int64                    `json:"preset_id,omitempty"`
 	Title              string                    `json:"title"`
 	CategoryKey        string                    `json:"category_key"`
 	CategoryRisk       string                    `json:"category_risk"`
@@ -216,6 +217,7 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 		       o.upstream_stock, o.in_stock, o.peer_count, o.peer_median_price_cny, o.peer_want_sum,
 		       o.compliance_status, o.score, o.score_breakdown_json, o.status, o.reject_reason,
 		       o.violation_reason, o.listed_item_id, o.listed_account_id, o.listed_at,
+		       (SELECT l.id FROM listings l WHERE l.product_id = o.product_id AND l.is_preset = 1 ORDER BY l.id ASC LIMIT 1) AS preset_id,
 		       o.created_at, o.updated_at
 		FROM opportunity_pool o
 		LEFT JOIN suppliers s ON s.id = o.supplier_id
@@ -247,6 +249,7 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 			breakdownJSON string
 			listedAccID   sql.NullInt64
 			listedAt      sql.NullString
+			presetID      sql.NullInt64
 		)
 		if scanErr := rows.Scan(
 			&d.ID, &d.Channel, &d.SupplierID, &d.SupplierName, &d.UpstreamSKU, &prodID,
@@ -254,7 +257,7 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 			&d.EstNetProfitCNY, &d.EstMarginPct, &d.RefundRiskCNY, &d.DemandScore,
 			&upStock, &inStockInt, &d.PeerCount, &peerMedian, &d.PeerWantSum,
 			&d.ComplianceStatus, &d.Score, &breakdownJSON, &d.Status, &d.RejectReason,
-			&d.ViolationReason, &d.ListedItemID, &listedAccID, &listedAt,
+			&d.ViolationReason, &d.ListedItemID, &listedAccID, &listedAt, &presetID,
 			&d.CreatedAt, &d.UpdatedAt,
 		); scanErr != nil {
 			_ = rows.Close()
@@ -281,6 +284,10 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 		if listedAt.Valid && strings.TrimSpace(listedAt.String) != "" {
 			v := listedAt.String
 			d.ListedAt = &v
+		}
+		if presetID.Valid && presetID.Int64 > 0 {
+			v := presetID.Int64
+			d.PresetID = &v
 		}
 		if strings.TrimSpace(breakdownJSON) != "" && breakdownJSON != "{}" {
 			var bd autopilot.ScoreBreakdown

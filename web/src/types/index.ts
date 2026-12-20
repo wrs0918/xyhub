@@ -1719,6 +1719,7 @@ export interface AutopilotOpportunity {
   supplier_name?: string
   upstream_sku: string
   product_id: number | null
+  preset_id?: number | null
   title: string
   category_key: string
   category_risk: 'safe' | 'account' | 'edu' | 'unknown' | string
