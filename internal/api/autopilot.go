@@ -3,7 +3,9 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,6 +39,7 @@ type opportunityDTO struct {
 	ScoreBreakdown     *autopilot.ScoreBreakdown `json:"score_breakdown,omitempty"`
 	Status             string                    `json:"status"`
 	RejectReason       string                    `json:"reject_reason"`
+	EligibilityReason  string                    `json:"eligibility_reason,omitempty"`
 	ViolationReason    string                    `json:"violation_reason,omitempty"`
 	ListedItemID       string                    `json:"listed_item_id,omitempty"`
 	ListedAccountID    *int64                    `json:"listed_account_id,omitempty"`
@@ -52,21 +55,30 @@ type categoryBlacklistDTO struct {
 }
 
 type autopilotSummaryDTO struct {
-	AutolistEnabled            bool    `json:"autolist_enabled"`
-	AutomationEnabled          bool    `json:"automation_enabled"`
-	ListedToday                int     `json:"listed_today"`
-	DailyCap                   int     `json:"daily_cap"`
-	OnlineCount                int     `json:"online_count"`
-	OnlineCap                  int     `json:"online_cap"`
-	MinProfitCNY               float64 `json:"min_profit_cny"`
-	MinMarginPct               float64 `json:"min_margin_pct"`
-	CandidateCount             int     `json:"candidate_count"`
-	ListedCount                int     `json:"listed_count"`
-	ProbationCount             int     `json:"probation_count"`
-	RejectedCount              int     `json:"rejected_count"`
-	BlacklistedCount           int     `json:"blacklisted_count"`
-	BlacklistedCategoriesCount int     `json:"blacklisted_categories_count"`
-	PausedReason               string  `json:"paused_reason,omitempty"`
+	AutolistEnabled            bool     `json:"autolist_enabled"`
+	AutomationEnabled          bool     `json:"automation_enabled"`
+	ListedToday                int      `json:"listed_today"`
+	RemainingToday             int      `json:"remaining_today"`
+	DailyCap                   int      `json:"daily_cap"`
+	OnlineCount                int      `json:"online_count"`
+	OnlineCap                  int      `json:"online_cap"`
+	MinProfitCNY               float64  `json:"min_profit_cny"`
+	MinMarginPct               float64  `json:"min_margin_pct"`
+	ProbeAfterMin              int      `json:"probe_after_min"`
+	RulesAutocleanEnabled      bool     `json:"rules_autoclean_enabled"`
+	RulesAutogenEnabled        bool     `json:"rules_autogen_enabled"`
+	RulesAutogenBatchCap       int      `json:"rules_autogen_batch_cap"`
+	RulesAutogenTotalCap       int      `json:"rules_autogen_total_cap"`
+	CandidateCount             int      `json:"candidate_count"`
+	ListedCount                int      `json:"listed_count"`
+	ProbationCount             int      `json:"probation_count"`
+	RejectedCount              int      `json:"rejected_count"`
+	BlacklistedCount           int      `json:"blacklisted_count"`
+	BlacklistedCategoriesCount int      `json:"blacklisted_categories_count"`
+	NextScanAt                 *string  `json:"next_scan_at,omitempty"`
+	NextPublishEarliestAt      *string  `json:"next_publish_earliest_at,omitempty"`
+	BlockedReasons             []string `json:"blocked_reasons"`
+	PausedReason               string   `json:"paused_reason,omitempty"`
 }
 
 func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Request) {
@@ -88,13 +100,19 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 	dayStartUTC := db.FormatUTCTime(time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), 0, 0, 0, 0, cstZone).UTC())
 
 	summary := autopilotSummaryDTO{
-		AutolistEnabled:   alCfg.Enabled,
-		AutomationEnabled: autoEnabled,
-		DailyCap:          alCfg.DailyCap,
-		OnlineCap:         alCfg.OnlineCap,
-		MinProfitCNY:      alCfg.MinProfitCNY,
-		MinMarginPct:      alCfg.MinMarginPct,
-		PausedReason:      strings.TrimSpace(pausedReason),
+		AutolistEnabled:       alCfg.Enabled,
+		AutomationEnabled:     autoEnabled,
+		DailyCap:              alCfg.DailyCap,
+		OnlineCap:             alCfg.OnlineCap,
+		MinProfitCNY:          alCfg.MinProfitCNY,
+		MinMarginPct:          alCfg.MinMarginPct,
+		ProbeAfterMin:         alCfg.ProbeAfterMin,
+		RulesAutocleanEnabled: alCfg.RulesAutocleanEnabled,
+		RulesAutogenEnabled:   alCfg.RulesAutogenEnabled,
+		RulesAutogenBatchCap:  alCfg.RulesAutogenBatchCap,
+		RulesAutogenTotalCap:  alCfg.RulesAutogenTotalCap,
+		BlockedReasons:        []string{},
+		PausedReason:          strings.TrimSpace(pausedReason),
 	}
 
 	if err := s.Store.Reader().QueryRowContext(ctx, `
@@ -270,6 +288,7 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 				d.ScoreBreakdown = &bd
 			}
 		}
+		d.EligibilityReason = buildEligibilityReason(d)
 		items = append(items, d)
 	}
 	if rErr := rows.Err(); rErr != nil {
@@ -279,6 +298,77 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 	}
 	_ = rows.Close()
 
+	summary.RemainingToday = summary.DailyCap - summary.ListedToday
+	if summary.RemainingToday < 0 {
+		summary.RemainingToday = 0
+	}
+
+	// Compute schedule visibility & plain-Chinese blocked reasons (Requirement 3).
+	nowUTC := db.NowUTC()
+	curMin := nowCST.Hour()*60 + nowCST.Minute()
+	inWindow := curMin >= 8*60+30 && curMin <= 22*60+30
+	todayWindowStart := time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), 8, 30, 0, 0, cstZone).UTC()
+	tomorrowWindowStart := todayWindowStart.Add(24 * time.Hour)
+
+	if summary.AutolistEnabled && summary.AutomationEnabled {
+		nextScan := tomorrowWindowStart
+		if nowUTC.Before(todayWindowStart) {
+			nextScan = todayWindowStart
+		}
+		ns := db.FormatUTCTime(nextScan)
+		summary.NextScanAt = &ns
+	}
+	if !summary.AutomationEnabled {
+		summary.BlockedReasons = append(summary.BlockedReasons, "「24 小时自动发货」总开关已关闭")
+	}
+	if !summary.AutolistEnabled {
+		summary.BlockedReasons = append(summary.BlockedReasons, "自动扩品开关已关闭")
+	}
+	if summary.PausedReason != "" {
+		summary.BlockedReasons = append(summary.BlockedReasons, "上次因风控暂停："+summary.PausedReason)
+	}
+	if !inWindow {
+		summary.BlockedReasons = append(summary.BlockedReasons, "当前不在 08:30–22:30 上架时段")
+	}
+	if summary.RemainingToday == 0 {
+		summary.BlockedReasons = append(summary.BlockedReasons, "今日上架额度已用完")
+	}
+	if summary.OnlineCount >= summary.OnlineCap {
+		summary.BlockedReasons = append(summary.BlockedReasons, "在售商品数量已达上限")
+	}
+	if summary.CandidateCount == 0 {
+		summary.BlockedReasons = append(summary.BlockedReasons, "暂无符合条件的候选商品")
+	}
+	earliestPub := nowUTC
+	if !inWindow {
+		if nowUTC.Before(todayWindowStart) {
+			earliestPub = todayWindowStart
+		} else {
+			earliestPub = tomorrowWindowStart
+		}
+	}
+	if summary.RemainingToday == 0 && earliestPub.Before(tomorrowWindowStart) {
+		earliestPub = tomorrowWindowStart
+	}
+	// Check account cooldown timestamp from autolist_next_at_<accID> (read first enabled account cleanly).
+	var firstAccID int64
+	if err := s.Store.Reader().QueryRowContext(ctx, `
+		SELECT id FROM accounts WHERE enabled = 1 AND seller_type != 'channel' AND TRIM(cookie) != '' ORDER BY id ASC LIMIT 1
+	`).Scan(&firstAccID); err == nil && firstAccID > 0 {
+		if rawNext, found, _ := s.Store.GetSetting(ctx, "autolist_next_at_"+strconvItoa(firstAccID), ""); found && strings.TrimSpace(rawNext) != "" {
+			if nextAt, pErr := db.ParseUTCTime(rawNext); pErr == nil && nextAt.After(nowUTC) {
+				summary.BlockedReasons = append(summary.BlockedReasons, "账号发品间隔冷却中（至少间隔 1 小时）")
+				if nextAt.After(earliestPub) {
+					earliestPub = nextAt
+				}
+			}
+		}
+	}
+	if summary.AutolistEnabled && summary.AutomationEnabled && summary.OnlineCount < summary.OnlineCap {
+		ep := db.FormatUTCTime(earliestPub)
+		summary.NextPublishEarliestAt = &ep
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":                  items,
 		"summary":                summary,
@@ -286,31 +376,67 @@ func (s *Server) handleAutopilotOpportunities(w http.ResponseWriter, r *http.Req
 	})
 }
 
+func strconvItoa(v int64) string {
+	return strconv.FormatInt(v, 10)
+}
+
 func (s *Server) handleAutopilotScan(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	report, err := autopilot.DiscoverOpportunities(ctx, s.Store, autopilot.DiscoveryOptions{
 		SupplierOpts: s.SupplierOpts,
 		RiskGuard:    s.RiskGuard,
+		NotifySvc:    s.NotifySvc,
 	})
 	if err != nil {
 		writeInternalError(w, r, "autopilot opportunity scan", err)
 		return
 	}
 	s.EmitEvent("autopilot.updated", map[string]any{
-		"scanned":     report.Scanned,
-		"candidates":  report.Candidates,
-		"rejected":    report.Rejected,
-		"blacklisted": report.Blacklisted,
-		"promoted":    report.Promoted,
+		"scanned":         report.Scanned,
+		"candidates":      report.Candidates,
+		"rejected":        report.Rejected,
+		"blacklisted":     report.Blacklisted,
+		"promoted":        report.Promoted,
+		"rules_created":   report.RulesCreated,
+		"presets_created": report.PresetsCreated,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"scanned":     report.Scanned,
-		"candidates":  report.Candidates,
-		"rejected":    report.Rejected,
-		"blacklisted": report.Blacklisted,
-		"promoted":    report.Promoted,
-		"warnings":    report.Warnings,
-		"duration_ms": report.DurationMS,
+		"ok":              true,
+		"scanned":         report.Scanned,
+		"candidates":      report.Candidates,
+		"rejected":        report.Rejected,
+		"blacklisted":     report.Blacklisted,
+		"promoted":        report.Promoted,
+		"rules_created":   report.RulesCreated,
+		"presets_created": report.PresetsCreated,
+		"warnings":        report.Warnings,
+		"duration_ms":     report.DurationMS,
 	})
+}
+
+func buildEligibilityReason(d opportunityDTO) string {
+	switch d.Status {
+	case autopilot.StatusListed:
+		if d.ListedItemID != "" {
+			return fmt.Sprintf("已上架闲鱼链接 %s", d.ListedItemID)
+		}
+		return "已上架在售"
+	case autopilot.StatusProbation:
+		return "高风险品类首件试水观察中，待首笔成交且无违规后放量"
+	case autopilot.StatusBlacklisted:
+		if strings.TrimSpace(d.RejectReason) != "" {
+			return d.RejectReason
+		}
+		return "已被自动拉黑，不再扩品"
+	case autopilot.StatusRejected:
+		if strings.TrimSpace(d.RejectReason) != "" {
+			return d.RejectReason
+		}
+		return "未满足选品硬门槛"
+	default:
+		if d.ScoreBreakdown != nil && d.ScoreBreakdown.RequiresProbation {
+			return fmt.Sprintf("入选（净利 ¥%.2f / 毛利 %.1f%%，同行 %d 家/%d 人想要）；账号/教育/未分类品类首件先试水", d.EstNetProfitCNY, d.EstMarginPct, d.PeerCount, d.PeerWantSum)
+		}
+		return fmt.Sprintf("入选（净利 ¥%.2f / 毛利 %.1f%%，同行 %d 家/%d 人想要，合规通过）", d.EstNetProfitCNY, d.EstMarginPct, d.PeerCount, d.PeerWantSum)
+	}
 }

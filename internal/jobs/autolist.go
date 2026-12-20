@@ -65,6 +65,8 @@ func (s *Scheduler) autolistTick(ctx context.Context) {
 		return
 	}
 
+	aiCfg := s.loadAutolistAIConfig(ctx)
+
 	// Daily CST opportunity scan (runs only when autolist is explicitly enabled).
 	todayCST := db.NowUTC().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
 	s.mu.Lock()
@@ -74,6 +76,8 @@ func (s *Scheduler) autolistTick(ctx context.Context) {
 		discCtx, discCancel := context.WithTimeout(ctx, 2*time.Minute)
 		discRep, dErr := autopilot.DiscoverOpportunities(discCtx, s.Store, autopilot.DiscoveryOptions{
 			RiskGuard: s.RiskGuard,
+			NotifySvc: s.NotifySvc,
+			AIConfig:  aiCfg,
 		})
 		discCancel()
 		if dErr != nil {
@@ -88,6 +92,8 @@ func (s *Scheduler) autolistTick(ctx context.Context) {
 				"rejected", discRep.Rejected,
 				"blacklisted", discRep.Blacklisted,
 				"promoted", discRep.Promoted,
+				"rules_created", discRep.RulesCreated,
+				"presets_created", discRep.PresetsCreated,
 			)
 		}
 	}
@@ -111,7 +117,6 @@ func (s *Scheduler) autolistTick(ctx context.Context) {
 		)
 	}
 
-	aiCfg := s.loadAutolistAIConfig(ctx)
 	rep, err := autopilot.RunAutolistTick(ctx, s.Store, autopilot.AutolistTickOptions{
 		DefaultAutomationEnabled: defaultAuto,
 		RiskGuard:                s.RiskGuard,

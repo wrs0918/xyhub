@@ -11,8 +11,10 @@ import (
 
 	"github.com/wrs0918/xyhub/internal/compliance"
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/notify"
 	"github.com/wrs0918/xyhub/internal/suppliers"
 	"github.com/wrs0918/xyhub/internal/types"
+	"github.com/wrs0918/xyhub/internal/watchdog"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
@@ -35,17 +37,21 @@ type DiscoveryOptions struct {
 	SupplierOpts   []suppliers.BuildOption
 	MaxPerSupplier int
 	RiskGuard      *xianyu.RiskGuard
+	NotifySvc      *notify.Service
+	AIConfig       xianyu.AIConfig
 }
 
 // DiscoveryReport summarizes an opportunity discovery scan.
 type DiscoveryReport struct {
-	Scanned     int      `json:"scanned"`
-	Candidates  int      `json:"candidates"`
-	Rejected    int      `json:"rejected"`
-	Blacklisted int      `json:"blacklisted"`
-	Promoted    int      `json:"promoted"`
-	Warnings    []string `json:"warnings,omitempty"`
-	DurationMS  int64    `json:"duration_ms"`
+	Scanned        int      `json:"scanned"`
+	Candidates     int      `json:"candidates"`
+	Rejected       int      `json:"rejected"`
+	Blacklisted    int      `json:"blacklisted"`
+	Promoted       int      `json:"promoted"`
+	RulesCreated   int      `json:"rules_created"`
+	PresetsCreated int      `json:"presets_created"`
+	Warnings       []string `json:"warnings,omitempty"`
+	DurationMS     int64    `json:"duration_ms"`
 }
 
 // XianyuMarketProvider queries Xianyu PC search MTOP API with RiskGuard read throttling.
@@ -197,6 +203,8 @@ func DiscoverOpportunities(ctx context.Context, store *db.Store, opts DiscoveryO
 		if len(prods) == 0 {
 			continue
 		}
+		// Update upstream_gone tracking against the FULL catalog returned before MaxPerSupplier truncation.
+		syncCatalogGoneState(ctx, store, sup.ID, prods, db.NowUTC())
 		if len(prods) > maxPerSupplier {
 			prods = prods[:maxPerSupplier]
 		}
@@ -398,14 +406,72 @@ func DiscoverOpportunities(ctx context.Context, store *db.Store, opts DiscoveryO
 		}
 	}
 
+	// Requirement 2: Auto-generate fulfillment rules + preset templates for eligible candidates when enabled.
+	if agRep, agErr := AutoGenerateRulesAndPresets(ctx, store, AutogenOptions{
+		AIConfig:  opts.AIConfig,
+		NotifySvc: opts.NotifySvc,
+	}); agErr != nil {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("自动生成规则/模板失败: %v", agErr))
+	} else if agRep != nil {
+		report.RulesCreated = agRep.RulesCreated
+		report.PresetsCreated = agRep.PresetsCreated
+		report.Warnings = append(report.Warnings, agRep.Warnings...)
+	}
+
 	report.DurationMS = time.Since(started).Milliseconds()
 	if logErr := store.LogAudit(ctx, "autopilot", "autolist.scan", fmt.Sprintf(
-		"扫描 %d 个上游 SKU：候选 %d，拦截 %d，黑名单 %d，试水转正 %d",
+		"扫描 %d 个上游 SKU：候选 %d，拦截 %d，黑名单 %d，试水转正 %d，自动建规则 %d，自动建模板 %d",
 		report.Scanned, report.Candidates, report.Rejected, report.Blacklisted, report.Promoted,
+		report.RulesCreated, report.PresetsCreated,
 	)); logErr != nil {
 		slog.Warn("log autolist scan audit failed", "error", logErr)
 	}
 	return report, nil
+}
+
+func syncCatalogGoneState(ctx context.Context, store *db.Store, supplierID int64, catalog []types.UpstreamProduct, nowUTC time.Time) {
+	catalogStock := make(map[string]bool, len(catalog))
+	for _, p := range catalog {
+		sku := strings.TrimSpace(p.SKU)
+		if sku == "" {
+			continue
+		}
+		inStock := true
+		if p.InStock != nil {
+			inStock = *p.InStock
+		} else if p.Stock != nil {
+			inStock = *p.Stock > 0
+		}
+		catalogStock[sku] = inStock
+	}
+	type ruleRef struct {
+		id  int64
+		sku string
+	}
+	rows, err := store.Reader().QueryContext(ctx, `
+		SELECT id, upstream_sku FROM products
+		WHERE active = 1 AND archived_at IS NULL AND LOWER(delivery_mode) = 'supplier'
+		  AND supplier_id = ? AND TRIM(upstream_sku) != ''
+	`, supplierID)
+	if err != nil {
+		return
+	}
+	var refs []ruleRef
+	for rows.Next() {
+		var r ruleRef
+		if rows.Scan(&r.id, &r.sku) == nil {
+			refs = append(refs, r)
+		}
+	}
+	_ = rows.Close()
+	for _, r := range refs {
+		inStock, found := catalogStock[strings.TrimSpace(r.sku)]
+		if found && inStock {
+			watchdog.ResetUpstreamGone(ctx, store, r.id)
+		} else {
+			watchdog.RecordUpstreamGone(ctx, store, r.id, nowUTC)
+		}
+	}
 }
 
 func buildPeerSearchKeyword(title string) string {

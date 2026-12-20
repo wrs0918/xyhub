@@ -152,6 +152,15 @@ func TestAutolistSettingsAndOpportunitiesAPI(t *testing.T) {
 	if oppResp.Summary["candidate_count"] != float64(1) || oppResp.Summary["blacklisted_categories_count"] != float64(1) {
 		t.Fatalf("unexpected summary statuses: %+v", oppResp.Summary)
 	}
+	if oppResp.Summary["remaining_today"] != float64(2) || oppResp.Summary["rules_autoclean_enabled"] != true || oppResp.Summary["rules_autogen_enabled"] != false {
+		t.Fatalf("unexpected phase-a2 summary fields: %+v", oppResp.Summary)
+	}
+	if reasons, ok := oppResp.Summary["blocked_reasons"].([]any); !ok || len(reasons) == 0 {
+		t.Fatalf("expected non-empty blocked_reasons, got %+v", oppResp.Summary["blocked_reasons"])
+	}
+	if oppResp.Items[0]["eligibility_reason"] == "" || oppResp.Items[0]["eligibility_reason"] == nil {
+		t.Fatalf("expected eligibility_reason on opportunity item, got %+v", oppResp.Items[0])
+	}
 
 	// Filter by status=candidate
 	filtReq := httptest.NewRequest(http.MethodGet, "/api/autopilot/opportunities?status=candidate", nil)
