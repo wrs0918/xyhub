@@ -51,9 +51,14 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
   const navigate = useNavigate()
   const { isLocked, runLocked } = useActionLock()
 
+  const [showArchived, setShowArchived] = React.useState(false)
+
   const productsQuery = useQuery({
-    queryKey: ['products'],
-    queryFn: apiClient.listProducts,
+    queryKey: ['products', { include_archived: showArchived }],
+    queryFn: () =>
+      showArchived
+        ? apiClient.listProductsIncludingArchived()
+        : apiClient.listProducts(),
   })
 
   const suppliersQuery = useQuery({
@@ -278,6 +283,15 @@ export function RulesTab({ prefill, onPrefillConsumed, onOpenStock }: RulesTabPr
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant={showArchived ? 'secondary' : 'outline'}
+            size="sm"
+            className="h-8 px-2.5 text-xs"
+            onClick={() => setShowArchived((prev) => !prev)}
+          >
+            {showArchived ? '隐藏已归档' : '显示已归档'}
+          </Button>
           {products.length > 0 && (
             <Button
               type="button"

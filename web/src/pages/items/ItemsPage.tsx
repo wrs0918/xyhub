@@ -37,6 +37,7 @@ import {
 } from '@/lib/utils'
 import type { DeliveryMode, DeliveryProduct, ItemEditResponse, XianyuItem } from '@/types/index'
 import { SectionSubNav } from '@/components/common/SectionSubNav'
+import { buildItemWorkspaceNav } from '@/lib/item-nav'
 import { EmptyState } from '@/components/common/EmptyState'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
 import { CopyableText } from '@/components/common/CopyableText'
@@ -550,27 +551,11 @@ export function ItemsPage() {
 
       {/* Single Clean Underline Hub Bar + Right Actions */}
       <SectionSubNav
-        items={[
-          {
-            to: '/items',
-            label: '在售商品',
-            badge: allItems.length > 0 ? allItems.length : undefined,
-          },
-          {
-            to: '/items?tab=exposure',
-            label: '曝光擦亮',
-            badge: unpolishedCount > 0 ? unpolishedCount : undefined,
-          },
-          {
-            to: '/items?tab=autolist',
-            label: '自动扩品',
-          },
-          {
-            to: '/cards',
-            label: '商品模板',
-            badge: templateCount > 0 ? templateCount : undefined,
-          },
-        ]}
+        items={buildItemWorkspaceNav({
+          itemsCount: allItems.length,
+          unpolishedCount,
+          templateCount,
+        })}
         actions={
           <>
             <Button

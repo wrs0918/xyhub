@@ -695,6 +695,8 @@ export const apiClient = {
       body,
     }),
   listProducts: () => api<DeliveryProduct[]>('/products'),
+  listProductsIncludingArchived: () =>
+    api<DeliveryProduct[]>('/products?include_archived=1'),
   createProduct: (body: DeliveryProductInput) =>
     api<DeliveryProduct>('/products', { method: 'POST', body }),
   patchProduct: (id: number, body: Partial<DeliveryProductInput>) =>

@@ -63,6 +63,10 @@ export interface AppSettings {
   autolist_min_profit_cny?: number
   autolist_min_margin_pct?: number
   autolist_probe_after_min?: number
+  rules_autoclean_enabled?: boolean
+  rules_autogen_enabled?: boolean
+  rules_autogen_batch_cap?: number
+  rules_autogen_total_cap?: number
   polish_daily_cap?: number
   message_jitter_enabled?: boolean
   fx_rate_usd_cny?: number
@@ -108,6 +112,10 @@ export interface SettingsPatchPayload {
   autolist_min_profit_cny?: number
   autolist_min_margin_pct?: number
   autolist_probe_after_min?: number
+  rules_autoclean_enabled?: boolean
+  rules_autogen_enabled?: boolean
+  rules_autogen_batch_cap?: number
+  rules_autogen_total_cap?: number
   polish_daily_cap?: number
   message_jitter_enabled?: boolean
   fx_rate_usd_cny?: number
@@ -753,6 +761,9 @@ export interface DeliveryProduct {
   upstream_stock?: number | null
   upstream_cost_cny?: number | null
   upstream_checked_at?: string | null
+  upstream_gone_streak?: number
+  upstream_gone_since?: string | null
+  archived_at?: string | null
   listing_online_count?: number
   listing_total_count?: number
   listing_min_price_cny?: number | null
@@ -1727,6 +1738,7 @@ export interface AutopilotOpportunity {
   score_breakdown?: AutopilotScoreBreakdown
   status: 'candidate' | 'listed' | 'rejected' | 'blacklisted' | 'probation' | string
   reject_reason: string
+  eligibility_reason?: string
   violation_reason?: string
   listed_item_id?: string
   listed_account_id?: number | null
@@ -1745,17 +1757,26 @@ export interface AutopilotSummary {
   autolist_enabled: boolean
   automation_enabled: boolean
   listed_today: number
+  remaining_today: number
   daily_cap: number
   online_count: number
   online_cap: number
   min_profit_cny: number
   min_margin_pct: number
+  probe_after_min?: number
+  rules_autoclean_enabled?: boolean
+  rules_autogen_enabled?: boolean
+  rules_autogen_batch_cap?: number
+  rules_autogen_total_cap?: number
   candidate_count: number
   listed_count: number
   probation_count: number
   rejected_count: number
   blacklisted_count: number
   blacklisted_categories_count: number
+  next_scan_at?: string | null
+  next_publish_earliest_at?: string | null
+  blocked_reasons?: string[]
   paused_reason?: string
 }
 
@@ -1772,6 +1793,8 @@ export interface AutopilotScanResponse {
   rejected: number
   blacklisted: number
   promoted: number
+  rules_created?: number
+  presets_created?: number
   warnings?: string[]
   duration_ms: number
 }

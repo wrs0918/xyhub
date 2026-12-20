@@ -26,6 +26,7 @@ import type {
   PresetPublishResponse,
 } from '@/types/index'
 import { SectionSubNav } from '@/components/common/SectionSubNav'
+import { buildItemWorkspaceNav } from '@/lib/item-nav'
 import { EmptyState } from '@/components/common/EmptyState'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
 import { ImageLightbox } from '@/components/common/ImageLightbox'
@@ -326,23 +327,11 @@ export function ProductCardsPage() {
 
       {/* Single Clean Underline Hub Bar + Right Actions */}
       <SectionSubNav
-        items={[
-          {
-            to: '/items',
-            label: '在售商品',
-            badge: itemsCount > 0 ? itemsCount : undefined,
-          },
-          {
-            to: '/items?tab=exposure',
-            label: '曝光擦亮',
-            badge: unpolishedCount > 0 ? unpolishedCount : undefined,
-          },
-          {
-            to: '/cards',
-            label: '商品模板',
-            badge: cards.length > 0 ? cards.length : undefined,
-          },
-        ]}
+        items={buildItemWorkspaceNav({
+          itemsCount,
+          unpolishedCount,
+          templateCount: cards.length,
+        })}
         actions={
           <>
             <Button

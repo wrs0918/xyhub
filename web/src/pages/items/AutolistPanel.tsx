@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Ban, CheckCircle2, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
+import { AlertTriangle, Ban, CheckCircle2, Clock, Info, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
 import { toast } from 'sonner'
 import { apiClient } from '@/lib/api'
 import { cn, errorMessage, formatPrice } from '@/lib/utils'
@@ -111,6 +111,19 @@ function OpportunityBadges({ item }: { item: AutopilotOpportunity }) {
   )
 }
 
+function formatLocalTime(iso?: string | null): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return '—'
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
 export function AutolistPanel() {
   const queryClient = useQueryClient()
   const [statusFilter, setStatusFilter] = useState<string>('all')
@@ -170,13 +183,43 @@ export function AutolistPanel() {
     onError: (err) => toast.error(errorMessage(err, '保存自动扩品参数失败')),
   })
 
+  const toggleRulesMutation = useMutation({
+    mutationFn: (patch: { rules_autoclean_enabled?: boolean; rules_autogen_enabled?: boolean }) =>
+      apiClient.patchSettings(patch),
+    onSuccess: (_updated, vars) => {
+      if (vars.rules_autogen_enabled !== undefined) {
+        toast.success(
+          vars.rules_autogen_enabled
+            ? '已开启自动建规则与模板（扫描时限量生成，不盗图、不自动上架）'
+            : '已关闭自动建规则与模板'
+        )
+      }
+      if (vars.rules_autoclean_enabled !== undefined) {
+        toast.success(
+          vars.rules_autoclean_enabled
+            ? '已开启孤儿规则自动清理（上游消失≥3次且超24h无绑定才归档/删除）'
+            : '已关闭孤儿规则自动清理'
+        )
+      }
+      void queryClient.invalidateQueries({ queryKey: ['autopilot-opportunities'] })
+      void queryClient.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (err) => toast.error(errorMessage(err, '更新规则自动化开关失败')),
+  })
+
   const scanMutation = useMutation({
     mutationFn: () => apiClient.runAutopilotScan(),
     onSuccess: (res) => {
+      const extra =
+        (res.rules_created ?? 0) > 0 || (res.presets_created ?? 0) > 0
+          ? `，新建规则 ${res.rules_created ?? 0} 条、模板 ${res.presets_created ?? 0} 份`
+          : ''
       toast.success(
-        `扫描完成：共 ${res.scanned} 个，候选 ${res.candidates} 个，拦截 ${res.rejected} 个`
+        `扫描完成：共 ${res.scanned} 个，候选 ${res.candidates} 个，拦截 ${res.rejected} 个${extra}`
       )
       void queryClient.invalidateQueries({ queryKey: ['autopilot-opportunities'] })
+      void queryClient.invalidateQueries({ queryKey: ['products'] })
+      void queryClient.invalidateQueries({ queryKey: ['listings'] })
     },
     onError: (err) => toast.error(errorMessage(err, '扫描上游选品失败')),
   })
@@ -265,9 +308,12 @@ export function AutolistPanel() {
         {/* Summary Counters */}
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           <div className="rounded-md border border-border/70 bg-background/60 px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">今日已上架</div>
+            <div className="text-[11px] text-muted-foreground">今日已上 / 剩余额度</div>
             <div className="mt-0.5 text-base font-semibold tabular-nums">
               {summary?.listed_today ?? 0} / {summary?.daily_cap ?? 2}
+              <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                (余 {summary?.remaining_today ?? Math.max(0, (summary?.daily_cap ?? 2) - (summary?.listed_today ?? 0))})
+              </span>
             </div>
           </div>
           <div className="rounded-md border border-border/70 bg-background/60 px-3 py-2">
@@ -286,6 +332,74 @@ export function AutolistPanel() {
             <div className="text-[11px] text-muted-foreground">已拉黑品类</div>
             <div className="mt-0.5 text-base font-semibold tabular-nums">
               {summary?.blacklisted_categories_count ?? 0}
+            </div>
+          </div>
+        </div>
+
+        {/* Plain-Chinese Schedule, Criteria & Rule Automation Card (Req 3) */}
+        <div className="grid gap-3 border-t border-border/60 pt-3 md:grid-cols-2">
+          <div className="rounded-md border border-border/70 bg-muted/30 p-3 space-y-1.5 text-xs">
+            <div className="flex items-center gap-1.5 font-medium text-foreground">
+              <Info className="size-3.5 text-primary" />
+              什么时候会自动扩品 & 选品硬标准
+            </div>
+            <p className="text-muted-foreground leading-relaxed">
+              仅在 <strong className="text-foreground">08:30–22:30</strong> 自动扫货并限速上架，同一账号两次发品至少间隔 1 小时（随机抖动）。
+              候选须同时满足：合规通过 + 上游实时有货 + 扣费与历史退款风险后净利 ≥ ¥{summary?.min_profit_cny ?? 5} 且毛利率 ≥ {summary?.min_margin_pct ?? 30}% + 同行有真实在售/想要信号 + 不在黑名单。
+              账号/教育/未分类品类首件先「试水观察」，出单且无违规才放量。
+            </p>
+          </div>
+          <div className="rounded-md border border-border/70 bg-muted/30 p-3 space-y-2 text-xs">
+            <div className="flex items-center gap-1.5 font-medium text-foreground">
+              <Clock className="size-3.5 text-primary" />
+              实时排期与当前状态
+            </div>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground tabular-nums">
+              <span>下次扫货：<strong className="text-foreground">{formatLocalTime(summary?.next_scan_at)}</strong></span>
+              <span>最早上架：<strong className="text-foreground">{formatLocalTime(summary?.next_publish_earliest_at)}</strong></span>
+            </div>
+            {(summary?.blocked_reasons?.length ?? 0) > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {summary?.blocked_reasons?.map((r) => (
+                  <Badge
+                    key={r}
+                    variant="outline"
+                    className="border-amber-200 bg-amber-50/80 text-[11px] font-normal text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-300"
+                  >
+                    暂不可上：{r}
+                  </Badge>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-border/50">
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="rules-autogen-switch"
+                  checked={Boolean(summary?.rules_autogen_enabled)}
+                  disabled={toggleRulesMutation.isPending}
+                  onCheckedChange={(checked) =>
+                    toggleRulesMutation.mutate({ rules_autogen_enabled: checked })
+                  }
+                  aria-label="自动生成规则与模板开关"
+                />
+                <Label htmlFor="rules-autogen-switch" className="text-[11px] cursor-pointer">
+                  扫描时自动建规则+模板（每批≤{summary?.rules_autogen_batch_cap ?? 20} / 上限{summary?.rules_autogen_total_cap ?? 200}）
+                </Label>
+              </div>
+              <div className="flex items-center gap-2">
+                <Switch
+                  id="rules-autoclean-switch"
+                  checked={summary?.rules_autoclean_enabled ?? true}
+                  disabled={toggleRulesMutation.isPending}
+                  onCheckedChange={(checked) =>
+                    toggleRulesMutation.mutate({ rules_autoclean_enabled: checked })
+                  }
+                  aria-label="孤儿规则自动清理开关"
+                />
+                <Label htmlFor="rules-autoclean-switch" className="text-[11px] cursor-pointer">
+                  自动清理孤儿规则
+                </Label>
+              </div>
             </div>
           </div>
         </div>
@@ -457,8 +571,16 @@ export function AutolistPanel() {
                     <TableCell className="text-right font-semibold tabular-nums">
                       {item.score.toFixed(1)}
                     </TableCell>
-                    <TableCell className="max-w-[220px] text-xs text-muted-foreground">
-                      {item.listed_item_id ? `已发链接 ${item.listed_item_id}` : item.reject_reason || '符合上架条件'}
+                    <TableCell className="max-w-[260px] text-xs text-muted-foreground">
+                      <div>
+                        {item.eligibility_reason ||
+                          (item.listed_item_id ? `已发链接 ${item.listed_item_id}` : item.reject_reason || '符合上架条件')}
+                      </div>
+                      {item.score_breakdown && (
+                        <div className="mt-0.5 text-[11px] tabular-nums text-muted-foreground/80">
+                          利{item.score_breakdown.profit_score.toFixed(0)} / 需{item.score_breakdown.demand_score.toFixed(0)} / 合{item.score_breakdown.compliance_score.toFixed(0)} / 险{item.score_breakdown.risk_score.toFixed(0)}
+                        </div>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -506,11 +628,10 @@ export function AutolistPanel() {
                     </div>
                   </div>
                 </div>
-                {(item.listed_item_id || item.reject_reason) && (
-                  <p className="text-[11px] text-muted-foreground">
-                    {item.listed_item_id ? `已发链接：${item.listed_item_id}` : item.reject_reason}
-                  </p>
-                )}
+                <p className="text-[11px] text-muted-foreground">
+                  {item.eligibility_reason ||
+                    (item.listed_item_id ? `已发链接：${item.listed_item_id}` : item.reject_reason || '符合上架条件')}
+                </p>
               </div>
             ))}
           </div>
