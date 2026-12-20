@@ -2,6 +2,8 @@ package autopilot
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +11,7 @@ import (
 	"github.com/wrs0918/xyhub/internal/notify"
 	"github.com/wrs0918/xyhub/internal/types"
 	"github.com/wrs0918/xyhub/internal/watchdog"
+	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
 func TestAutoGenerateRulesAndPresets_CapsIdempotencyAndCleanupCompat(t *testing.T) {
@@ -100,5 +103,149 @@ func TestAutoGenerateRulesAndPresets_CapsIdempotencyAndCleanupCompat(t *testing.
 	})
 	if cErr != nil || cRep.Archived != 0 || cRep.Deleted != 0 {
 		t.Fatalf("fresh auto-generated rules still in catalog must not be cleaned, got %+v err=%v", cRep, cErr)
+	}
+}
+
+func TestCatalogGoneState_OOSResetsAndMissingIncrements(t *testing.T) {
+	ctx := context.Background()
+	store, _, supID := setupAutolistTestDB(t)
+	nowUTC := time.Date(2026, 12, 20, 12, 0, 0, 0, cstZone).UTC()
+	nowStr := db.FormatUTCTime(nowUTC)
+
+	resOOS, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, delivery_mode, supplier_id, upstream_sku, active, upstream_gone_streak, upstream_gone_since, created_at, updated_at)
+		VALUES ('CAT-OOS', 'OOS Still Listed', 'supplier', ?, 'sku-oos', 1, 2, ?, ?, ?)
+	`, supID, nowStr, nowStr, nowStr)
+	oosID, _ := resOOS.LastInsertId()
+	resMiss, _ := store.DB.ExecContext(ctx, `
+		INSERT INTO products (sku_code, name, delivery_mode, supplier_id, upstream_sku, active, created_at, updated_at)
+		VALUES ('CAT-MISS', 'Removed From Catalog', 'supplier', ?, 'sku-miss', 1, ?, ?)
+	`, supID, nowStr, nowStr)
+	missID, _ := resMiss.LastInsertId()
+
+	syncCatalogGoneState(ctx, store, supID, []types.UpstreamProduct{
+		{SKU: "sku-oos", InStock: ptrBool(false), Stock: ptrInt(0)},
+		{SKU: "sku-other", InStock: ptrBool(true), Stock: ptrInt(5)},
+	}, nowUTC)
+
+	var oosStreak, missStreak int
+	var oosSince *string
+	_ = store.DB.QueryRowContext(ctx, `SELECT upstream_gone_streak, upstream_gone_since FROM products WHERE id = ?`, oosID).Scan(&oosStreak, &oosSince)
+	_ = store.DB.QueryRowContext(ctx, `SELECT upstream_gone_streak FROM products WHERE id = ?`, missID).Scan(&missStreak)
+	if oosStreak != 0 || oosSince != nil {
+		t.Fatalf("expected catalog OOS SKU to reset streak/since to 0/NULL, got streak=%d since=%v", oosStreak, oosSince)
+	}
+	if missStreak != 1 {
+		t.Fatalf("expected catalog-missing SKU to increment streak=1, got %d", missStreak)
+	}
+}
+
+func TestRunAutolistTick_CreatesPresetIdempotentlyAndFailureDoesNotRollback(t *testing.T) {
+	ctx := context.Background()
+	store, _, supID := setupAutolistTestDB(t)
+	daytimeUTC := time.Date(2026, 12, 20, 14, 0, 0, 0, cstZone).UTC()
+	nowStr := db.FormatUTCTime(daytimeUTC)
+	_ = store.SetSetting(ctx, "automation_enabled", "true")
+	_ = store.SetSetting(ctx, "autolist_enabled", "true")
+	_ = store.SetSetting(ctx, "autolist_daily_cap", "5")
+
+	_, err := store.DB.ExecContext(ctx, `
+		INSERT INTO opportunity_pool (
+			supplier_id, upstream_sku, title, description, image_url,
+			category_key, category_risk, cost_cny, suggested_price_cny, est_net_profit_cny, est_margin_pct,
+			in_stock, compliance_status, score, status, created_at, updated_at
+		) VALUES (?, 'pub-preset-1', 'Figma 设计模板年卡', '正版模板兑换说明', 'https://img.example.com/p1.png',
+			'figma_card', 'safe', 8.0, 39.9, 24.0, 60.0, 1, 'pass', 95, 'candidate', ?, ?)
+	`, supID, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert opp 1: %v", err)
+	}
+
+	staticDir := t.TempDir()
+	rep, err := RunAutolistTick(ctx, store, AutolistTickOptions{
+		NowFn:      func() time.Time { return daytimeUTC },
+		JitterFn:   func(time.Duration) time.Duration { return 0 },
+		StaticRoot: staticDir,
+		LoadImageFn: func(context.Context, string) ([]byte, string, error) {
+			return makeTestPNG(t, 0), ".png", nil
+		},
+		ExistingImageHashesFn: func(context.Context, int64) ([]uint64, error) { return nil, nil },
+		PublishFn: func(context.Context, string, xianyu.PublishInput, *xianyu.MTOPOptions) *xianyu.PublishResult {
+			return &xianyu.PublishResult{Success: true, ItemID: "preset-item-1"}
+		},
+	})
+	if err != nil || rep.Published != 1 {
+		t.Fatalf("expected 1 published, got rep=%+v err=%v", rep, err)
+	}
+
+	var prodID int64
+	_ = store.DB.QueryRowContext(ctx, `SELECT product_id FROM platform_items WHERE item_id = 'preset-item-1'`).Scan(&prodID)
+	if prodID <= 0 {
+		t.Fatalf("expected bound product_id > 0")
+	}
+
+	// Verify 1 preset template created referencing local autolist image path.
+	var presetCnt int
+	var presetID int64
+	var presetStatus, presetImg string
+	var presetFlag int
+	if err := store.DB.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(MIN(id), 0) FROM listings WHERE product_id = ? AND is_preset = 1
+	`, prodID).Scan(&presetCnt, &presetID); err != nil || presetCnt != 1 {
+		t.Fatalf("expected 1 preset template for product %d, got cnt=%d err=%v", prodID, presetCnt, err)
+	}
+	_ = store.DB.QueryRowContext(ctx, `SELECT status, is_preset, image_paths FROM listings WHERE id = ?`, presetID).Scan(&presetStatus, &presetFlag, &presetImg)
+	if presetStatus != "preset" || presetFlag != 1 || !strings.Contains(presetImg, "/uploads/autolist/") {
+		t.Fatalf("unexpected preset row: status=%s is_preset=%d imgs=%s", presetStatus, presetFlag, presetImg)
+	}
+
+	// Simulate user edit; calling EnsurePresetTemplateForProduct again MUST be idempotent and keep user edit.
+	_, _ = store.DB.ExecContext(ctx, `UPDATE listings SET title = 'MANUAL_PRESET_TITLE' WHERE id = ?`, presetID)
+	reusedID, created, pErr := EnsurePresetTemplateForProduct(ctx, store, PresetTemplateInput{
+		ProductID: prodID, Title: "New Title", Description: "New Desc", PriceCNY: 39.9, UseExactCopy: true, NowUTC: daytimeUTC,
+	})
+	if pErr != nil || created || reusedID != presetID {
+		t.Fatalf("expected idempotent preset reuse %d, got id=%d created=%v err=%v", presetID, reusedID, created, pErr)
+	}
+	var kept string
+	_ = store.DB.QueryRowContext(ctx, `SELECT title FROM listings WHERE id = ?`, presetID).Scan(&kept)
+	if kept != "MANUAL_PRESET_TITLE" {
+		t.Fatalf("expected user-edited preset title kept, got %q", kept)
+	}
+
+	// 2. Preset creation failure MUST log audit_logs and NOT rollback published listing!
+	_, _ = store.DB.ExecContext(ctx, `
+		INSERT INTO opportunity_pool (
+			supplier_id, upstream_sku, title, description, image_url,
+			category_key, category_risk, cost_cny, suggested_price_cny, est_net_profit_cny, est_margin_pct,
+			in_stock, compliance_status, score, status, created_at, updated_at
+		) VALUES (?, 'pub-preset-fail', 'Canva 设计模板季卡', '正版兑换说明', 'https://img.example.com/p2.png',
+			'canva_card', 'safe', 6.0, 29.9, 18.0, 60.0, 1, 'pass', 90, 'candidate', ?, ?)
+	`, supID, nowStr, nowStr)
+
+	rep2, err2 := RunAutolistTick(ctx, store, AutolistTickOptions{
+		NowFn:      func() time.Time { return daytimeUTC.Add(2 * time.Hour) },
+		JitterFn:   func(time.Duration) time.Duration { return 0 },
+		StaticRoot: staticDir,
+		LoadImageFn: func(context.Context, string) ([]byte, string, error) {
+			return makeTestPNG(t, 1), ".png", nil
+		},
+		ExistingImageHashesFn: func(context.Context, int64) ([]uint64, error) { return nil, nil },
+		PublishFn: func(context.Context, string, xianyu.PublishInput, *xianyu.MTOPOptions) *xianyu.PublishResult {
+			return &xianyu.PublishResult{Success: true, ItemID: "preset-item-2"}
+		},
+		EnsurePresetFn: func(context.Context, *db.Store, PresetTemplateInput) (int64, bool, error) {
+			return 0, false, errors.New("simulated preset failure")
+		},
+	})
+	if err2 != nil || rep2.Published != 1 {
+		t.Fatalf("preset failure must not rollback publish, got rep=%+v err=%v", rep2, err2)
+	}
+	var itemStatus string
+	var failAuditCnt int
+	_ = store.DB.QueryRowContext(ctx, `SELECT status FROM platform_items WHERE item_id = 'preset-item-2'`).Scan(&itemStatus)
+	_ = store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_logs WHERE action = 'autolist.preset_failed'`).Scan(&failAuditCnt)
+	if itemStatus != "online" || failAuditCnt != 1 {
+		t.Fatalf("expected item online and preset_failed audited, got status=%s auditCnt=%d", itemStatus, failAuditCnt)
 	}
 }

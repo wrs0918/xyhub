@@ -3,6 +3,8 @@ package autopilot
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -31,6 +33,124 @@ type AutogenReport struct {
 	Warnings       []string `json:"warnings,omitempty"`
 }
 
+// PresetTemplateInput configures idempotent creation of a reusable `listings` preset template.
+type PresetTemplateInput struct {
+	ProductID    int64
+	AccountID    int64
+	Title        string
+	Description  string
+	PriceCNY     float64
+	ImagePaths   []string
+	UseExactCopy bool
+	AIConfig     xianyu.AIConfig
+	Opp          opportunityRow
+	NowUTC       time.Time
+}
+
+// EnsurePresetTemplateForProduct idempotently creates a `listings` preset template
+// (`is_preset=1`, `status='preset'`) linked to ProductID:
+//   - If a preset already exists for ProductID, returns (id, false, nil) without overwriting user edits.
+//   - Copy passes compliance.ScanContentWithStore (warn is sanitized, block returns an error).
+//   - ImagePaths only retains local `/uploads/autolist/` paths; remote URLs are dropped (never stolen).
+func EnsurePresetTemplateForProduct(ctx context.Context, store *db.Store, in PresetTemplateInput) (int64, bool, error) {
+	if store == nil || store.DB == nil {
+		return 0, false, errors.New("store is nil")
+	}
+	if in.ProductID <= 0 {
+		return 0, false, errors.New("invalid product_id")
+	}
+
+	var existingID int64
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT id FROM listings WHERE product_id = ? AND is_preset = 1 ORDER BY id ASC LIMIT 1
+	`, in.ProductID).Scan(&existingID); err == nil && existingID > 0 {
+		return existingID, false, nil
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("check preset template for product %d: %w", in.ProductID, err)
+	}
+
+	accID := in.AccountID
+	if accID <= 0 {
+		resolved, found, err := resolvePresetAccountID(ctx, store)
+		if err != nil {
+			return 0, false, fmt.Errorf("resolve preset account: %w", err)
+		}
+		if !found {
+			return 0, false, errors.New("no account available for preset template")
+		}
+		accID = resolved
+	}
+
+	title := strings.TrimSpace(in.Title)
+	desc := strings.TrimSpace(in.Description)
+	if !in.UseExactCopy || title == "" || desc == "" {
+		genTitle, genDesc := buildAutolistCopy(ctx, in.AIConfig, in.Opp)
+		if title == "" {
+			title = genTitle
+		}
+		if desc == "" {
+			desc = genDesc
+		}
+	}
+	title = truncateRunes(title, 30)
+
+	scanRes, sErr := compliance.ScanContentWithStore(ctx, store, title, desc)
+	if sErr != nil {
+		scanRes = compliance.ScanContent(title, desc)
+	}
+	if scanRes.Verdict == compliance.VerdictWarn {
+		title = truncateRunes(scanRes.SanitizedTitle, 30)
+		desc = scanRes.SanitizedDescription
+		scanRes, sErr = compliance.ScanContentWithStore(ctx, store, title, desc)
+		if sErr != nil {
+			scanRes = compliance.ScanContent(title, desc)
+		}
+	}
+	if !scanRes.Passed || scanRes.Verdict == compliance.VerdictBlock {
+		return 0, false, errors.New("模板文案未通过合规扫描")
+	}
+
+	localImgs := make([]string, 0, len(in.ImagePaths))
+	for _, p := range in.ImagePaths {
+		trimmed := strings.TrimSpace(p)
+		if strings.HasPrefix(trimmed, "/uploads/autolist/") {
+			localImgs = append(localImgs, trimmed)
+		}
+	}
+	imgJSON := "[]"
+	if len(localImgs) > 0 {
+		if b, mErr := json.Marshal(localImgs); mErr == nil {
+			imgJSON = string(b)
+		}
+	}
+
+	price := in.PriceCNY
+	if price <= 0 {
+		price = in.Opp.suggestedPriceCNY
+	}
+	nowUTC := in.NowUTC
+	if nowUTC.IsZero() {
+		nowUTC = db.NowUTC()
+	}
+	nowStr := db.FormatUTCTime(nowUTC)
+
+	res, iErr := store.DB.ExecContext(ctx, `
+		INSERT INTO listings (
+			product_id, account_id, item_id, title, description, price, quantity,
+			category_id, category_name, address_json, image_paths, shipping_method,
+			status, is_preset, last_error, version, created_at, updated_at
+		) VALUES (?, ?, '', ?, ?, ?, 1, '', '', '{}', ?, 'none', 'preset', 1, '', 0, ?, ?)
+	`, in.ProductID, accID, title, desc, round2(price), imgJSON, nowStr, nowStr)
+	if iErr != nil {
+		return 0, false, fmt.Errorf("insert preset template for product %d: %w", in.ProductID, iErr)
+	}
+	newID, idErr := res.LastInsertId()
+	if idErr != nil {
+		return 0, false, fmt.Errorf("read inserted preset id: %w", idErr)
+	}
+	return newID, true, nil
+}
+
 // AutoGenerateRulesAndPresets creates active supplier-mode `products` fulfillment rules
 // (reusing EnsureProductRuleForOpportunity & AUTO-* idempotent sku_code) and matching
 // `listings` preset templates (is_preset=1, status='preset', empty image_paths so images
@@ -55,7 +175,6 @@ func AutoGenerateRulesAndPresets(ctx context.Context, store *db.Store, opts Auto
 	if opts.NowFn != nil {
 		nowUTC = opts.NowFn().UTC()
 	}
-	nowStr := db.FormatUTCTime(nowUTC)
 
 	unboundAutoCount, err := countUnboundAutoRules(ctx, store)
 	if err != nil {
@@ -112,46 +231,24 @@ func AutoGenerateRulesAndPresets(ctx context.Context, store *db.Store, opts Auto
 			rep.PresetsSkipped++
 			continue
 		}
-		hasPreset, pErr := productHasPresetTemplate(ctx, store, ruleRes.ProductID)
+		_, created, pErr := EnsurePresetTemplateForProduct(ctx, store, PresetTemplateInput{
+			ProductID: ruleRes.ProductID,
+			AccountID: presetAccID,
+			PriceCNY:  opp.suggestedPriceCNY,
+			AIConfig:  opts.AIConfig,
+			Opp:       opp,
+			NowUTC:    nowUTC,
+		})
 		if pErr != nil {
-			return rep, pErr
-		}
-		if hasPreset {
-			// Idempotent: never overwrite a user-modified or existing preset template.
 			rep.PresetsSkipped++
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("SKU %s 模板生成跳过: %v", opp.upstreamSKU, pErr))
 			continue
 		}
-
-		title, desc := buildAutolistCopy(ctx, opts.AIConfig, opp)
-		scanRes, sErr := compliance.ScanContentWithStore(ctx, store, title, desc)
-		if sErr != nil {
-			scanRes = compliance.ScanContent(title, desc)
-		}
-		if scanRes.Verdict == compliance.VerdictWarn {
-			title = truncateRunes(scanRes.SanitizedTitle, 30)
-			desc = scanRes.SanitizedDescription
-			scanRes, sErr = compliance.ScanContentWithStore(ctx, store, title, desc)
-			if sErr != nil {
-				scanRes = compliance.ScanContent(title, desc)
-			}
-		}
-		if !scanRes.Passed || scanRes.Verdict == compliance.VerdictBlock {
+		if created {
+			rep.PresetsCreated++
+		} else {
 			rep.PresetsSkipped++
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("SKU %s 模板文案未通过合规扫描，已跳过模板生成", opp.upstreamSKU))
-			continue
 		}
-
-		// Intentionally leave image_paths empty ('[]') so sellers upload original images; never steal images.
-		if _, iErr := store.DB.ExecContext(ctx, `
-			INSERT INTO listings (
-				product_id, account_id, item_id, title, description, price, quantity,
-				category_id, category_name, address_json, image_paths, shipping_method,
-				status, is_preset, last_error, version, created_at, updated_at
-			) VALUES (?, ?, '', ?, ?, ?, 1, '', '', '{}', '[]', 'none', 'preset', 1, '', 0, ?, ?)
-		`, ruleRes.ProductID, presetAccID, title, desc, round2(opp.suggestedPriceCNY), nowStr, nowStr); iErr != nil {
-			return rep, fmt.Errorf("insert preset template for product %d: %w", ruleRes.ProductID, iErr)
-		}
-		rep.PresetsCreated++
 	}
 
 	if rep.RulesCreated > 0 || rep.PresetsCreated > 0 {
@@ -229,16 +326,6 @@ func hasActiveSupplierRule(ctx context.Context, store *db.Store, supID int64, up
 		WHERE (supplier_id = ? AND upstream_sku = ?) OR sku_code = ?
 	`, supID, strings.TrimSpace(upSKU), BuildAutoSKUCode(supID, upSKU)).Scan(&cnt); err != nil {
 		return false, fmt.Errorf("check existing supplier rule: %w", err)
-	}
-	return cnt > 0, nil
-}
-
-func productHasPresetTemplate(ctx context.Context, store *db.Store, productID int64) (bool, error) {
-	var cnt int
-	if err := store.Reader().QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM listings WHERE product_id = ? AND is_preset = 1
-	`, productID).Scan(&cnt); err != nil {
-		return false, fmt.Errorf("check preset template for product %d: %w", productID, err)
 	}
 	return cnt > 0, nil
 }

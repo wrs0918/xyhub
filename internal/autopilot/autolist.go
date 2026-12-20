@@ -89,6 +89,7 @@ type AutolistTickOptions struct {
 	ExistingImageHashesFn    func(ctx context.Context, accountID int64) ([]uint64, error)
 	ProbeSearchFn            ProbeSearchFunc
 	ComplianceScanFn         ComplianceScanner
+	EnsurePresetFn           func(ctx context.Context, store *db.Store, in PresetTemplateInput) (int64, bool, error)
 }
 
 // AutolistTickReport captures the observable outcome of one RunAutolistTick call.
@@ -627,6 +628,31 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 			return rep, fmt.Errorf("update opportunity_pool %d after publish: %w", opp.id, uErr)
 		}
 
+		// Best-effort preset template creation (is_preset=1, status='preset') reusing published copy & local image.
+		// Failures log a warning + audit_logs entry and NEVER roll back the already-published listing.
+		presetFn := opts.EnsurePresetFn
+		if presetFn == nil {
+			presetFn = EnsurePresetTemplateForProduct
+		}
+		presetID, presetCreated, presetErr := presetFn(ctx, store, PresetTemplateInput{
+			ProductID:    boundProductID,
+			AccountID:    target.id,
+			Title:        chosenTitle,
+			Description:  desc,
+			PriceCNY:     opp.suggestedPriceCNY,
+			ImagePaths:   []string{imgRelPath},
+			UseExactCopy: true,
+			AIConfig:     opts.AIConfig,
+			Opp:          opp,
+			NowUTC:       nowUTC,
+		})
+		if presetErr != nil {
+			slog.Warn("autolist create preset template failed (listing kept online)", "opp_id", opp.id, "product_id", boundProductID, "item_id", newItemID, "error", presetErr)
+			if lErr := store.LogAudit(ctx, "autopilot", "autolist.preset_failed", fmt.Sprintf("item=%s opp=%d product=%d err=%v", newItemID, opp.id, boundProductID, presetErr)); lErr != nil {
+				slog.Warn("log autolist.preset_failed audit failed", "error", lErr)
+			}
+		}
+
 		// Schedule next eligible publish >= 1 hour later with 0-30m random jitter.
 		extra := time.Duration(rand.Int64N(int64(maxJitterExtra)))
 		if opts.JitterFn != nil {
@@ -641,8 +667,8 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		}
 
 		if logErr := store.LogAudit(ctx, "autopilot", "autolist.publish", fmt.Sprintf(
-			"item=%s opp=%d product=%d sku=%s auto_sku=%s category=%s status=%s price=%.2f score=%.1f",
-			newItemID, opp.id, boundProductID, opp.upstreamSKU, ruleRes.SKUCode, opp.categoryKey, newStatus, opp.suggestedPriceCNY, opp.score,
+			"item=%s opp=%d product=%d preset=%d preset_created=%v sku=%s auto_sku=%s category=%s status=%s price=%.2f score=%.1f",
+			newItemID, opp.id, boundProductID, presetID, presetCreated, opp.upstreamSKU, ruleRes.SKUCode, opp.categoryKey, newStatus, opp.suggestedPriceCNY, opp.score,
 		)); logErr != nil {
 			slog.Warn("log autolist.publish audit failed", "error", logErr)
 		}
