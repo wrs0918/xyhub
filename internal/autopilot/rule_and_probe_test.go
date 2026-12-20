@@ -46,9 +46,10 @@ func TestAutoCreateProductRule_IdempotentFailureAndFulfillmentMatch(t *testing.T
 	staticDir := t.TempDir()
 	pubCalls := 0
 	rep, err := RunAutolistTick(ctx, store, AutolistTickOptions{
-		NowFn:      func() time.Time { return daytimeUTC },
-		JitterFn:   func(time.Duration) time.Duration { return 0 },
-		StaticRoot: staticDir,
+		NowFn:          func() time.Time { return daytimeUTC },
+		JitterFn:       func(time.Duration) time.Duration { return 0 },
+		StaticRoot:     staticDir,
+		GenerateCopyFn: fakeChineseCopy,
 		LoadImageFn: func(context.Context, string) ([]byte, string, error) {
 			return makeTestPNG(t, 0), ".png", nil
 		},
@@ -151,9 +152,10 @@ func TestAutoCreateProductRule_IdempotentFailureAndFulfillmentMatch(t *testing.T
 
 	failPubCalls := 0
 	repFail, err := RunAutolistTick(ctx, store, AutolistTickOptions{
-		NowFn:      func() time.Time { return daytimeUTC.Add(2 * time.Hour) },
-		JitterFn:   func(time.Duration) time.Duration { return 0 },
-		StaticRoot: staticDir,
+		NowFn:          func() time.Time { return daytimeUTC.Add(2 * time.Hour) },
+		JitterFn:       func(time.Duration) time.Duration { return 0 },
+		StaticRoot:     staticDir,
+		GenerateCopyFn: fakeChineseCopy,
 		LoadImageFn: func(context.Context, string) ([]byte, string, error) {
 			return makeTestPNG(t, 2), ".png", nil
 		},

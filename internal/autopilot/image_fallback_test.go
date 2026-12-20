@@ -103,8 +103,9 @@ func TestAutolist_ImageBackoffRejectAndRecoverOnPresetImage(t *testing.T) {
 	fetchCalls := 0
 	optsAt := func(tNow time.Time) AutolistTickOptions {
 		return AutolistTickOptions{
-			NowFn:      func() time.Time { return tNow },
-			StaticRoot: staticDir,
+			NowFn:          func() time.Time { return tNow },
+			StaticRoot:     staticDir,
+			GenerateCopyFn: fakeChineseCopy,
 			LoadImageFn: func(context.Context, string) ([]byte, string, error) {
 				fetchCalls++
 				return nil, "", errors.New("timeout")

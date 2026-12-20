@@ -365,9 +365,10 @@ func TestRunAutolistTick_SwitchIsolationWindowCapsSpacingAndProbation(t *testing
 	pubCalls := 0
 	staticDir := t.TempDir()
 	baseOpts := AutolistTickOptions{
-		NowFn:      func() time.Time { return daytimeUTC },
-		JitterFn:   func(time.Duration) time.Duration { return 0 },
-		StaticRoot: staticDir,
+		NowFn:          func() time.Time { return daytimeUTC },
+		JitterFn:       func(time.Duration) time.Duration { return 0 },
+		StaticRoot:     staticDir,
+		GenerateCopyFn: fakeChineseCopy,
 		LoadImageFn: func(context.Context, string) ([]byte, string, error) {
 			b := makeTestPNG(t, imgIdx%3)
 			imgIdx++
@@ -483,8 +484,9 @@ func TestRunAutolistTick_ViolationBlacklistAndRiskPause(t *testing.T) {
 	staticDir := t.TempDir()
 	// 1. Publish violation signal -> MUST auto-blacklist entire category_key!
 	rep, err := RunAutolistTick(ctx, store, AutolistTickOptions{
-		NowFn:      func() time.Time { return daytimeUTC },
-		StaticRoot: staticDir,
+		NowFn:          func() time.Time { return daytimeUTC },
+		StaticRoot:     staticDir,
+		GenerateCopyFn: fakeChineseCopy,
 		LoadImageFn: func(context.Context, string) ([]byte, string, error) {
 			return makeTestPNG(t, 2), ".png", nil
 		},
@@ -574,8 +576,9 @@ func TestRunAutolistTick_ProbeBlacklistDedupAndGraduation(t *testing.T) {
 
 	staticDir := t.TempDir()
 	rep, err := RunAutolistTick(ctx, store, AutolistTickOptions{
-		NowFn:      func() time.Time { return daytimeUTC },
-		StaticRoot: staticDir,
+		NowFn:          func() time.Time { return daytimeUTC },
+		StaticRoot:     staticDir,
+		GenerateCopyFn: fakeChineseCopy,
 		LoadImageFn: func(_ context.Context, rawURL string) ([]byte, string, error) {
 			if rawURL == "https://img.example.com/dup.png" {
 				return dupImg, ".png", nil

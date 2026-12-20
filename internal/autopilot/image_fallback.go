@@ -55,52 +55,112 @@ func resolveSafeLocalAsset(staticRoot, relURL string) (string, bool) {
 	return full, true
 }
 
-// loadLocalPresetImageForProduct returns the first readable local image file stored
-// on an `is_preset=1` listing template bound to productID.
-func loadLocalPresetImageForProduct(ctx context.Context, store *db.Store, productID int64, staticRoot string) ([]byte, string, bool) {
+// LocalImageAsset holds a validated local image loaded from an existing preset template.
+type LocalImageAsset struct {
+	Bytes   []byte
+	Ext     string
+	RelPath string
+}
+
+// PresetAssets captures reusable Chinese copy and up to 9 local images from an `is_preset=1` template.
+type PresetAssets struct {
+	PresetID    int64
+	Title       string
+	Description string
+	LocalImages []LocalImageAsset
+}
+
+const maxXianyuImages = 9
+
+// loadLocalPresetAssetsForProduct loads the first `is_preset=1` template bound to productID,
+// returning its copy and ALL readable local images (up to Xianyu's 9-image limit).
+func loadLocalPresetAssetsForProduct(ctx context.Context, store *db.Store, productID int64, staticRoot string) *PresetAssets {
 	if store == nil || store.Reader() == nil || productID <= 0 {
-		return nil, "", false
+		return nil
 	}
 	rows, err := store.Reader().QueryContext(ctx, `
-		SELECT COALESCE(image_paths, '[]')
+		SELECT id, COALESCE(title, ''), COALESCE(description, ''), COALESCE(image_paths, '[]')
 		FROM listings
 		WHERE product_id = ? AND is_preset = 1
 		ORDER BY id ASC
 	`, productID)
 	if err != nil {
-		return nil, "", false
+		return nil
 	}
-	var rawLists []string
+	type rawPreset struct {
+		id      int64
+		title   string
+		desc    string
+		imgJSON string
+	}
+	var list []rawPreset
 	for rows.Next() {
-		var raw string
-		if rows.Scan(&raw) == nil {
-			rawLists = append(rawLists, raw)
+		var rp rawPreset
+		if rows.Scan(&rp.id, &rp.title, &rp.desc, &rp.imgJSON) == nil {
+			list = append(list, rp)
 		}
 	}
 	_ = rows.Close()
+	if len(list) == 0 {
+		return nil
+	}
 
-	for _, raw := range rawLists {
+	assets := &PresetAssets{
+		PresetID:    list[0].id,
+		Title:       strings.TrimSpace(list[0].title),
+		Description: strings.TrimSpace(list[0].desc),
+	}
+	seenPaths := make(map[string]struct{})
+	for _, rp := range list {
+		if assets.Title == "" && strings.TrimSpace(rp.title) != "" {
+			assets.Title = strings.TrimSpace(rp.title)
+		}
+		if assets.Description == "" && strings.TrimSpace(rp.desc) != "" {
+			assets.Description = strings.TrimSpace(rp.desc)
+		}
 		var paths []string
-		if json.Unmarshal([]byte(strings.TrimSpace(raw)), &paths) != nil {
+		if json.Unmarshal([]byte(strings.TrimSpace(rp.imgJSON)), &paths) != nil {
 			continue
 		}
 		for _, p := range paths {
+			if len(assets.LocalImages) >= maxXianyuImages {
+				break
+			}
 			full, ok := resolveSafeLocalAsset(staticRoot, p)
 			if !ok {
+				continue
+			}
+			if _, dup := seenPaths[full]; dup {
 				continue
 			}
 			data, rErr := os.ReadFile(full)
 			if rErr != nil || len(data) == 0 {
 				continue
 			}
+			seenPaths[full] = struct{}{}
 			ext := strings.ToLower(filepath.Ext(full))
 			if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".gif" {
 				ext = ".jpg"
 			}
-			return data, ext, true
+			assets.LocalImages = append(assets.LocalImages, LocalImageAsset{
+				Bytes:   data,
+				Ext:     ext,
+				RelPath: strings.TrimSpace(p),
+			})
 		}
 	}
-	return nil, "", false
+	return assets
+}
+
+// loadLocalPresetImageForProduct returns the first readable local image file stored
+// on an `is_preset=1` listing template bound to productID.
+func loadLocalPresetImageForProduct(ctx context.Context, store *db.Store, productID int64, staticRoot string) ([]byte, string, bool) {
+	assets := loadLocalPresetAssetsForProduct(ctx, store, productID, staticRoot)
+	if assets == nil || len(assets.LocalImages) == 0 {
+		return nil, "", false
+	}
+	first := assets.LocalImages[0]
+	return first.Bytes, first.Ext, true
 }
 
 // recordImageFetchFailure persists retry count, reason, and exponential backoff

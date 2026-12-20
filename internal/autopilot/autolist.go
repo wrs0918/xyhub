@@ -90,6 +90,8 @@ type AutolistTickOptions struct {
 	ProbeSearchFn            ProbeSearchFunc
 	ComplianceScanFn         ComplianceScanner
 	EnsurePresetFn           func(ctx context.Context, store *db.Store, in PresetTemplateInput) (int64, bool, error)
+	GenerateCopyFn           CopyGeneratorFunc
+	LinkExtractOpts          LinkExtractOptions
 }
 
 // AutolistTickReport captures the observable outcome of one RunAutolistTick call.
@@ -436,9 +438,70 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 			continue
 		}
 
-		title, desc := buildAutolistCopy(ctx, opts.AIConfig, opp)
-		title = truncateRunes(SanitizeListingText(title), 30)
-		desc = SanitizeListingText(desc)
+		// 1) Load reusable is_preset=1 template assets (Chinese copy + ALL local images up to 9).
+		var presetAssets *PresetAssets
+		if opp.productID.Valid && opp.productID.Int64 > 0 {
+			presetAssets = loadLocalPresetAssetsForProduct(ctx, store, opp.productID.Int64, opts.StaticRoot)
+		}
+
+		// 2) Copy selection:
+		//    - If an existing preset template has non-empty Chinese title & description, reuse it directly!
+		//    - Otherwise extract external links -> text, load up to 2 Chinese presets as style refs, and
+		//      generate natural Chinese copy via AI. NEVER fall back to English splicing!
+		var (
+			title        string
+			desc         string
+			extraLinkCtx string
+		)
+		usedPresetCopy := false
+		if presetAssets != nil && strings.TrimSpace(presetAssets.Title) != "" && strings.TrimSpace(presetAssets.Description) != "" {
+			tClean := truncateRunes(SanitizeListingText(presetAssets.Title), 30)
+			dClean := SanitizeListingText(presetAssets.Description)
+			if tClean != "" && dClean != "" && !HasExcessiveUntranslatedEnglish(tClean, dClean) {
+				title = tClean
+				desc = dClean
+				usedPresetCopy = true
+			}
+		}
+
+		if !usedPresetCopy {
+			linkOpts := opts.LinkExtractOpts
+			if linkOpts.ProxyURL == "" {
+				linkOpts.ProxyURL = opts.AIConfig.ProxyURL
+			}
+			var linkWarnings []string
+			extraLinkCtx, linkWarnings = ExtractExternalLinksContext(ctx, opp.description, linkOpts)
+			for _, w := range linkWarnings {
+				slog.Info("autolist link extraction note", "opp_id", opp.id, "warning", w)
+			}
+
+			styleRefs := loadStyleReferenceTemplates(ctx, store, opp.productID.Int64)
+			genFn := opts.GenerateCopyFn
+			if genFn == nil {
+				genFn = GenerateStyledChineseListing
+			}
+			genTitle, genDesc, genErr := genFn(ctx, opts.AIConfig, opp, extraLinkCtx, styleRefs)
+			if genErr != nil {
+				reason := "文案未就绪（已暂缓上架等待重试）：" + genErr.Error()
+				slog.Warn("autolist skipped candidate: styled Chinese copy unavailable", "opp_id", opp.id, "title", opp.title, "error", genErr)
+				if _, uErr := store.DB.ExecContext(ctx, `
+					UPDATE opportunity_pool SET reject_reason = ?, updated_at = ? WHERE id = ?
+				`, reason, db.FormatUTCTime(nowUTC), opp.id); uErr != nil {
+					slog.Warn("persist copy unavailable reject_reason failed", "opp_id", opp.id, "error", uErr)
+				}
+				continue
+			}
+			title = truncateRunes(SanitizeListingText(genTitle), 30)
+			desc = SanitizeListingText(genDesc)
+			if title == "" || desc == "" || HasExcessiveUntranslatedEnglish(title, desc) {
+				reason := "文案未就绪：AI 生成结果为空或含大段未翻译英文，已暂缓上架"
+				slog.Warn("autolist skipped candidate: generated copy failed Chinese check", "opp_id", opp.id)
+				_, _ = store.DB.ExecContext(ctx, `
+					UPDATE opportunity_pool SET reject_reason = ?, updated_at = ? WHERE id = ?
+				`, reason, db.FormatUTCTime(nowUTC), opp.id)
+				continue
+			}
+		}
 
 		// Mandatory Compliance Gate (on sanitized final copy).
 		scanRes, sErr := scanFn(ctx, title, desc)
@@ -467,22 +530,12 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		}
 
 		// Prepare image(s) with priority:
-		//   1) Existing is_preset=1 template local image (/uploads/ or /listing_images/) — zero remote fetch.
+		//   1) Existing is_preset=1 template local images (ALL readable local images, up to 9!).
 		//   2) Remote opp.imageURL via imgLoader with exponential backoff (15m -> 1h -> 6h -> 24h, max 4 tries).
-		var (
-			rawImg []byte
-			imgExt string
-		)
-		usedLocalPresetImg := false
-		if opp.productID.Valid && opp.productID.Int64 > 0 {
-			if lBytes, lExt, foundLocal := loadLocalPresetImageForProduct(ctx, store, opp.productID.Int64, opts.StaticRoot); foundLocal {
-				rawImg = lBytes
-				imgExt = lExt
-				usedLocalPresetImg = true
-			}
-		}
-
-		if !usedLocalPresetImg {
+		var candidateImgs []LocalImageAsset
+		if presetAssets != nil && len(presetAssets.LocalImages) > 0 {
+			candidateImgs = append(candidateImgs, presetAssets.LocalImages...)
+		} else {
 			if opp.imageNextRetryAt.Valid && strings.TrimSpace(opp.imageNextRetryAt.String) != "" {
 				if nextAt, pErr := db.ParseUTCTime(opp.imageNextRetryAt.String); pErr == nil && nowUTC.Before(nextAt) {
 					continue
@@ -502,11 +555,11 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 				}
 				continue
 			}
-			rawImg = fetchedImg
-			imgExt = fetchedExt
+			candidateImgs = []LocalImageAsset{{Bytes: fetchedImg, Ext: fetchedExt}}
 		}
 
-		candHash, hErr := ComputeDHashBytes(rawImg)
+		// Perceptual dHash dedup check uses the cover (first) image.
+		candHash, hErr := ComputeDHashBytes(candidateImgs[0].Bytes)
 		if hErr != nil {
 			if recordImageFetchFailure(ctx, store, opp, "主图格式不支持或无法解码", nowUTC) {
 				rep.Rejected++
@@ -521,12 +574,13 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		chosenTitle := title
 		dedup := CheckListingDedup(chosenTitle, []uint64{candHash}, existingTitles, existingHashes, DefaultMaxTitleSimilarity, DefaultMinImageHammingDist)
 		if !dedup.Passed && dedup.MaxTitleSimilarity >= DefaultMaxTitleSimilarity {
-			for _, alt := range CandidateTitleVariants(opp.title) {
+			// Rotate leading tag around the chosen Chinese/template title (never raw English opp.title!).
+			for _, alt := range CandidateTitleVariants(title) {
 				altScan := compliance.ScanContent(alt, desc)
 				if !altScan.Passed || altScan.Verdict == compliance.VerdictBlock {
 					continue
 				}
-				altTitle := truncateRunes(altScan.SanitizedTitle, 30)
+				altTitle := truncateRunes(SanitizeListingText(altScan.SanitizedTitle), 30)
 				tryDedup := CheckListingDedup(altTitle, []uint64{candHash}, existingTitles, existingHashes, DefaultMaxTitleSimilarity, DefaultMinImageHammingDist)
 				if tryDedup.Passed {
 					chosenTitle = altTitle
@@ -543,17 +597,25 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 			continue
 		}
 
-		// Refresh image subtly (unique SHA-256 + edge crop) and stage under StaticRoot/uploads/autolist.
-		refBytes, refExt, _, _, refErr := xianyu.RefreshImageBytesForRelist(rawImg, imgExt)
-		if refErr != nil {
-			refBytes = rawImg
-			if refExt == "" {
-				refExt = ".jpg"
+		// Refresh and stage ALL candidate images (up to 9) under StaticRoot/uploads/autolist.
+		stagedImgPaths := make([]string, 0, len(candidateImgs))
+		for idx, ci := range candidateImgs {
+			if idx >= maxXianyuImages {
+				break
 			}
-		}
-		imgRelPath, stageErr := stageAutolistImage(opts.StaticRoot, opp.id, refBytes, refExt)
-		if stageErr != nil {
-			return rep, stageErr
+			refBytes, refExt, _, _, refErr := xianyu.RefreshImageBytesForRelist(ci.Bytes, ci.Ext)
+			if refErr != nil {
+				refBytes = ci.Bytes
+				refExt = ci.Ext
+				if refExt == "" {
+					refExt = ".jpg"
+				}
+			}
+			relPath, stageErr := stageAutolistImage(opts.StaticRoot, opp.id, refBytes, refExt)
+			if stageErr != nil {
+				return rep, stageErr
+			}
+			stagedImgPaths = append(stagedImgPaths, relPath)
 		}
 
 		// P0: Atomically ensure an active supplier-mode `products` fulfillment rule exists
@@ -600,7 +662,7 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 			PriceCNY:       opp.suggestedPriceCNY,
 			Quantity:       1,
 			ShippingMethod: "none",
-			ImagePaths:     []string{imgRelPath},
+			ImagePaths:     stagedImgPaths,
 			StaticRoot:     opts.StaticRoot,
 			FishShop:       fishShopPtr,
 		}, &xianyu.MTOPOptions{
@@ -647,7 +709,7 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		// and with last_core_edit_at to activate Phase 0's 7-day cooldown.
 		newItemID := strings.TrimSpace(pubRes.ItemID)
 		nowStr := db.FormatUTCTime(nowUTC)
-		imgJSONBytes, _ := json.Marshal([]string{imgRelPath})
+		imgJSONBytes, _ := json.Marshal(stagedImgPaths)
 		if _, iErr := store.DB.ExecContext(ctx, `
 			INSERT INTO platform_items (
 				account_id, product_id, item_id, title, description, price_cny, quantity,
@@ -687,17 +749,28 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 			presetFn = EnsurePresetTemplateForProduct
 		}
 		presetID, presetCreated, presetErr := presetFn(ctx, store, PresetTemplateInput{
-			ProductID:    boundProductID,
-			AccountID:    target.id,
-			Title:        chosenTitle,
-			Description:  desc,
-			PriceCNY:     opp.suggestedPriceCNY,
-			ImagePaths:   []string{imgRelPath},
-			UseExactCopy: true,
-			AIConfig:     opts.AIConfig,
-			Opp:          opp,
-			NowUTC:       nowUTC,
+			ProductID:       boundProductID,
+			AccountID:       target.id,
+			Title:           chosenTitle,
+			Description:     desc,
+			PriceCNY:        opp.suggestedPriceCNY,
+			ImagePaths:      stagedImgPaths,
+			UseExactCopy:    true,
+			AIConfig:        opts.AIConfig,
+			Opp:             opp,
+			NowUTC:          nowUTC,
+			GenerateCopyFn:  opts.GenerateCopyFn,
+			LinkExtractOpts: opts.LinkExtractOpts,
 		})
+		if extraLinkCtx != "" && boundProductID > 0 {
+			// Best-effort persist sanitized usage notes into products.faq_guide when empty.
+			if _, fErr := store.DB.ExecContext(ctx, `
+				UPDATE products SET faq_guide = ?, updated_at = ?
+				WHERE id = ? AND TRIM(COALESCE(faq_guide, '')) = ''
+			`, truncateRunes(SanitizeListingText(extraLinkCtx), 1500), nowStr, boundProductID); fErr != nil {
+				slog.Warn("persist extracted faq_guide failed", "product_id", boundProductID, "error", fErr)
+			}
+		}
 		if presetErr != nil {
 			slog.Warn("autolist create preset template failed (listing kept online)", "opp_id", opp.id, "product_id", boundProductID, "item_id", newItemID, "error", presetErr)
 			if lErr := store.LogAudit(ctx, "autopilot", "autolist.preset_failed", fmt.Sprintf("item=%s opp=%d product=%d err=%v", newItemID, opp.id, boundProductID, presetErr)); lErr != nil {
@@ -761,42 +834,6 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		rep.SkippedReason = "no_eligible_candidate"
 	}
 	return rep, nil
-}
-
-func buildAutolistCopy(ctx context.Context, aiCfg xianyu.AIConfig, opp opportunityRow) (string, string) {
-	cleanOppTitle := SanitizeListingText(opp.title)
-	cleanOppDesc := SanitizeListingText(opp.description)
-	if cleanOppTitle == "" {
-		cleanOppTitle = "精选数字权益服务"
-	}
-	if aiCfg.IsConfigured() {
-		price := opp.suggestedPriceCNY
-		if gen, err := xianyu.GenerateListing(ctx, aiCfg, cleanOppTitle, cleanOppDesc, &price); err == nil && gen != nil {
-			t := truncateRunes(SanitizeListingText(gen.Title), 30)
-			d := SanitizeListingText(gen.Description)
-			if t != "" && d != "" {
-				return t, d + "\n\n【常见问题】\n• 下单后怎么收？拍下后站内消息及时交付，平台全程担保。\n• 遇到问题怎么办？请先站内私信留言，我会第一时间协助核查处理。"
-			}
-		}
-	}
-	variants := CandidateTitleVariants(cleanOppTitle)
-	title := truncateRunes(cleanOppTitle, 30)
-	if len(variants) > 0 {
-		title = variants[int(opp.id)%len(variants)]
-	}
-	detail := cleanOppDesc
-	if detail == "" {
-		detail = cleanOppTitle
-	}
-	lines := []string{
-		"【权益说明】" + truncateRunes(detail, 320),
-		"• 交付方式：拍下后站内交付，平台担保交易更安心",
-		"• 使用须知：请确认适用环境后下单，如有疑问请先站内咨询",
-		"【常见问题】",
-		"• 拍下多久处理？在线时段及时处理交付。",
-		"• 售后如何保障？出现无法核验的问题请站内私信协助处理。",
-	}
-	return title, strings.Join(lines, "\n")
 }
 
 func stageAutolistImage(staticRoot string, oppID int64, imgBytes []byte, ext string) (string, error) {

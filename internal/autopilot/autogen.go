@@ -18,9 +18,11 @@ import (
 
 // AutogenOptions configures automatic creation of `products` rules and `listings` presets.
 type AutogenOptions struct {
-	NowFn     func() time.Time
-	AIConfig  xianyu.AIConfig
-	NotifySvc *notify.Service
+	NowFn           func() time.Time
+	AIConfig        xianyu.AIConfig
+	NotifySvc       *notify.Service
+	GenerateCopyFn  CopyGeneratorFunc
+	LinkExtractOpts LinkExtractOptions
 }
 
 // AutogenReport summarizes one rule + preset auto-generation pass.
@@ -35,16 +37,18 @@ type AutogenReport struct {
 
 // PresetTemplateInput configures idempotent creation of a reusable `listings` preset template.
 type PresetTemplateInput struct {
-	ProductID    int64
-	AccountID    int64
-	Title        string
-	Description  string
-	PriceCNY     float64
-	ImagePaths   []string
-	UseExactCopy bool
-	AIConfig     xianyu.AIConfig
-	Opp          opportunityRow
-	NowUTC       time.Time
+	ProductID       int64
+	AccountID       int64
+	Title           string
+	Description     string
+	PriceCNY        float64
+	ImagePaths      []string
+	UseExactCopy    bool
+	AIConfig        xianyu.AIConfig
+	Opp             opportunityRow
+	NowUTC          time.Time
+	GenerateCopyFn  CopyGeneratorFunc
+	LinkExtractOpts LinkExtractOptions
 }
 
 // EnsurePresetTemplateForProduct idempotently creates a `listings` preset template
@@ -84,7 +88,20 @@ func EnsurePresetTemplateForProduct(ctx context.Context, store *db.Store, in Pre
 	title := strings.TrimSpace(in.Title)
 	desc := strings.TrimSpace(in.Description)
 	if !in.UseExactCopy || title == "" || desc == "" {
-		genTitle, genDesc := buildAutolistCopy(ctx, in.AIConfig, in.Opp)
+		linkOpts := in.LinkExtractOpts
+		if linkOpts.ProxyURL == "" {
+			linkOpts.ProxyURL = in.AIConfig.ProxyURL
+		}
+		extraCtx, _ := ExtractExternalLinksContext(ctx, in.Opp.description, linkOpts)
+		styleRefs := loadStyleReferenceTemplates(ctx, store, in.ProductID)
+		genFn := in.GenerateCopyFn
+		if genFn == nil {
+			genFn = GenerateStyledChineseListing
+		}
+		genTitle, genDesc, genErr := genFn(ctx, in.AIConfig, in.Opp, extraCtx, styleRefs)
+		if genErr != nil {
+			return 0, false, fmt.Errorf("生成中文模板文案失败（已跳过创建）: %w", genErr)
+		}
 		if title == "" {
 			title = genTitle
 		}
@@ -94,6 +111,12 @@ func EnsurePresetTemplateForProduct(ctx context.Context, store *db.Store, in Pre
 	}
 	title = truncateRunes(SanitizeListingText(title), 30)
 	desc = SanitizeListingText(desc)
+	if title == "" || desc == "" {
+		return 0, false, errors.New("清洗后模板标题或详情为空")
+	}
+	if HasExcessiveUntranslatedEnglish(title, desc) {
+		return 0, false, errors.New("模板文案含大段未翻译英文，已拒绝创建模板")
+	}
 
 	scanRes, sErr := compliance.ScanContentWithStore(ctx, store, title, desc)
 	if sErr != nil {
@@ -233,12 +256,14 @@ func AutoGenerateRulesAndPresets(ctx context.Context, store *db.Store, opts Auto
 			continue
 		}
 		_, created, pErr := EnsurePresetTemplateForProduct(ctx, store, PresetTemplateInput{
-			ProductID: ruleRes.ProductID,
-			AccountID: presetAccID,
-			PriceCNY:  opp.suggestedPriceCNY,
-			AIConfig:  opts.AIConfig,
-			Opp:       opp,
-			NowUTC:    nowUTC,
+			ProductID:       ruleRes.ProductID,
+			AccountID:       presetAccID,
+			PriceCNY:        opp.suggestedPriceCNY,
+			AIConfig:        opts.AIConfig,
+			Opp:             opp,
+			NowUTC:          nowUTC,
+			GenerateCopyFn:  opts.GenerateCopyFn,
+			LinkExtractOpts: opts.LinkExtractOpts,
 		})
 		if pErr != nil {
 			rep.PresetsSkipped++

@@ -51,7 +51,7 @@ func TestAutoGenerateRulesAndPresets_CapsIdempotencyAndCleanupCompat(t *testing.
 	_ = store.SetSetting(ctx, "rules_autogen_enabled", "true")
 	_ = store.SetSetting(ctx, "rules_autogen_batch_cap", "2")
 	_ = store.SetSetting(ctx, "rules_autogen_total_cap", "200")
-	rep1, err := AutoGenerateRulesAndPresets(ctx, store, AutogenOptions{NowFn: func() time.Time { return nowUTC }, NotifySvc: nSvc})
+	rep1, err := AutoGenerateRulesAndPresets(ctx, store, AutogenOptions{NowFn: func() time.Time { return nowUTC }, NotifySvc: nSvc, GenerateCopyFn: fakeChineseCopy})
 	if err != nil {
 		t.Fatalf("AutoGenerateRulesAndPresets #1: %v", err)
 	}
@@ -163,9 +163,10 @@ func TestRunAutolistTick_CreatesPresetIdempotentlyAndFailureDoesNotRollback(t *t
 
 	staticDir := t.TempDir()
 	rep, err := RunAutolistTick(ctx, store, AutolistTickOptions{
-		NowFn:      func() time.Time { return daytimeUTC },
-		JitterFn:   func(time.Duration) time.Duration { return 0 },
-		StaticRoot: staticDir,
+		NowFn:          func() time.Time { return daytimeUTC },
+		JitterFn:       func(time.Duration) time.Duration { return 0 },
+		StaticRoot:     staticDir,
+		GenerateCopyFn: fakeChineseCopy,
 		LoadImageFn: func(context.Context, string) ([]byte, string, error) {
 			return makeTestPNG(t, 0), ".png", nil
 		},
@@ -224,9 +225,10 @@ func TestRunAutolistTick_CreatesPresetIdempotentlyAndFailureDoesNotRollback(t *t
 	`, supID, nowStr, nowStr)
 
 	rep2, err2 := RunAutolistTick(ctx, store, AutolistTickOptions{
-		NowFn:      func() time.Time { return daytimeUTC.Add(2 * time.Hour) },
-		JitterFn:   func(time.Duration) time.Duration { return 0 },
-		StaticRoot: staticDir,
+		NowFn:          func() time.Time { return daytimeUTC.Add(2 * time.Hour) },
+		JitterFn:       func(time.Duration) time.Duration { return 0 },
+		StaticRoot:     staticDir,
+		GenerateCopyFn: fakeChineseCopy,
 		LoadImageFn: func(context.Context, string) ([]byte, string, error) {
 			return makeTestPNG(t, 1), ".png", nil
 		},

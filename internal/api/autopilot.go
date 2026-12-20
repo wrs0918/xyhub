@@ -11,6 +11,7 @@ import (
 
 	"github.com/wrs0918/xyhub/internal/autopilot"
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
 type opportunityDTO struct {
@@ -403,6 +404,7 @@ func (s *Server) handleAutopilotScan(w http.ResponseWriter, r *http.Request) {
 		SupplierOpts: s.SupplierOpts,
 		RiskGuard:    s.RiskGuard,
 		NotifySvc:    s.NotifySvc,
+		AIConfig:     xianyu.LoadAICSConfig(ctx, s.Store, s.fallbackAIConfig()).ToAIConfig(),
 		StaticRoot:   s.Cfg.DataDir,
 	})
 	if err != nil {
