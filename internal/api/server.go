@@ -97,7 +97,7 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 	}
 	riskGuard := opts.RiskGuard
 	if riskGuard == nil {
-		riskGuard = xianyu.NewRiskGuard(time.Duration(cfg.MutationMinIntervalSec*float64(time.Second)), func(ctx context.Context, event, title, markdown string) {
+		riskGuard = xianyu.NewRiskGuardWithStore(time.Duration(cfg.MutationMinIntervalSec*float64(time.Second)), store, func(ctx context.Context, event, title, markdown string) {
 			notifySvc.Send(ctx, event, title, markdown, false)
 		})
 	}

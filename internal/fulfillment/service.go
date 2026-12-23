@@ -288,11 +288,31 @@ func checkpointCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 
 func isHighPriorityAlertEvent(event string) bool {
 	switch strings.ToLower(strings.TrimSpace(event)) {
-	case "fulfillment_failed", "order_failed", "account_risk", "cookie_expired", "order_refunding":
+	case "fulfillment_failed", "order_failed", "account_risk", "cookie_expired", "order_refunding", "supplier_low_balance":
 		return true
 	default:
 		return false
 	}
+}
+
+type partialSupplierFailureError struct {
+	Cause          error
+	DeliveredCount int
+	TotalQty       int
+}
+
+func (e *partialSupplierFailureError) Error() string {
+	if e == nil || e.Cause == nil {
+		return "多件订单部分采购失败"
+	}
+	return e.Cause.Error()
+}
+
+func (e *partialSupplierFailureError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 func (s *Service) persistNotificationBackpressureLog(event, title, detail string) {
@@ -1186,35 +1206,75 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 	supplierOpts := append([]suppliers.BuildOption{}, s.SupplierOpts...)
 	supplierOpts = append(supplierOpts, opts.SupplierOpts...)
 
-	runSupplierAcquire := func() (string, *db.Fulfillment, error) {
-		if recoveredItems, ok, rErr := s.recoverCompletedSlotsOrSubs(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, qty); rErr != nil {
-			return "", nil, rErr
+	isXianyu := order.Channel == "" || strings.EqualFold(order.Channel, "xianyu")
+	resolveConvIfNeeded := func() {
+		if strings.TrimSpace(order.ConversationID) == "" && s.ResolveConversation != nil {
+			if resolvedCID, rErr := s.ResolveConversation(ctx, account, order); rErr == nil && strings.TrimSpace(resolvedCID) != "" {
+				order.ConversationID = strings.TrimSpace(resolvedCID)
+				if cErr := execCriticalCheckpoint(ctx, "persist_order_conversation_id", func(cpCtx context.Context) error {
+					_, uErr := s.Store.DB.ExecContext(cpCtx, `
+						UPDATE orders SET conversation_id = ?, updated_at = ? WHERE id = ?
+					`, order.ConversationID, db.FormatUTCTime(db.NowUTC()), order.ID)
+					return uErr
+				}); cErr != nil {
+					slog.Warn("persist resolved conversation_id failed", "order_id", order.ID, "error", cErr)
+				}
+			}
+		}
+	}
+
+	partialResume := rec != nil && strings.EqualFold(strings.TrimSpace(rec.UpstreamStatus), "partial")
+
+	runSupplierAcquire := func() (string, string, bool, *db.Fulfillment, error) {
+		if allItems, unsentItems, ok, rErr := s.recoverCompletedSlotsOrSubsWithUnsent(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, qty); rErr != nil {
+			return "", "", false, nil, rErr
 		} else if ok {
-			return RenderMultiDeliveryTemplate(product.DeliveryTemplate, recoveredItems, order, product, skuSpec), nil, nil
+			full := RenderMultiDeliveryTemplate(product.DeliveryTemplate, allItems, order, product, skuSpec)
+			if partialResume && len(unsentItems) > 0 {
+				im := RenderMultiDeliveryTemplate(product.DeliveryTemplate, unsentItems, order, product, skuSpec)
+				return im, full, true, nil, nil
+			}
+			return full, full, false, nil, nil
 		}
 		supStart := time.Now()
 		if product.SupplierID == nil {
 			f, fErr := s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, 0, "match", nil, "supplier 模式规则未绑定有效供货商")
-			return "", f, fErr
+			return "", "", false, f, fErr
 		}
 		sup, err := s.loadSupplier(ctx, *product.SupplierID)
 		if err != nil {
 			f, fErr := s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, time.Since(supStart).Milliseconds(), "match", err, err.Error())
-			return "", f, fErr
+			return "", "", false, f, fErr
 		}
-		delItems, sErr := s.fulfillSupplierItems(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, sup, product, order, account, qty, supplierOpts)
+		allItems, unsentItems, sErr := s.fulfillSupplierItems(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, sup, product, order, account, qty, supplierOpts)
 		supDurMs := time.Since(supStart).Milliseconds()
 		if sErr != nil {
+			var pfe *partialSupplierFailureError
+			if errors.As(sErr, &pfe) && pfe != nil {
+				f, fErr := s.handlePartialSupplierFailure(
+					ctx, rec, prevErr, opts, effActor, supDurMs,
+					canonicalOrderNo, effSKUKey, subDeliveriesJSON,
+					sup, product, order, account, skuSpec, qty, isXianyu, resolveConvIfNeeded, pfe,
+				)
+				return "", "", false, f, fErr
+			}
 			f, fErr := s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, supDurMs, "supplier", sErr, security.Redact(sErr.Error(), sup.APIKey))
-			return "", f, fErr
+			return "", "", false, f, fErr
 		}
-		s.logSupplierPurchased(ctx, order.ID, canonicalOrderNo, effSKUKey, effActor, "supplier", sup.Name, rec.ExternalOrderID, rec.CostCNY, delItems, supDurMs)
-		return RenderMultiDeliveryTemplate(product.DeliveryTemplate, delItems, order, product, skuSpec), nil, nil
+		s.logSupplierPurchased(ctx, order.ID, canonicalOrderNo, effSKUKey, effActor, "supplier", sup.Name, rec.ExternalOrderID, rec.CostCNY, allItems, supDurMs)
+		full := RenderMultiDeliveryTemplate(product.DeliveryTemplate, allItems, order, product, skuSpec)
+		if partialResume && len(unsentItems) > 0 {
+			im := RenderMultiDeliveryTemplate(product.DeliveryTemplate, unsentItems, order, product, skuSpec)
+			return im, full, true, nil, nil
+		}
+		return full, full, false, nil, nil
 	}
 
 	// Step 1: Acquire content (reuse previously persisted delivered_content, fulfillment_slots, or sub_deliveries_json!).
 	renderedText := rec.DeliveredContent
-	if strings.TrimSpace(renderedText) == "" {
+	fullDeliveredContent := rec.DeliveredContent
+	hasUnsentPartialItems := false
+	if strings.TrimSpace(renderedText) == "" || partialResume {
 		if product == nil {
 			return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, 0, "match", nil, "订单未绑定有效的自动发货商品规则")
 		}
@@ -1224,6 +1284,7 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 			if strings.TrimSpace(renderedText) == "" {
 				return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, 0, "internal", nil, "固定话术渲染结果为空")
 			}
+			fullDeliveredContent = renderedText
 			if err := s.upsertFulfillmentSlot(ctx, db.FulfillmentSlot{
 				FulfillmentID:       rec.ID,
 				OrderNo:             canonicalOrderNo,
@@ -1256,11 +1317,13 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 						DurationMs: time.Since(lockStart).Milliseconds(),
 						Summary:    "订单优先卡密不足，自动转上游货源",
 					})
-					text, failRec, failErr := runSupplierAcquire()
+					imText, fullText, hasUnsent, failRec, failErr := runSupplierAcquire()
 					if failRec != nil || failErr != nil {
 						return failRec, failErr
 					}
-					renderedText = text
+					renderedText = imText
+					fullDeliveredContent = fullText
+					hasUnsentPartialItems = hasUnsent
 				} else {
 					return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, time.Since(lockStart).Milliseconds(), "stock", err, err.Error())
 				}
@@ -1270,37 +1333,71 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 					claimedContents = append(claimedContents, it.Content)
 				}
 				renderedText = RenderMultiDeliveryTemplate(product.DeliveryTemplate, claimedContents, order, product, skuSpec)
+				fullDeliveredContent = renderedText
 			}
 
 		case "supplier":
-			text, failRec, failErr := runSupplierAcquire()
+			imText, fullText, hasUnsent, failRec, failErr := runSupplierAcquire()
 			if failRec != nil || failErr != nil {
 				return failRec, failErr
 			}
-			renderedText = text
+			renderedText = imText
+			fullDeliveredContent = fullText
+			hasUnsentPartialItems = hasUnsent
 
 		case "webhook":
-			if recoveredItems, ok, rErr := s.recoverCompletedSlotsOrSubs(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, qty); rErr != nil {
+			if allItems, unsentItems, ok, rErr := s.recoverCompletedSlotsOrSubsWithUnsent(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, qty); rErr != nil {
 				return nil, rErr
 			} else if ok {
-				renderedText = RenderMultiDeliveryTemplate(product.DeliveryTemplate, recoveredItems, order, product, skuSpec)
+				full := RenderMultiDeliveryTemplate(product.DeliveryTemplate, allItems, order, product, skuSpec)
+				if partialResume && len(unsentItems) > 0 {
+					renderedText = RenderMultiDeliveryTemplate(product.DeliveryTemplate, unsentItems, order, product, skuSpec)
+					hasUnsentPartialItems = true
+				} else {
+					renderedText = full
+				}
+				fullDeliveredContent = full
 			} else {
 				whStart := time.Now()
-				delItems, wErr := s.fulfillWebhookItems(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, product, order, account, qty, supplierOpts)
+				allItems, unsentItems, wErr := s.fulfillWebhookItems(ctx, rec, canonicalOrderNo, effSKUKey, subDeliveriesJSON, product, order, account, qty, supplierOpts)
 				whDurMs := time.Since(whStart).Milliseconds()
 				if wErr != nil {
+					var pfe *partialSupplierFailureError
+					if errors.As(wErr, &pfe) && pfe != nil {
+						return s.handlePartialSupplierFailure(
+							ctx, rec, prevErr, opts, effActor, whDurMs,
+							canonicalOrderNo, effSKUKey, subDeliveriesJSON,
+							nil, product, order, account, skuSpec, qty, isXianyu, resolveConvIfNeeded, pfe,
+						)
+					}
 					return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, whDurMs, "supplier", wErr, security.Redact(wErr.Error()))
 				}
-				s.logSupplierPurchased(ctx, order.ID, canonicalOrderNo, effSKUKey, effActor, "webhook", "", rec.ExternalOrderID, rec.CostCNY, delItems, whDurMs)
-				renderedText = RenderMultiDeliveryTemplate(product.DeliveryTemplate, delItems, order, product, skuSpec)
+				s.logSupplierPurchased(ctx, order.ID, canonicalOrderNo, effSKUKey, effActor, "webhook", "", rec.ExternalOrderID, rec.CostCNY, allItems, whDurMs)
+				full := RenderMultiDeliveryTemplate(product.DeliveryTemplate, allItems, order, product, skuSpec)
+				if partialResume && len(unsentItems) > 0 {
+					renderedText = RenderMultiDeliveryTemplate(product.DeliveryTemplate, unsentItems, order, product, skuSpec)
+					hasUnsentPartialItems = true
+				} else {
+					renderedText = full
+				}
+				fullDeliveredContent = full
 			}
+		}
+
+		if strings.TrimSpace(fullDeliveredContent) == "" {
+			fullDeliveredContent = renderedText
 		}
 
 		// Persist acquired content with retrying critical checkpoint so allocated stock/supplier deliverables are NEVER lost!
 		if err := execCriticalCheckpoint(ctx, "persist_delivered_content", func(cpCtx context.Context) error {
 			cpTime := db.NowUTC()
-			rec.DeliveredContent = renderedText
+			rec.DeliveredContent = fullDeliveredContent
 			rec.Status = "delivery_pending"
+			if partialResume && hasUnsentPartialItems && isXianyu && !opts.SkipPlatformDelivery && s.SendMessage != nil {
+				rec.UpstreamStatus = "partial"
+			} else if strings.TrimSpace(rec.UpstreamStatus) == "" || strings.EqualFold(strings.TrimSpace(rec.UpstreamStatus), "partial") {
+				rec.UpstreamStatus = "delivered"
+			}
 			rec.UpdatedAt = cpTime
 			_, uErr := s.Store.DB.ExecContext(cpCtx, `
 				UPDATE fulfillments
@@ -1316,27 +1413,14 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 
 	// Step 2: Deliver to buyer (Xianyu IM + ConfirmShipment) unless skipped or non-Xianyu channel.
 	stockCommitted := false
-	isXianyu := order.Channel == "" || strings.EqualFold(order.Channel, "xianyu")
 	if isXianyu && !opts.SkipPlatformDelivery {
-		resolveConvIfNeeded := func() {
-			if strings.TrimSpace(order.ConversationID) == "" && s.ResolveConversation != nil {
-				if resolvedCID, rErr := s.ResolveConversation(ctx, account, order); rErr == nil && strings.TrimSpace(resolvedCID) != "" {
-					order.ConversationID = strings.TrimSpace(resolvedCID)
-					if cErr := execCriticalCheckpoint(ctx, "persist_order_conversation_id", func(cpCtx context.Context) error {
-						_, uErr := s.Store.DB.ExecContext(cpCtx, `
-							UPDATE orders SET conversation_id = ?, updated_at = ? WHERE id = ?
-						`, order.ConversationID, db.FormatUTCTime(db.NowUTC()), order.ID)
-						return uErr
-					}); cErr != nil {
-						slog.Warn("persist resolved conversation_id failed", "order_id", order.ID, "error", cErr)
-					}
-				}
-			}
-		}
 		resolveConvIfNeeded()
 
 		extID := fmt.Sprintf("fulfill-%d", order.ID)
 		alreadySent := rec.MsgSent
+		if partialResume && hasUnsentPartialItems {
+			alreadySent = false
+		}
 		if !alreadySent {
 			var exists int
 			qErr := s.Store.DB.QueryRowContext(ctx, `
@@ -1446,6 +1530,12 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 				Summary:      "闲鱼站内信自动发货消息已送达买家",
 				MetadataJSON: fmt.Sprintf(`{"conversation_id":%q,"external_id":%q}`, order.ConversationID, extID),
 			})
+			if partialResume {
+				if mErr := s.markAllSlotsSentToBuyer(ctx, rec, canonicalOrderNo, effSKUKey, qty); mErr != nil {
+					slog.Warn("markAllSlotsSentToBuyer warning", "order_id", order.ID, "error", mErr)
+				}
+				rec.UpstreamStatus = "delivered"
+			}
 		}
 
 		// B2 state machine: msg_sent == 1 is the irreversible point of consumption.
@@ -1520,6 +1610,12 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 		rec.OrderNo = canonicalOrderNo
 		rec.SKUKey = effSKUKey
 		rec.Status = "delivered"
+		if strings.TrimSpace(fullDeliveredContent) != "" {
+			rec.DeliveredContent = fullDeliveredContent
+		}
+		if strings.TrimSpace(rec.UpstreamStatus) == "" || strings.EqualFold(strings.TrimSpace(rec.UpstreamStatus), "partial") {
+			rec.UpstreamStatus = "delivered"
+		}
 		rec.Error = ""
 		rec.ErrorCategory = ""
 		rec.ErrorCode = ""
@@ -1530,10 +1626,11 @@ func (s *Service) fulfillLocked(ctx context.Context, orderID int64, opts Fulfill
 		if _, uErr := s.Store.DB.ExecContext(cpCtx, `
 			UPDATE fulfillments
 			SET order_no = ?, sku_key = ?, status = 'delivered', ship_confirmed = ?, msg_sent = ?,
+			    delivered_content = ?, upstream_status = ?,
 			    error = '', error_category = '', error_code = '', retryable = 0, failed_stage = '',
 			    updated_at = ?
 			WHERE id = ?
-		`, canonicalOrderNo, effSKUKey, rec.ShipConfirmed, rec.MsgSent, doneAt, rec.ID); uErr != nil {
+		`, canonicalOrderNo, effSKUKey, rec.ShipConfirmed, rec.MsgSent, rec.DeliveredContent, rec.UpstreamStatus, doneAt, rec.ID); uErr != nil {
 			return fmt.Errorf("update fulfillments delivered: %w", uErr)
 		}
 		if _, oErr := s.Store.DB.ExecContext(cpCtx, `
@@ -1895,7 +1992,29 @@ func (s *Service) failFulfillmentWithActor(ctx context.Context, rec *db.Fulfillm
 	if cleanActor == "" {
 		cleanActor = "scheduler"
 	}
-	fe := classifyFulfillmentErrorWithMsg(stage, cause, errMsg)
+
+	var pfe *partialSupplierFailureError
+	isPartial := errors.As(cause, &pfe) && pfe != nil
+
+	var (
+		fe          *FulfillmentError
+		origErrCode string
+	)
+	if isPartial {
+		origFE := classifyFulfillmentErrorWithMsg(stage, pfe.Cause, errMsg)
+		origErrCode = origFE.Code
+		fe = &FulfillmentError{
+			Category:  origFE.Category,
+			Code:      "PARTIAL_DELIVERY_FAILED",
+			Stage:     firstStage(stage, "supplier"),
+			Retryable: false,
+			Message:   errMsg,
+			Err:       cause,
+		}
+	} else {
+		fe = classifyFulfillmentErrorWithMsg(stage, cause, errMsg)
+	}
+
 	retryableInt := 0
 	if fe.Retryable {
 		retryableInt = 1
@@ -1916,17 +2035,27 @@ func (s *Service) failFulfillmentWithActor(ctx context.Context, rec *db.Fulfillm
 
 		_, uErr := s.Store.DB.ExecContext(cpCtx, `
 			UPDATE fulfillments
-			SET status = 'failed', ship_confirmed = ?, msg_sent = ?, error = ?,
+			SET status = 'failed',
+			    supplier_id = ?, external_order_id = ?, delivered_content = ?, upstream_status = ?, cost_cny = ?,
+			    ship_confirmed = ?, msg_sent = ?, error = ?,
 			    error_category = ?, error_code = ?, retryable = ?, failed_stage = ?,
 			    retry_count = COALESCE(retry_count, 0) + 1, last_error_at = ?, updated_at = ?
 			WHERE id = ?
-		`, rec.ShipConfirmed, rec.MsgSent, errMsg, fe.Category, fe.Code, retryableInt, fe.Stage, nowStr, nowStr, rec.ID)
+		`, rec.SupplierID, rec.ExternalOrderID, rec.DeliveredContent, rec.UpstreamStatus, rec.CostCNY,
+			rec.ShipConfirmed, rec.MsgSent, errMsg, fe.Category, fe.Code, retryableInt, fe.Stage, nowStr, nowStr, rec.ID)
 		return uErr
 	}); cErr != nil {
 		slog.Error("failFulfillment checkpoint failed", "fulfillment_id", rec.ID, "error", cErr)
 	}
 
 	if strings.TrimSpace(rec.OrderNo) != "" || rec.OrderID > 0 {
+		summary := errMsg
+		metaJSON := fmt.Sprintf(`{"retryable":%v,"retry_count":%d}`, fe.Retryable, rec.RetryCount)
+		if isPartial {
+			summary = fmt.Sprintf("多件订单部分履约失败（已发 %d/%d 件，剩余 %d 件需人工补发）：%s", pfe.DeliveredCount, pfe.TotalQty, pfe.TotalQty-pfe.DeliveredCount, errMsg)
+			metaJSON = fmt.Sprintf(`{"retryable":false,"retry_count":%d,"underlying_error_code":%q,"delivered_count":%d,"total_qty":%d}`,
+				rec.RetryCount, origErrCode, pfe.DeliveredCount, pfe.TotalQty)
+		}
 		s.appendOrderLogSafe(ctx, db.OrderOperationLog{
 			OrderID:       rec.OrderID,
 			OrderNo:       rec.OrderNo,
@@ -1938,8 +2067,8 @@ func (s *Service) failFulfillmentWithActor(ctx context.Context, rec *db.Fulfillm
 			ErrorCategory: fe.Category,
 			ErrorCode:     fe.Code,
 			DurationMs:    durationMs,
-			Summary:       errMsg,
-			MetadataJSON:  fmt.Sprintf(`{"retryable":%v,"retry_count":%d}`, fe.Retryable, rec.RetryCount),
+			Summary:       summary,
+			MetadataJSON:  metaJSON,
 		})
 	}
 
@@ -1948,9 +2077,207 @@ func (s *Service) failFulfillmentWithActor(ctx context.Context, rec *db.Fulfillm
 		if strings.TrimSpace(rec.OrderNo) != "" {
 			ordLabel = fmt.Sprintf("`%s`", rec.OrderNo)
 		}
-		s.dispatchNotify("fulfillment_failed", "自动发货失败告警", fmt.Sprintf("订单 %s 履约失败（%s）：%s", ordLabel, fe.Category, errMsg))
+		if isPartial {
+			s.dispatchNotify(
+				"fulfillment_failed",
+				"⚠️ 多件订单部分发货失败（需人工补发）",
+				fmt.Sprintf("订单 %s 共 %d 件，已先为买家发出 %d/%d 件，剩余 %d 件采购失败，请人工补发剩余件数：%s",
+					ordLabel, pfe.TotalQty, pfe.DeliveredCount, pfe.TotalQty, pfe.TotalQty-pfe.DeliveredCount, errMsg),
+			)
+			if origErrCode == "INSUFFICIENT_BALANCE" {
+				s.dispatchNotify(
+					"supplier_low_balance",
+					"⚠️ 供货商余额不足（订单已前置拦截）",
+					fmt.Sprintf("订单 %s 在采购剩余件数前被余额前置拦截，请尽快充值供货商账户：%s", ordLabel, errMsg),
+				)
+			}
+		} else {
+			s.dispatchNotify("fulfillment_failed", "自动发货失败告警", fmt.Sprintf("订单 %s 履约失败（%s）：%s", ordLabel, fe.Category, errMsg))
+			if fe.Code == "INSUFFICIENT_BALANCE" {
+				s.dispatchNotify(
+					"supplier_low_balance",
+					"⚠️ 供货商余额不足（订单已前置拦截）",
+					fmt.Sprintf("订单 %s 在下单前已被余额前置拦截，请尽快充值供货商账户：%s", ordLabel, errMsg),
+				)
+			}
+		}
 	}
 	return rec, fe
+}
+
+func (s *Service) handlePartialSupplierFailure(
+	ctx context.Context,
+	rec *db.Fulfillment,
+	prevErr string,
+	opts FulfillOptions,
+	effActor string,
+	supDurMs int64,
+	canonicalOrderNo, effSKUKey, prevSubJSON string,
+	sup *db.Supplier,
+	product *db.Product,
+	order *db.Order,
+	account *db.Account,
+	skuSpec string,
+	qty int,
+	isXianyu bool,
+	resolveConvIfNeeded func(),
+	pfe *partialSupplierFailureError,
+) (*db.Fulfillment, error) {
+	slots, err := s.loadFulfillmentSlots(ctx, s.Store.DB, canonicalOrderNo, effSKUKey)
+	if err != nil {
+		slog.Warn("load slots in partial failure handler failed", "order_no", canonicalOrderNo, "error", err)
+	}
+	latestSubJSON := prevSubJSON
+	if latestRec, subStr, lErr := s.loadFulfillmentForOrder(ctx, s.Store.DB, order.ID, canonicalOrderNo, effSKUKey); lErr == nil && latestRec != nil {
+		if strings.TrimSpace(subStr) != "" {
+			latestSubJSON = subStr
+		}
+		if strings.TrimSpace(latestRec.ExternalOrderID) != "" {
+			rec.ExternalOrderID = latestRec.ExternalOrderID
+		}
+		if latestRec.CostCNY != nil {
+			rec.CostCNY = latestRec.CostCNY
+		}
+	}
+	byIdx := mergeSlotsIntoSubDeliveryMap(slots, parseSubDeliveryMap(latestSubJSON))
+
+	var (
+		allDelivered    []string
+		unsentDelivered []string
+		unsentIndices   []int
+	)
+	for i := 1; i <= qty; i++ {
+		it, ok := byIdx[i]
+		if !ok || it.Status != "delivered" || strings.TrimSpace(it.Content) == "" {
+			continue
+		}
+		allDelivered = append(allDelivered, it.Content)
+		if !it.SentToBuyer {
+			unsentDelivered = append(unsentDelivered, it.Content)
+			unsentIndices = append(unsentIndices, i)
+		}
+	}
+
+	if len(allDelivered) > 0 && product != nil {
+		rec.DeliveredContent = RenderMultiDeliveryTemplate(product.DeliveryTemplate, allDelivered, order, product, skuSpec)
+	}
+	rec.UpstreamStatus = "partial"
+	rec.ShipConfirmed = false
+
+	if len(unsentDelivered) > 0 && isXianyu && !opts.SkipPlatformDelivery && s.SendMessage != nil {
+		if resolveConvIfNeeded != nil {
+			resolveConvIfNeeded()
+		}
+		partialExtID := fmt.Sprintf("fulfill-%d-partial-%d", order.ID, len(allDelivered))
+		var alreadyPartialSent int
+		_ = s.Store.DB.QueryRowContext(ctx, `
+			SELECT 1 FROM messages WHERE account_id = ? AND external_id = ? LIMIT 1
+		`, account.ID, partialExtID).Scan(&alreadyPartialSent)
+
+		if alreadyPartialSent != 1 {
+			partialBody := RenderMultiDeliveryTemplate(product.DeliveryTemplate, unsentDelivered, order, product, skuSpec)
+			notice := fmt.Sprintf("\n\n⚠️ 本单共 %d 件，已先为您发出 %d 件，剩余 %d 件因货源异常正在人工加急补发中，请稍候~",
+				qty, len(unsentDelivered), qty-len(allDelivered))
+			outboundText := ApplyJitter(partialBody+notice, order.OrderNo, time.Now().UTC(), s.isJitterEnabled(ctx))
+
+			imStart := time.Now()
+			sendErr := s.SendMessage(ctx, account.ID, order.ConversationID, order.BuyerID, outboundText)
+			if sendErr != nil && isTransientDeliveryNetworkError(sendErr) && ctx.Err() == nil {
+				if s.waitRetryBackoff(ctx) {
+					if resolveConvIfNeeded != nil {
+						resolveConvIfNeeded()
+					}
+					sendErr = s.SendMessage(ctx, account.ID, order.ConversationID, order.BuyerID, outboundText)
+				}
+			}
+			imDurMs := time.Since(imStart).Milliseconds()
+			if sendErr == nil {
+				if cpErr := execCriticalCheckpoint(ctx, "persist_partial_msg_sent", func(cpCtx context.Context) error {
+					sentUTC := db.NowUTC()
+					sentAt := db.FormatUTCTime(sentUTC)
+					rec.MsgSent = true
+					rec.UpdatedAt = sentUTC
+					if _, uErr := s.Store.DB.ExecContext(cpCtx, `
+						UPDATE fulfillments SET msg_sent = 1, updated_at = ? WHERE id = ?
+					`, sentAt, rec.ID); uErr != nil {
+						return fmt.Errorf("update fulfillments msg_sent=1 on partial: %w", uErr)
+					}
+					msgRes, mErr := s.Store.DB.ExecContext(cpCtx, `
+						INSERT OR IGNORE INTO messages
+						(account_id, external_id, conversation_id, sender_id, sender_nick, buyer_name, item_id, direction, content, handled, created_at, msg_type, source, payload_json, platform_version)
+						VALUES (?, ?, ?, ?, ?, ?, ?, 'out', ?, 1, ?, 'text', 'auto', '{}', 0)
+					`, account.ID, partialExtID, order.ConversationID, account.AccountID, account.Nickname, order.BuyerNick, order.ItemID, outboundText, sentAt)
+					if mErr != nil {
+						return fmt.Errorf("insert outbound partial message: %w", mErr)
+					}
+					msgInc := 0
+					if msgRes != nil {
+						if n, aErr := msgRes.RowsAffected(); aErr == nil && n > 0 {
+							msgInc = 1
+						}
+					}
+					if strings.TrimSpace(order.ConversationID) != "" {
+						if _, cErr := s.Store.DB.ExecContext(cpCtx, `
+							INSERT INTO chat_conversations
+							(account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar, item_id, item_title, item_image,
+							 last_message, last_message_at, last_message_direction, order_no, unread_count, message_count, platform_version, sort_index, history_complete, created_at, updated_at)
+							VALUES (?, ?, 'seller', ?, ?, '', ?, ?, '', ?, ?, 'out', ?, 0, 1, 0, 0, 0, ?, ?)
+							ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+								last_message = excluded.last_message,
+								last_message_at = excluded.last_message_at,
+								last_message_direction = 'out',
+								unread_count = 0,
+								message_count = chat_conversations.message_count + ?,
+								updated_at = excluded.updated_at
+						`, account.ID, order.ConversationID, order.BuyerID, order.BuyerNick, order.ItemID, order.ItemTitle,
+							outboundText, sentAt, order.OrderNo, sentAt, sentAt, msgInc); cErr != nil {
+							return fmt.Errorf("upsert chat_conversations after partial send: %w", cErr)
+						}
+					}
+					return nil
+				}); cpErr != nil {
+					slog.Warn("persist partial msg_sent failed", "order_id", order.ID, "error", cpErr)
+				} else {
+					for _, idx := range unsentIndices {
+						it := byIdx[idx]
+						it.SentToBuyer = true
+						byIdx[idx] = it
+					}
+					if pErr := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, effSKUKey, qty, byIdx); pErr != nil {
+						slog.Warn("persist sent_to_buyer state failed", "order_id", order.ID, "error", pErr)
+					}
+					s.appendOrderLogSafe(ctx, db.OrderOperationLog{
+						OrderID:      order.ID,
+						OrderNo:      canonicalOrderNo,
+						SKUKey:       effSKUKey,
+						EventType:    db.OrderEventIMMsgSent,
+						Stage:        "im",
+						Actor:        effActor,
+						Status:       "ok",
+						DurationMs:   imDurMs,
+						Summary:      fmt.Sprintf("多件订单部分采购成功，已先行向买家发出 %d/%d 件", len(unsentDelivered), qty),
+						MetadataJSON: fmt.Sprintf(`{"partial":true,"sent_count":%d,"total_qty":%d,"external_id":%q}`, len(unsentDelivered), qty, partialExtID),
+					})
+				}
+			} else {
+				slog.Warn("partial delivery IM send failed", "order_id", order.ID, "error", sendErr)
+			}
+		} else {
+			rec.MsgSent = true
+			for _, idx := range unsentIndices {
+				it := byIdx[idx]
+				it.SentToBuyer = true
+				byIdx[idx] = it
+			}
+			_ = s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, effSKUKey, qty, byIdx)
+		}
+	}
+
+	var secrets []string
+	if sup != nil && sup.APIKey != "" {
+		secrets = append(secrets, sup.APIKey)
+	}
+	return s.failFulfillmentWithActor(ctx, rec, prevErr, opts.ForceRetry, effActor, supDurMs, "supplier", pfe, security.Redact(pfe.Error(), secrets...))
 }
 
 func (s *Service) notifyStockChange(ctx context.Context, productID int64) {
@@ -2034,6 +2361,7 @@ type subDeliveryEntry struct {
 	UpstreamOrderID string   `json:"upstream_order_id,omitempty"`
 	CostCNY         *float64 `json:"cost_cny,omitempty"`
 	UpstreamStatus  string   `json:"upstream_status,omitempty"`
+	SentToBuyer     bool     `json:"sent_to_buyer,omitempty"`
 }
 
 type subDeliveryState struct {
@@ -2090,9 +2418,12 @@ func mergeSlotsIntoSubDeliveryMap(slots map[int]db.FulfillmentSlot, byIdx map[in
 		if hasExisting {
 			upStatus = existing.UpstreamStatus
 		}
-		if upStatus == "" && st == "delivered" {
+		if st == "delivered" && (upStatus == "" || upStatus == "ambiguous") {
 			upStatus = "delivered"
+		} else if st != "delivered" && sl.State == "ambiguous" && upStatus == "" {
+			upStatus = "ambiguous"
 		}
+		sentToBuyer := hasExisting && existing.SentToBuyer
 		byIdx[idx] = subDeliveryEntry{
 			Index:           idx,
 			Status:          st,
@@ -2100,6 +2431,7 @@ func mergeSlotsIntoSubDeliveryMap(slots map[int]db.FulfillmentSlot, byIdx map[in
 			UpstreamOrderID: upID,
 			CostCNY:         cost,
 			UpstreamStatus:  upStatus,
+			SentToBuyer:     sentToBuyer,
 		}
 	}
 	return byIdx
@@ -2180,21 +2512,32 @@ func (s *Service) recoverCompletedSlotsOrSubs(
 	canonicalOrderNo, skuKey, subDeliveriesJSON string,
 	qty int,
 ) ([]string, bool, error) {
+	allItems, _, ok, err := s.recoverCompletedSlotsOrSubsWithUnsent(ctx, rec, canonicalOrderNo, skuKey, subDeliveriesJSON, qty)
+	return allItems, ok, err
+}
+
+func (s *Service) recoverCompletedSlotsOrSubsWithUnsent(
+	ctx context.Context,
+	rec *db.Fulfillment,
+	canonicalOrderNo, skuKey, subDeliveriesJSON string,
+	qty int,
+) ([]string, []string, bool, error) {
 	slots, err := s.loadFulfillmentSlots(ctx, s.Store.DB, canonicalOrderNo, skuKey)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	byIdx := mergeSlotsIntoSubDeliveryMap(slots, parseSubDeliveryMap(subDeliveriesJSON))
 	if len(byIdx) == 0 {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 
 	var (
-		contents = make([]string, 0, qty)
-		extIDs   []string
-		totalCNY float64
-		hasCost  bool
-		allOK    = true
+		contents       = make([]string, 0, qty)
+		unsentContents = make([]string, 0, qty)
+		extIDs         []string
+		totalCNY       float64
+		hasCost        bool
+		allOK          = true
 	)
 	for i := 1; i <= qty; i++ {
 		it, ok := byIdx[i]
@@ -2203,6 +2546,9 @@ func (s *Service) recoverCompletedSlotsOrSubs(
 			break
 		}
 		contents = append(contents, it.Content)
+		if !it.SentToBuyer {
+			unsentContents = append(unsentContents, it.Content)
+		}
 		if oid := strings.TrimSpace(it.UpstreamOrderID); oid != "" {
 			extIDs = append(extIDs, oid)
 		}
@@ -2222,7 +2568,7 @@ func (s *Service) recoverCompletedSlotsOrSubs(
 		if rec.UpstreamStatus == "" {
 			rec.UpstreamStatus = "delivered"
 		}
-		return contents, true, nil
+		return contents, unsentContents, true, nil
 	}
 
 	// Native batch single-entry checkpoint (`TotalQty == 1` in legacy sub_deliveries_json)
@@ -2242,11 +2588,44 @@ func (s *Service) recoverCompletedSlotsOrSubs(
 				} else if rec.UpstreamStatus == "" {
 					rec.UpstreamStatus = "delivered"
 				}
-				return splitBatchContent(it.Content, qty), true, nil
+				split := splitBatchContent(it.Content, qty)
+				unsent := split
+				if it.SentToBuyer {
+					unsent = nil
+				}
+				return split, unsent, true, nil
 			}
 		}
 	}
-	return nil, false, nil
+	return nil, nil, false, nil
+}
+
+func (s *Service) markAllSlotsSentToBuyer(ctx context.Context, rec *db.Fulfillment, canonicalOrderNo, skuKey string, qty int) error {
+	if s == nil || s.Store == nil || s.Store.DB == nil || rec == nil {
+		return nil
+	}
+	slots, err := s.loadFulfillmentSlots(ctx, s.Store.DB, canonicalOrderNo, skuKey)
+	if err != nil {
+		return err
+	}
+	var rawSub string
+	_ = s.Store.DB.QueryRowContext(ctx, `SELECT COALESCE(sub_deliveries_json, '') FROM fulfillments WHERE id = ?`, rec.ID).Scan(&rawSub)
+	byIdx := mergeSlotsIntoSubDeliveryMap(slots, parseSubDeliveryMap(rawSub))
+	if len(byIdx) == 0 {
+		return nil
+	}
+	changed := false
+	for i := 1; i <= qty; i++ {
+		if it, ok := byIdx[i]; ok && it.Status == "delivered" && !it.SentToBuyer {
+			it.SentToBuyer = true
+			byIdx[i] = it
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx)
 }
 
 func splitBatchContent(content string, qty int) []string {
@@ -2312,6 +2691,30 @@ func (s *Service) persistNativeBatchSlots(
 	return nil
 }
 
+func (s *Service) finishPartialOrError(
+	byIdx map[int]subDeliveryEntry,
+	qty int,
+	err error,
+) ([]string, []string, error) {
+	if err == nil {
+		return nil, nil, nil
+	}
+	deliveredCount := 0
+	for i := 1; i <= qty; i++ {
+		if it, ok := byIdx[i]; ok && it.Status == "delivered" && strings.TrimSpace(it.Content) != "" {
+			deliveredCount++
+		}
+	}
+	if qty > 1 && deliveredCount >= 1 && deliveredCount < qty && !ClassifyFulfillmentError("supplier", err).Retryable {
+		return nil, nil, &partialSupplierFailureError{
+			Cause:          err,
+			DeliveredCount: deliveredCount,
+			TotalQty:       qty,
+		}
+	}
+	return nil, nil, err
+}
+
 func (s *Service) fulfillSupplierItems(
 	ctx context.Context,
 	rec *db.Fulfillment,
@@ -2322,11 +2725,25 @@ func (s *Service) fulfillSupplierItems(
 	account *db.Account,
 	qty int,
 	supplierOpts []suppliers.BuildOption,
-) ([]string, error) {
+) ([]string, []string, error) {
 	rec.SupplierID = &sup.ID
 
 	// Single-item OR native batch-quantity supplier mode:
 	if qty == 1 || suppliers.SupportsNativeBatchQuantity(sup, product) {
+		existingSlots, err := s.loadFulfillmentSlots(ctx, s.Store.DB, canonicalOrderNo, skuKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		slot1 := existingSlots[1]
+		priorAmbiguous := slot1.State == "ambiguous" ||
+			strings.EqualFold(strings.TrimSpace(rec.UpstreamStatus), "ambiguous") ||
+			strings.EqualFold(strings.TrimSpace(rec.ErrorCode), "SUPPLIER_AMBIGUOUS")
+		existingUpstreamID := strings.TrimSpace(rec.ExternalOrderID)
+		if existingUpstreamID == "" && strings.TrimSpace(slot1.UpstreamOrderID) != "" {
+			existingUpstreamID = strings.TrimSpace(slot1.UpstreamOrderID)
+			rec.ExternalOrderID = existingUpstreamID
+		}
+
 		for slotIdx := 1; slotIdx <= qty; slotIdx++ {
 			if err := s.upsertFulfillmentSlot(ctx, db.FulfillmentSlot{
 				FulfillmentID: rec.ID,
@@ -2335,7 +2752,7 @@ func (s *Service) fulfillSupplierItems(
 				SlotIndex:     slotIdx,
 				State:         "claimed",
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 
@@ -2347,85 +2764,231 @@ func (s *Service) fulfillSupplierItems(
 			AmountCNY:               order.Amount,
 			Quantity:                qty,
 			IdempotencyKey:          suppliers.MakeSlotIdempotencyKey(canonicalOrderNo, skuKey, 1),
-			ExistingUpstreamOrderID: rec.ExternalOrderID,
+			ExistingUpstreamOrderID: existingUpstreamID,
+			PriorAmbiguous:          priorAmbiguous,
 		}, supplierOpts...)
 		if err != nil {
-			if se, ok := errors.AsType[*types.SupplierError](err); ok && se != nil && se.UpstreamOrderID != "" {
-				rec.ExternalOrderID = se.UpstreamOrderID
-				if cErr := s.upsertFulfillmentSlot(ctx, db.FulfillmentSlot{
-					FulfillmentID:   rec.ID,
-					OrderNo:         canonicalOrderNo,
-					SKUKey:          skuKey,
-					SlotIndex:       1,
-					State:           "claimed",
-					UpstreamOrderID: se.UpstreamOrderID,
-				}); cErr != nil {
-					return nil, errors.Join(err, cErr)
+			if se, ok := errors.AsType[*types.SupplierError](err); ok && se != nil {
+				slotState := "claimed"
+				if se.Ambiguous {
+					slotState = "ambiguous"
+					rec.UpstreamStatus = "ambiguous"
+				} else if strings.TrimSpace(se.RawStatus) != "" {
+					rec.UpstreamStatus = strings.TrimSpace(se.RawStatus)
 				}
-				if cErr := execCriticalCheckpoint(ctx, "checkpoint_pending_supplier_order_id", func(cpCtx context.Context) error {
-					_, uErr := s.Store.DB.ExecContext(cpCtx, `
-						UPDATE fulfillments SET external_order_id = ?, supplier_id = ?, updated_at = ? WHERE id = ?
-					`, se.UpstreamOrderID, rec.SupplierID, db.FormatUTCTime(db.NowUTC()), rec.ID)
-					return uErr
-				}); cErr != nil {
-					return nil, errors.Join(err, cErr)
+				if se.UpstreamOrderID != "" {
+					rec.ExternalOrderID = se.UpstreamOrderID
+				}
+				if se.UpstreamOrderID != "" || se.Ambiguous {
+					if cErr := s.upsertFulfillmentSlot(ctx, db.FulfillmentSlot{
+						FulfillmentID:   rec.ID,
+						OrderNo:         canonicalOrderNo,
+						SKUKey:          skuKey,
+						SlotIndex:       1,
+						State:           slotState,
+						UpstreamOrderID: se.UpstreamOrderID,
+					}); cErr != nil {
+						return nil, nil, errors.Join(err, cErr)
+					}
+					if cErr := execCriticalCheckpoint(ctx, "checkpoint_pending_supplier_order_id", func(cpCtx context.Context) error {
+						_, uErr := s.Store.DB.ExecContext(cpCtx, `
+							UPDATE fulfillments SET external_order_id = ?, supplier_id = ?, upstream_status = ?, updated_at = ? WHERE id = ?
+						`, rec.ExternalOrderID, rec.SupplierID, rec.UpstreamStatus, db.FormatUTCTime(db.NowUTC()), rec.ID)
+						return uErr
+					}); cErr != nil {
+						return nil, nil, errors.Join(err, cErr)
+					}
 				}
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		rec.ExternalOrderID = del.UpstreamOrderID
 		rec.CostCNY = del.CostCNY
 		rec.UpstreamStatus = del.UpstreamStatus
 		items := splitBatchContent(del.Content, qty)
 		if err := s.persistNativeBatchSlots(ctx, rec, canonicalOrderNo, skuKey, items, del.UpstreamOrderID, del.CostCNY, del.UpstreamStatus); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return items, nil
+		return items, items, nil
 	}
 
 	// Multi-quantity (qty > 1) sub-fulfillment mode with per-slot `fulfillment_slots` ledger
 	// and deterministic upstream idempotency keys (`xy-{order_no}-{sku_key}-{slot}`).
 	if !sup.Enabled {
-		return nil, &types.SupplierError{Code: "supplier_disabled", Message: "供货商已停用，已拦截下单"}
+		return nil, nil, &types.SupplierError{Code: "supplier_disabled", Message: "供货商已停用，已拦截下单"}
 	}
 	adapter, err := suppliers.BuildAdapter(sup, supplierOpts...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	slots, err := s.loadFulfillmentSlots(ctx, s.Store.DB, canonicalOrderNo, skuKey)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	slotAmbiguous := make(map[int]bool, len(slots))
+	for idx, sl := range slots {
+		if sl.State == "ambiguous" {
+			slotAmbiguous[idx] = true
+		}
 	}
 	byIdx := mergeSlotsIntoSubDeliveryMap(slots, parseSubDeliveryMap(subDeliveriesJSON))
+
+	// Step A: Reconcile/lookup all already-created pending or ambiguous slots BEFORE Preflight
+	// so an already-succeeded ambiguous purchase isn't blocked by depleted balance or last-item OOS.
+	for i := 1; i <= qty; i++ {
+		cur, exists := byIdx[i]
+		if exists && cur.Status == "delivered" && strings.TrimSpace(cur.Content) != "" {
+			continue
+		}
+		if exists && strings.TrimSpace(cur.UpstreamOrderID) != "" {
+			if adapter.Capabilities().OrderLookup {
+				looked, lErr := adapter.LookupOrder(ctx, cur.UpstreamOrderID)
+				if lErr != nil {
+					return s.finishPartialOrError(byIdx, qty, fmt.Errorf("第 %d/%d 件回查失败: %w", i, qty, lErr))
+				}
+				if looked.Status == "delivered" && strings.TrimSpace(looked.Content) != "" {
+					oid := looked.UpstreamOrderID
+					if oid == "" {
+						oid = cur.UpstreamOrderID
+					}
+					cost := looked.CostCNY
+					if cost == nil {
+						cost = cur.CostCNY
+					}
+					rawSt := looked.RawStatus
+					if rawSt == "" {
+						rawSt = "delivered"
+					}
+					byIdx[i] = subDeliveryEntry{
+						Index:           i,
+						Status:          "delivered",
+						Content:         looked.Content,
+						UpstreamOrderID: oid,
+						CostCNY:         cost,
+						UpstreamStatus:  rawSt,
+						SentToBuyer:     cur.SentToBuyer,
+					}
+					if err := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx); err != nil {
+						return nil, nil, err
+					}
+					continue
+				}
+				rawSt := looked.RawStatus
+				if rawSt == "" {
+					rawSt = cur.UpstreamStatus
+				}
+				if rawSt != "" {
+					rec.UpstreamStatus = rawSt
+				}
+				return nil, nil, &types.SupplierError{
+					Code:            "pending_delivery",
+					UpstreamOrderID: cur.UpstreamOrderID,
+					RawStatus:       rawSt,
+					Message:         fmt.Sprintf("第 %d/%d 件上游订单 %s 尚未发货（状态 %s），稍后重试", i, qty, cur.UpstreamOrderID, rawSt),
+				}
+			}
+			return nil, nil, &types.SupplierError{
+				Code:            "pending_delivery",
+				UpstreamOrderID: cur.UpstreamOrderID,
+				RawStatus:       cur.UpstreamStatus,
+				Message:         fmt.Sprintf("第 %d/%d 件上游订单 %s 已创建但供货商未配置回查接口，稍后重试", i, qty, cur.UpstreamOrderID),
+			}
+		}
+
+		isSlotAmbiguous := slotAmbiguous[i] ||
+			cur.UpstreamStatus == "ambiguous" ||
+			(len(slots) == 0 && i == 1 && (strings.EqualFold(strings.TrimSpace(rec.UpstreamStatus), "ambiguous") || strings.EqualFold(strings.TrimSpace(rec.ErrorCode), "SUPPLIER_AMBIGUOUS")))
+		if isSlotAmbiguous {
+			idemKey := suppliers.MakeSlotIdempotencyKey(canonicalOrderNo, skuKey, i)
+			del, recErr := suppliers.ReconcileBeforePurchaseRetry(ctx, adapter, product, idemKey, "")
+			if recErr != nil {
+				if se, ok := errors.AsType[*types.SupplierError](recErr); ok && se != nil {
+					if se.UpstreamOrderID != "" {
+						byIdx[i] = subDeliveryEntry{
+							Index:           i,
+							Status:          "pending",
+							UpstreamOrderID: se.UpstreamOrderID,
+							UpstreamStatus:  se.RawStatus,
+							SentToBuyer:     cur.SentToBuyer,
+						}
+						if pErr := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx); pErr != nil {
+							return nil, nil, errors.Join(recErr, pErr)
+						}
+						if se.RawStatus != "" {
+							rec.UpstreamStatus = se.RawStatus
+						}
+					} else if se.Ambiguous {
+						rec.UpstreamStatus = "ambiguous"
+						_ = s.upsertFulfillmentSlot(ctx, db.FulfillmentSlot{
+							FulfillmentID: rec.ID,
+							OrderNo:       canonicalOrderNo,
+							SKUKey:        skuKey,
+							SlotIndex:     i,
+							State:         "ambiguous",
+						})
+					}
+				}
+				return s.finishPartialOrError(byIdx, qty, recErr)
+			}
+			if del != nil {
+				rawSt := del.UpstreamStatus
+				if rawSt == "" {
+					rawSt = "delivered"
+				}
+				cost := del.CostCNY
+				if cost == nil {
+					cost = cur.CostCNY
+				}
+				byIdx[i] = subDeliveryEntry{
+					Index:           i,
+					Status:          "delivered",
+					Content:         del.Content,
+					UpstreamOrderID: del.UpstreamOrderID,
+					CostCNY:         cost,
+					UpstreamStatus:  rawSt,
+					SentToBuyer:     cur.SentToBuyer,
+				}
+				if err := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx); err != nil {
+					return nil, nil, err
+				}
+				continue
+			}
+		}
+	}
+
+	// Step B: Preflight (with checkBalance=true) ONLY for remaining un-purchased slots.
 	alreadyDone := 0
 	alreadySpent := 0.0
+	needNewPurchaseCount := 0
 	for i := 1; i <= qty; i++ {
 		if it, ok := byIdx[i]; ok && it.Status == "delivered" && strings.TrimSpace(it.Content) != "" {
 			alreadyDone++
 			if it.CostCNY != nil {
 				alreadySpent += *it.CostCNY
 			}
+		} else if !ok || strings.TrimSpace(it.UpstreamOrderID) == "" {
+			needNewPurchaseCount++
 		}
 	}
 
 	var unitPreflightCostCNY *float64
-	remaining := qty - alreadyDone
-	if remaining > 0 {
-		pf := suppliers.Preflight(ctx, adapter, product, order.Amount-alreadySpent, remaining, false)
+	if needNewPurchaseCount > 0 {
+		pf := suppliers.Preflight(ctx, adapter, product, order.Amount-alreadySpent, needNewPurchaseCount, true)
 		if !pf.OK {
 			code := pf.BlockedReason
 			if code == "" {
 				code = "lookup_failed"
 			}
-			return nil, &types.SupplierError{Code: code, StatusCode: pf.StatusCode, Message: pf.Error}
+			return s.finishPartialOrError(byIdx, qty, &types.SupplierError{Code: code, StatusCode: pf.StatusCode, Message: pf.Error})
 		}
 		if pf.CostCNY != nil {
-			u := suppliers.Round2(*pf.CostCNY / float64(remaining))
+			u := suppliers.Round2(*pf.CostCNY / float64(needNewPurchaseCount))
 			unitPreflightCostCNY = &u
 		}
 	}
 
+	// Step C: Purchase remaining un-delivered slots 1..qty.
 	for i := 1; i <= qty; i++ {
 		cur, exists := byIdx[i]
 		if exists && cur.Status == "delivered" && strings.TrimSpace(cur.Content) != "" {
@@ -2441,46 +3004,7 @@ func (s *Service) fulfillSupplierItems(
 			State:           "claimed",
 			UpstreamOrderID: cur.UpstreamOrderID,
 		}); err != nil {
-			return nil, err
-		}
-
-		// Recover pending upstream order for slot i if present.
-		if exists && strings.TrimSpace(cur.UpstreamOrderID) != "" && adapter.Capabilities().OrderLookup {
-			looked, lErr := adapter.LookupOrder(ctx, cur.UpstreamOrderID)
-			if lErr != nil {
-				return nil, fmt.Errorf("第 %d/%d 件回查失败: %w", i, qty, lErr)
-			}
-			if looked.Status == "delivered" && strings.TrimSpace(looked.Content) != "" {
-				oid := looked.UpstreamOrderID
-				if oid == "" {
-					oid = cur.UpstreamOrderID
-				}
-				cost := looked.CostCNY
-				if cost == nil {
-					cost = unitPreflightCostCNY
-				}
-				rawSt := looked.RawStatus
-				if rawSt == "" {
-					rawSt = "delivered"
-				}
-				byIdx[i] = subDeliveryEntry{
-					Index:           i,
-					Status:          "delivered",
-					Content:         looked.Content,
-					UpstreamOrderID: oid,
-					CostCNY:         cost,
-					UpstreamStatus:  rawSt,
-				}
-				if err := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			return nil, &types.SupplierError{
-				Code:            "pending_delivery",
-				UpstreamOrderID: cur.UpstreamOrderID,
-				Message:         fmt.Sprintf("第 %d/%d 件上游订单 %s 尚未发货（状态 %s），稍后重试", i, qty, cur.UpstreamOrderID, looked.RawStatus),
-			}
+			return nil, nil, err
 		}
 
 		res, pErr := adapter.Purchase(ctx, types.PurchaseRequest{
@@ -2500,17 +3024,33 @@ func (s *Service) fulfillSupplierItems(
 			Params: suppliers.ParseJSONMap(product.SupplierParamsJSON),
 		})
 		if pErr != nil {
-			if se, ok := errors.AsType[*types.SupplierError](pErr); ok && se != nil && se.UpstreamOrderID != "" {
-				byIdx[i] = subDeliveryEntry{
-					Index:           i,
-					Status:          "pending",
-					UpstreamOrderID: se.UpstreamOrderID,
-				}
-				if err := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx); err != nil {
-					return nil, errors.Join(pErr, err)
+			if se, ok := errors.AsType[*types.SupplierError](pErr); ok && se != nil {
+				if se.UpstreamOrderID != "" {
+					byIdx[i] = subDeliveryEntry{
+						Index:           i,
+						Status:          "pending",
+						UpstreamOrderID: se.UpstreamOrderID,
+						UpstreamStatus:  se.RawStatus,
+						SentToBuyer:     cur.SentToBuyer,
+					}
+					if err := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx); err != nil {
+						return nil, nil, errors.Join(pErr, err)
+					}
+					if se.RawStatus != "" {
+						rec.UpstreamStatus = se.RawStatus
+					}
+				} else if se.Ambiguous {
+					rec.UpstreamStatus = "ambiguous"
+					_ = s.upsertFulfillmentSlot(ctx, db.FulfillmentSlot{
+						FulfillmentID: rec.ID,
+						OrderNo:       canonicalOrderNo,
+						SKUKey:        skuKey,
+						SlotIndex:     i,
+						State:         "ambiguous",
+					})
 				}
 			}
-			return nil, fmt.Errorf("第 %d/%d 件采购失败: %w", i, qty, pErr)
+			return s.finishPartialOrError(byIdx, qty, fmt.Errorf("第 %d/%d 件采购失败: %w", i, qty, pErr))
 		}
 		if res.Status != "delivered" || strings.TrimSpace(res.Content) == "" {
 			byIdx[i] = subDeliveryEntry{
@@ -2518,13 +3058,18 @@ func (s *Service) fulfillSupplierItems(
 				Status:          "pending",
 				UpstreamOrderID: res.UpstreamOrderID,
 				UpstreamStatus:  res.RawStatus,
+				SentToBuyer:     cur.SentToBuyer,
 			}
 			if err := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return nil, &types.SupplierError{
+			if res.RawStatus != "" {
+				rec.UpstreamStatus = res.RawStatus
+			}
+			return nil, nil, &types.SupplierError{
 				Code:            "pending_delivery",
 				UpstreamOrderID: res.UpstreamOrderID,
+				RawStatus:       res.RawStatus,
 				Message:         fmt.Sprintf("第 %d/%d 件上游订单 %s 已创建但尚未发货（状态 %s）", i, qty, res.UpstreamOrderID, res.RawStatus),
 			}
 		}
@@ -2544,18 +3089,25 @@ func (s *Service) fulfillSupplierItems(
 			UpstreamOrderID: res.UpstreamOrderID,
 			CostCNY:         itemCost,
 			UpstreamStatus:  rawSt,
+			SentToBuyer:     cur.SentToBuyer,
 		}
 		if err := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	contents := make([]string, 0, qty)
+	unsent := make([]string, 0, qty)
 	for i := 1; i <= qty; i++ {
 		contents = append(contents, byIdx[i].Content)
+		if !byIdx[i].SentToBuyer {
+			unsent = append(unsent, byIdx[i].Content)
+		}
 	}
-	rec.UpstreamStatus = "delivered"
-	return contents, nil
+	if len(unsent) == qty {
+		// Standard non-partial completion: caller doesn't need partial-resume split
+	}
+	return contents, unsent, nil
 }
 
 func (s *Service) fulfillWebhookItems(
@@ -2567,7 +3119,7 @@ func (s *Service) fulfillWebhookItems(
 	account *db.Account,
 	qty int,
 	supplierOpts []suppliers.BuildOption,
-) ([]string, error) {
+) ([]string, []string, error) {
 	if qty == 1 || suppliers.SupportsNativeBatchQuantity(nil, product) {
 		for slotIdx := 1; slotIdx <= qty; slotIdx++ {
 			if err := s.upsertFulfillmentSlot(ctx, db.FulfillmentSlot{
@@ -2577,7 +3129,7 @@ func (s *Service) fulfillWebhookItems(
 				SlotIndex:     slotIdx,
 				State:         "claimed",
 			}); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 
@@ -2591,7 +3143,7 @@ func (s *Service) fulfillWebhookItems(
 			AmountCNY:      order.Amount,
 		}, supplierOpts...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		rec.ExternalOrderID = res.ExternalOrderID
 		if res.CostCNY != nil {
@@ -2599,18 +3151,19 @@ func (s *Service) fulfillWebhookItems(
 		}
 		items := splitBatchContent(res.Content, qty)
 		if err := s.persistNativeBatchSlots(ctx, rec, canonicalOrderNo, skuKey, items, res.ExternalOrderID, res.CostCNY, "delivered"); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return items, nil
+		return items, items, nil
 	}
 
 	slots, err := s.loadFulfillmentSlots(ctx, s.Store.DB, canonicalOrderNo, skuKey)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	byIdx := mergeSlotsIntoSubDeliveryMap(slots, parseSubDeliveryMap(subDeliveriesJSON))
 	for i := 1; i <= qty; i++ {
-		if cur, ok := byIdx[i]; ok && cur.Status == "delivered" && strings.TrimSpace(cur.Content) != "" {
+		cur, exists := byIdx[i]
+		if exists && cur.Status == "delivered" && strings.TrimSpace(cur.Content) != "" {
 			continue
 		}
 		if err := s.upsertFulfillmentSlot(ctx, db.FulfillmentSlot{
@@ -2620,7 +3173,7 @@ func (s *Service) fulfillWebhookItems(
 			SlotIndex:     i,
 			State:         "claimed",
 		}); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		res, err := suppliers.CallWebhookSupplier(ctx, product, suppliers.WebhookRequest{
@@ -2634,7 +3187,7 @@ func (s *Service) fulfillWebhookItems(
 			AmountCNY:      suppliers.Round2(order.Amount / float64(qty)),
 		}, supplierOpts...)
 		if err != nil {
-			return nil, fmt.Errorf("第 %d/%d 件外部货源请求失败: %w", i, qty, err)
+			return s.finishPartialOrError(byIdx, qty, fmt.Errorf("第 %d/%d 件外部货源请求失败: %w", i, qty, err))
 		}
 		byIdx[i] = subDeliveryEntry{
 			Index:           i,
@@ -2643,17 +3196,22 @@ func (s *Service) fulfillWebhookItems(
 			UpstreamOrderID: res.ExternalOrderID,
 			CostCNY:         res.CostCNY,
 			UpstreamStatus:  "delivered",
+			SentToBuyer:     cur.SentToBuyer,
 		}
 		if err := s.persistSubDeliveryState(ctx, rec, canonicalOrderNo, skuKey, qty, byIdx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	contents := make([]string, 0, qty)
+	unsent := make([]string, 0, qty)
 	for i := 1; i <= qty; i++ {
 		contents = append(contents, byIdx[i].Content)
+		if !byIdx[i].SentToBuyer {
+			unsent = append(unsent, byIdx[i].Content)
+		}
 	}
-	return contents, nil
+	return contents, unsent, nil
 }
 
 func (s *Service) isJitterEnabled(ctx context.Context) bool {
@@ -2789,7 +3347,7 @@ func (s *Service) orderHasUpstreamFulfillmentSlot(ctx context.Context, canonical
 	err := s.Store.Reader().QueryRowContext(ctx, `
 		SELECT 1 FROM fulfillment_slots
 		WHERE order_no = ?
-		  AND TRIM(COALESCE(upstream_order_id, '')) != ''
+		  AND (TRIM(COALESCE(upstream_order_id, '')) != '' OR state = 'ambiguous')
 		LIMIT 1
 	`, strings.TrimSpace(canonicalOrderNo)).Scan(&exists)
 	return err == nil && exists == 1
@@ -2977,7 +3535,8 @@ func (s *Service) resolveHybridMode(
 		if strings.EqualFold(strings.TrimSpace(rec.Mode), "stock") && rec.Status != "delivered" {
 			return "stock"
 		}
-		if strings.TrimSpace(rec.ExternalOrderID) != "" || s.orderHasUpstreamFulfillmentSlot(ctx, canonicalOrderNo) {
+		upSt := strings.ToLower(strings.TrimSpace(rec.UpstreamStatus))
+		if strings.TrimSpace(rec.ExternalOrderID) != "" || upSt == "ambiguous" || upSt == "partial" || s.orderHasUpstreamFulfillmentSlot(ctx, canonicalOrderNo) {
 			return "supplier"
 		}
 	}

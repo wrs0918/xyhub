@@ -14,22 +14,25 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/wrs0918/xyhub/internal/autopilot"
 	"github.com/wrs0918/xyhub/internal/config"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/fulfillment"
 	"github.com/wrs0918/xyhub/internal/notify"
+	"github.com/wrs0918/xyhub/internal/suppliers"
 	"github.com/wrs0918/xyhub/internal/watchdog"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
 const (
-	sweepWindow24h          = 24 * time.Hour
-	sweepDeliveryPendingAge = 20 * time.Second
-	sweepStaleProcessingAge = 3 * time.Minute
-	sweepFailedCooldownAge  = 90 * time.Second
-	fulfillCallTimeout      = 60 * time.Second
-	orderSyncAccountTimeout = 45 * time.Second
-	maxRetryBackoffEntries  = 2048
+	sweepWindow24h             = 24 * time.Hour
+	sweepPendingUpstreamWindow = 30 * 24 * time.Hour
+	sweepDeliveryPendingAge    = 20 * time.Second
+	sweepStaleProcessingAge    = 3 * time.Minute
+	sweepFailedCooldownAge     = 90 * time.Second
+	fulfillCallTimeout         = 60 * time.Second
+	orderSyncAccountTimeout    = 45 * time.Second
+	maxRetryBackoffEntries     = 2048
 )
 
 type orderRetryState struct {
@@ -63,6 +66,7 @@ type Scheduler struct {
 	polishFailStreak   map[int64]int
 	polishNowFn        func() time.Time
 	polishItemFn       func(ctx context.Context, cookie, itemID string, opts *xianyu.MTOPOptions) *xianyu.ItemMutationResult
+	supplierOpts       []suppliers.BuildOption
 
 	pollRunning      atomic.Bool
 	chatsRunning     atomic.Bool
@@ -71,6 +75,7 @@ type Scheduler struct {
 	maintRunning     atomic.Bool
 	keepAliveRunning atomic.Bool
 	autolistRunning  atomic.Bool
+	balanceRunning   atomic.Bool
 }
 
 // NewScheduler constructs a background job scheduler.
@@ -92,6 +97,47 @@ func NewScheduler(
 		NotifySvc:  notifySvc,
 		ConnMgr:    connMgr,
 	}
+}
+
+// SweepCandidateInfo summarizes a candidate returned by querySweepCandidates.
+type SweepCandidateInfo struct {
+	OrderID       int64
+	OrderNo       string
+	FulfillStatus string
+}
+
+// QuerySweepCandidateInfos returns sweep candidate summaries for the given account.
+func QuerySweepCandidateInfos(ctx context.Context, rdb *sql.DB, accountID int64, nowUTC time.Time, limit int) ([]SweepCandidateInfo, error) {
+	cands, err := querySweepCandidates(ctx, rdb, accountID, nowUTC, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SweepCandidateInfo, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, SweepCandidateInfo{
+			OrderID:       c.orderID,
+			OrderNo:       c.orderNo,
+			FulfillStatus: c.fulfillStatus,
+		})
+	}
+	return out, nil
+}
+
+// PollOrdersTick triggers one order-sync + refund-evidence + auto-fulfill sweep tick.
+func (s *Scheduler) PollOrdersTick(ctx context.Context) { s.pollOrdersTick(ctx) }
+
+// MaintenanceTick triggers one maintenance tick (polish, auto-rate, scheduled relist, confirm nudge, zombie relist, growth experiments).
+func (s *Scheduler) MaintenanceTick(ctx context.Context) { s.maintenanceTick(ctx) }
+
+// RunScatteredAutoPolish executes one scattered auto-polish pass.
+func (s *Scheduler) RunScatteredAutoPolish(ctx context.Context) int { return s.runScatteredAutoPolish(ctx) }
+
+// SetPolishHooks overrides the clock and polish function used by RunScatteredAutoPolish (for deterministic testing).
+func (s *Scheduler) SetPolishHooks(nowFn func() time.Time, itemFn func(ctx context.Context, cookie, itemID string, opts *xianyu.MTOPOptions) *xianyu.ItemMutationResult) {
+	s.mu.Lock()
+	s.polishNowFn = nowFn
+	s.polishItemFn = itemFn
+	s.mu.Unlock()
 }
 
 // Start launches all background loops until Stop is called or ctx is cancelled.
@@ -166,6 +212,23 @@ func (s *Scheduler) Start(ctx context.Context) {
 		}
 	}()
 	s.spawnLoop(runCtx, 25*time.Minute, 5*time.Minute, s.keepAliveTick)
+
+	// 7. Scheduled supplier balance & <3d runway alert loop: every 60 minutes + initial run 30s after boot
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		timer := time.NewTimer(30 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-runCtx.Done():
+			return
+		case <-timer.C:
+			balCtx, c := context.WithTimeout(runCtx, 2*time.Minute)
+			s.supplierBalanceTick(balCtx)
+			c()
+		}
+	}()
+	s.spawnLoop(runCtx, 60*time.Minute, 2*time.Minute, s.supplierBalanceTick)
 }
 
 // Stop gracefully stops all scheduler goroutines and waits for them to exit.
@@ -286,6 +349,7 @@ func querySweepCandidates(ctx context.Context, rdb *sql.DB, accountID int64, now
 	}
 	nowStr := db.FormatUTCTime(nowUTC)
 	cutoff24h := db.FormatUTCTime(nowUTC.Add(-sweepWindow24h))
+	cutoff30d := db.FormatUTCTime(nowUTC.Add(-sweepPendingUpstreamWindow))
 	cutoffProc3m := db.FormatUTCTime(nowUTC.Add(-sweepStaleProcessingAge))
 	cutoffFailed90s := db.FormatUTCTime(nowUTC.Add(-sweepFailedCooldownAge))
 	cutoffPending20s := db.FormatUTCTime(nowUTC.Add(-sweepDeliveryPendingAge))
@@ -304,7 +368,27 @@ func querySweepCandidates(ctx context.Context, rdb *sql.DB, accountID int64, now
 		  AND o.is_history = 0
 		  AND o.status IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款', 'shipped')
 		  AND LOWER(COALESCE(o.source, '')) != 'history'
-		  AND (o.paid_at >= ? OR (o.paid_at IS NULL AND o.created_at >= ?))
+		  AND (
+		      o.paid_at >= ?
+		      OR (o.paid_at IS NULL AND o.created_at >= ?)
+		      OR (
+		          (o.paid_at >= ? OR (o.paid_at IS NULL AND o.created_at >= ?))
+		          AND f.status IN ('failed', 'delivery_pending', 'webhook_pending', 'processing')
+		          AND (
+		              TRIM(COALESCE(f.external_order_id, '')) != ''
+		              OR LOWER(COALESCE(f.upstream_status, '')) IN ('pending_activation', 'pending_approval', 'approval_pending', 'pending', 'awaiting_approval', 'processing', 'partial')
+		              OR LOWER(COALESCE(f.error, '')) LIKE '%pending_activation%'
+		              OR LOWER(COALESCE(f.error, '')) LIKE '%approval_id%'
+		              OR LOWER(COALESCE(f.external_order_id, '')) LIKE 'approval%'
+		              OR EXISTS (
+		                  SELECT 1 FROM fulfillment_slots fs
+		                  WHERE fs.fulfillment_id = f.id
+		                    AND fs.state IN ('claimed', 'ambiguous')
+		                    AND TRIM(COALESCE(fs.upstream_order_id, '')) != ''
+		              )
+		          )
+		      )
+		  )
 		  AND (
 		      (
 		          o.status IN ('paid', 'pending_ship', '待发货', '已付款', '买家已付款')
@@ -390,7 +474,7 @@ func querySweepCandidates(ctx context.Context, rdb *sql.DB, accountID int64, now
 		  END ASC,
 		  o.id ASC
 		LIMIT ?
-	`, accountID, cutoff24h, cutoff24h, cutoffProc3m, cutoffFailed90s, nowStr, cutoffPending20s, limit)
+	`, accountID, cutoff24h, cutoff24h, cutoff30d, cutoff30d, cutoffProc3m, cutoffFailed90s, nowStr, cutoffPending20s, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -712,9 +796,6 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 			}
 		}
 
-		// Snapshot previously-known refunding order numbers so we only notify on newly-entered refunding state.
-		prevRefunding := queryAccountRefundingSet(baseCtx, rdb, a.id)
-
 		// Bound MTOP/IM order sync to its own context so a slow sync NEVER starves Fulfill!
 		syncStart := time.Now()
 		syncCtx, syncCancel := context.WithTimeout(baseCtx, orderSyncAccountTimeout)
@@ -729,24 +810,24 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 		}
 
 		if baseCtx.Err() == nil {
-			for _, ra := range queryNewRefundAlerts(baseCtx, rdb, a.id, prevRefunding) {
-				if logErr := s.Store.AppendOrderLog(baseCtx, db.OrderOperationLog{
-					OrderID:      ra.id,
-					OrderNo:      ra.ono,
-					EventType:    db.OrderEventRefundAlert,
-					Stage:        "post_sale",
-					Actor:        "scheduler",
-					Status:       "warn",
-					Summary:      fmt.Sprintf("买家申请退款告警（%s，¥%.2f）", ra.title, ra.amt),
-					MetadataJSON: fmt.Sprintf(`{"amount_cny":%.2f,"item_title":%q}`, ra.amt, ra.title),
-				}); logErr != nil {
-					slog.Warn("append REFUND_ALERT order log failed", "order_no", ra.ono, "account_id", a.id, "error", logErr)
+			var refundNotifyFn func(context.Context, string, string, string) error
+			if s.NotifySvc != nil {
+				refundNotifyFn = func(nCtx context.Context, event, title, markdown string) error {
+					c, nCancel := context.WithTimeout(context.WithoutCancel(nCtx), 15*time.Second)
+					defer nCancel()
+					ok, detail := s.NotifySvc.Send(c, event, title, markdown, false)
+					if !ok && !isUnconfiguredOrFilteredNotify(detail) {
+						return fmt.Errorf("通知推送失败: %s", detail)
+					}
+					return nil
 				}
-				if s.NotifySvc != nil {
-					nCtx, nCancel := context.WithTimeout(baseCtx, 15*time.Second)
-					s.NotifySvc.Send(nCtx, "order_refunding", "买家申请退款告警",
-						fmt.Sprintf("订单 `%s`（%s，¥%.2f）已进入退款中状态，请及时处理或导出举证包。", ra.ono, ra.title, ra.amt), false)
-					nCancel()
+			}
+			for _, ordID := range queryPendingRefundingEvidenceOrders(baseCtx, rdb, a.id, db.NowUTC()) {
+				if baseCtx.Err() != nil {
+					break
+				}
+				if _, pErr := fulfillment.PushRefundingEvidencePack(baseCtx, s.Store, refundNotifyFn, ordID, "scheduler"); pErr != nil {
+					slog.Warn("push refunding evidence pack failed", "order_id", ordID, "account_id", a.id, "error", pErr)
 				}
 			}
 		}
@@ -783,7 +864,8 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 			}
 		}
 
-		// Sweep local DB for unfulfilled / delivery_pending / stale processing / recoverable failed orders within last 24h.
+		// Sweep local DB for unfulfilled / delivery_pending / stale processing / recoverable failed orders within last 24h
+		// (or up to 30d for non-history orders awaiting upstream activation/approval).
 		if autoEnabled && a.autoDelivery && s.FulfillSvc != nil && baseCtx.Err() == nil {
 			nowUTC := db.NowUTC()
 			cands, qErr := querySweepCandidates(baseCtx, rdb, a.id, nowUTC, 40)
@@ -826,53 +908,50 @@ func (s *Scheduler) pollOrdersTick(ctx context.Context) {
 	}
 }
 
-type refundAlertRow struct {
-	id         int64
-	ono, title string
-	amt        float64
+func isUnconfiguredOrFilteredNotify(detail string) bool {
+	return strings.Contains(detail, "未配置") ||
+		strings.Contains(detail, "未勾选推送") ||
+		strings.Contains(detail, "未启用") ||
+		strings.Contains(detail, "冷却期")
 }
 
-func queryAccountRefundingSet(ctx context.Context, rdb *sql.DB, accountID int64) map[string]bool {
-	out := make(map[string]bool)
+func queryPendingRefundingEvidenceOrders(ctx context.Context, rdb *sql.DB, accountID int64, nowUTC time.Time) []int64 {
+	if rdb == nil {
+		return nil
+	}
+	cutoff30d := db.FormatUTCTime(nowUTC.Add(-sweepPendingUpstreamWindow))
 	rows, err := rdb.QueryContext(ctx, `
-		SELECT order_no FROM orders WHERE account_id = ? AND LOWER(status) = 'refunding'
-	`, accountID)
-	if err != nil {
-		return out
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var ono string
-		if rows.Scan(&ono) == nil && ono != "" {
-			out[ono] = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		slog.Warn("iterate prevRefunding rows warning", "account_id", accountID, "error", err)
-	}
-	return out
-}
-
-func queryNewRefundAlerts(ctx context.Context, rdb *sql.DB, accountID int64, prevRefunding map[string]bool) []refundAlertRow {
-	rows, err := rdb.QueryContext(ctx, `
-		SELECT id, order_no, item_title, amount FROM orders
-		WHERE account_id = ? AND LOWER(status) = 'refunding'
-	`, accountID)
+		SELECT o.id
+		FROM orders o
+		WHERE o.account_id = ?
+		  AND o.is_history = 0
+		  AND LOWER(COALESCE(o.source, '')) != 'history'
+		  AND LOWER(COALESCE(o.status, '')) = 'refunding'
+		  AND COALESCE(o.updated_at, o.created_at) >= ?
+		  AND NOT EXISTS (
+		      SELECT 1 FROM order_operation_logs l
+		      WHERE l.order_id = o.id
+		        AND l.event_type = ?
+		        AND l.metadata_json LIKE '%"evidence_pushed":true%'
+		  )
+		ORDER BY o.id ASC
+		LIMIT 20
+	`, accountID, cutoff30d, db.OrderEventRefundAlert)
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
-	var alerts []refundAlertRow
+	var ids []int64
 	for rows.Next() {
-		var ra refundAlertRow
-		if rows.Scan(&ra.id, &ra.ono, &ra.title, &ra.amt) == nil && ra.ono != "" && !prevRefunding[ra.ono] {
-			alerts = append(alerts, ra)
+		var id int64
+		if rows.Scan(&id) == nil && id > 0 {
+			ids = append(ids, id)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		slog.Warn("iterate refund alerts rows warning", "account_id", accountID, "error", err)
+		slog.Warn("iterate pending refunding evidence orders warning", "account_id", accountID, "error", err)
 	}
-	return alerts
+	return ids
 }
 
 func (s *Scheduler) syncChatsTick(ctx context.Context) {
@@ -1166,6 +1245,37 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 
 	// 4. Daytime Auto Confirm-Receipt Nudge (10:00–20:59 CST)
 	s.runAutoConfirmNudge(ctx, nowCST)
+
+	// 5. P1 Auto Zombie Relist & 2-round Auto-Archive
+	if ctx.Err() == nil {
+		s.runAutoZombieRelist(ctx)
+	}
+
+	// 6. P1 Data-Driven Copy & Image Optimization Experiments
+	if ctx.Err() == nil {
+		aiCfg := s.loadAutolistAIConfig(ctx)
+		staticRoot := ""
+		if s.Cfg != nil {
+			staticRoot = s.Cfg.DataDir
+		}
+		if gRep, gErr := autopilot.RunGrowthExperimentsTick(ctx, s.Store, autopilot.GrowthOptimizerOptions{
+			DefaultAutomationEnabled: defaultAuto,
+			RiskGuard:                s.RiskGuard,
+			NotifySvc:                s.NotifySvc,
+			AIConfig:                 aiCfg,
+			ImageGenConfig:           autopilot.LoadImageGenConfig(ctx, s.Store, aiCfg),
+			StaticRoot:               staticRoot,
+		}); gErr != nil {
+			slog.Warn("scheduler growth experiments tick failed", "error", gErr)
+		} else if gRep != nil && (gRep.Evaluated > 0 || gRep.Started > 0 || gRep.Won > 0 || gRep.RolledBack > 0) {
+			slog.Info("scheduler growth experiments tick completed",
+				"evaluated", gRep.Evaluated,
+				"won", gRep.Won,
+				"rolled_back", gRep.RolledBack,
+				"started", gRep.Started,
+			)
+		}
+	}
 }
 
 func (s *Scheduler) keepAliveTick(ctx context.Context) {
@@ -1209,6 +1319,47 @@ func (s *Scheduler) keepAliveTick(ctx context.Context) {
 				return
 			}
 		}
+	}
+}
+
+func (s *Scheduler) supplierBalanceTick(ctx context.Context) {
+	if s == nil || s.Store == nil || s.Store.DB == nil {
+		return
+	}
+	if !s.balanceRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.balanceRunning.Store(false)
+
+	baseCtx := s.baseContext(ctx)
+	if baseCtx.Err() != nil {
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
+	defer cancel()
+
+	var opts []suppliers.BuildOption
+	if len(s.supplierOpts) > 0 {
+		opts = s.supplierOpts
+	} else if s.FulfillSvc != nil && len(s.FulfillSvc.SupplierOpts) > 0 {
+		opts = s.FulfillSvc.SupplierOpts
+	}
+
+	balStart := time.Now()
+	rep, err := suppliers.CheckSupplierBalances(checkCtx, s.Store, s.NotifySvc, db.NowUTC(), opts...)
+	if err != nil {
+		slog.Warn("scheduler supplier balance check failed",
+			"duration_ms", time.Since(balStart).Milliseconds(),
+			"error", err,
+		)
+		return
+	}
+	if rep != nil && rep.Alerts > 0 {
+		slog.Info("scheduler supplier balance check triggered low-balance alerts",
+			"checked", rep.Checked,
+			"alerts", rep.Alerts,
+			"duration_ms", time.Since(balStart).Milliseconds(),
+		)
 	}
 }
 
@@ -1282,6 +1433,18 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 	dayStartUTC := db.FormatUTCTime(time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), 0, 0, 0, 0, loc).UTC())
 	dailyCap := s.resolvePolishDailyCap(ctx)
 
+	heatmapEnabled := true
+	if raw, found, err := s.Store.GetSetting(ctx, "polish_heatmap_enabled", ""); err == nil && found {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "false", "no", "off":
+			heatmapEnabled = false
+		}
+	}
+	var recHours []int
+	if heatmapEnabled {
+		_, recHours = xianyu.ComputeHourlyHeatmap(ctx, s.Store.Reader(), nowUTC)
+	}
+
 	polishFn := xianyu.PolishItem
 	if s.polishItemFn != nil {
 		polishFn = s.polishItemFn
@@ -1292,33 +1455,38 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 		cookie, itemID string
 		keepaliveStat  string
 	}
-	rows, qErr := s.Store.Reader().QueryContext(ctx, `
-		SELECT pi.account_id, a.cookie, pi.item_id, COALESCE(a.keepalive_status, '')
-		FROM platform_items pi
-		JOIN accounts a ON a.id = pi.account_id
-		WHERE LOWER(pi.status) = 'online' AND a.enabled = 1 AND a.auto_polish = 1
-		  AND TRIM(a.cookie) != ''
-		  AND (pi.polished_at IS NULL OR pi.polished_at < ?)
-		ORDER BY pi.polished_at IS NOT NULL ASC, pi.polished_at ASC, pi.id ASC
-		LIMIT 60
-	`, db.FormatUTCTime(nowUTC.Add(-20*time.Hour)))
+	var candidates []polishTarget
+	qErr := func() error {
+		rows, err := s.Store.Reader().QueryContext(ctx, `
+			SELECT pi.account_id, a.cookie, pi.item_id, COALESCE(a.keepalive_status, '')
+			FROM platform_items pi
+			JOIN accounts a ON a.id = pi.account_id
+			WHERE LOWER(pi.status) = 'online' AND a.enabled = 1 AND a.auto_polish = 1
+			  AND TRIM(a.cookie) != ''
+			  AND (pi.polished_at IS NULL OR pi.polished_at < ?)
+			ORDER BY pi.polished_at IS NOT NULL ASC, pi.polished_at ASC, pi.id ASC
+			LIMIT 60
+		`, db.FormatUTCTime(nowUTC.Add(-20*time.Hour)))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var t polishTarget
+			if rows.Scan(&t.accID, &t.cookie, &t.itemID, &t.keepaliveStat) == nil {
+				if opened, decErr := s.Store.OpenCookie(t.cookie); decErr == nil {
+					t.cookie = opened
+					candidates = append(candidates, t)
+				} else {
+					slog.Warn("scheduler decrypt polish account cookie failed", "account_id", t.accID, "error", decErr)
+				}
+			}
+		}
+		return rows.Err()
+	}()
 	if qErr != nil {
 		slog.Warn("scheduler query auto-polish targets failed", "error", qErr)
 		return 0
-	}
-	defer rows.Close()
-
-	var candidates []polishTarget
-	for rows.Next() {
-		var t polishTarget
-		if rows.Scan(&t.accID, &t.cookie, &t.itemID, &t.keepaliveStat) == nil {
-			if opened, decErr := s.Store.OpenCookie(t.cookie); decErr == nil {
-				t.cookie = opened
-				candidates = append(candidates, t)
-			} else {
-				slog.Warn("scheduler decrypt polish account cookie failed", "account_id", t.accID, "error", decErr)
-			}
-		}
 	}
 
 	todayCounts := map[int64]int{}
@@ -1356,8 +1524,12 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 		if countAccountToday(t.accID) >= dailyCap {
 			continue
 		}
-		// Check deterministic scattered minute slot for this item today.
-		if curMin < polishScheduledMinuteCST(todayCST, t.accID, t.itemID) {
+		// Check deterministic scattered minute slot (heatmap-weighted when enabled) for this item today.
+		schedMin := polishScheduledMinuteCST(todayCST, t.accID, t.itemID)
+		if heatmapEnabled {
+			schedMin = ComputeHeatmapPolishMinuteCST(todayCST, t.accID, t.itemID, recHours)
+		}
+		if curMin < schedMin {
 			continue
 		}
 

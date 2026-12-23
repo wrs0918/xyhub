@@ -104,6 +104,13 @@ export function SettingsPage() {
   const [aiApiKey, setAiApiKey] = React.useState('')
   const [aiProxyUrl, setAiProxyUrl] = React.useState('')
 
+  // Optional AI Image Generation Config state
+  const [imageGenBaseUrl, setImageGenBaseUrl] = React.useState('')
+  const [imageGenModel, setImageGenModel] = React.useState('')
+  const [imageGenApiKey, setImageGenApiKey] = React.useState('')
+  const [imageGenProxyUrl, setImageGenProxyUrl] = React.useState('')
+  const [showImageGenKey, setShowImageGenKey] = React.useState(false)
+
   // Advanced: CookieCloud, Amap, Admin Password, Dev CLI/MCP
   const [cookieCloudEnabled, setCookieCloudEnabled] = React.useState(false)
   const [cookieCloudUrl, setCookieCloudUrl] = React.useState('')
@@ -142,6 +149,9 @@ export function SettingsPage() {
     setAiBaseUrl(settings.ai_base_url || '')
     setAiModel(settings.ai_model || '')
     setAiProxyUrl(settings.ai_proxy_url || '')
+    setImageGenBaseUrl(settings.image_gen_base_url || '')
+    setImageGenModel(settings.image_gen_model || '')
+    setImageGenProxyUrl(settings.image_gen_proxy_url || '')
   }, [settings])
 
   // Save for Tab 1 (Basic & Automation)
@@ -195,6 +205,32 @@ export function SettingsPage() {
       void qc.invalidateQueries({ queryKey: ['ai-cs-config'] })
     },
     onError: (err) => toast.error(errorMessage(err, '清除密钥失败')),
+  })
+
+  const saveImageGenMutation = useMutation({
+    mutationFn: () =>
+      apiClient.patchSettings({
+        image_gen_base_url: imageGenBaseUrl.trim(),
+        image_gen_model: imageGenModel.trim(),
+        image_gen_proxy_url: imageGenProxyUrl.trim(),
+        ...(imageGenApiKey.trim() ? { image_gen_api_key: imageGenApiKey.trim() } : {}),
+      }),
+    onSuccess: () => {
+      setImageGenApiKey('')
+      toast.success('AI 生图接口配置已保存')
+      void qc.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (err) => toast.error(errorMessage(err, '保存 AI 生图接口配置失败')),
+  })
+
+  const clearImageGenKeyMutation = useMutation({
+    mutationFn: () => apiClient.patchSettings({ clear_image_gen_api_key: true }),
+    onSuccess: () => {
+      setImageGenApiKey('')
+      toast.success('已清除已保存的 AI 生图密钥')
+      void qc.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (err) => toast.error(errorMessage(err, '清除 AI 生图密钥失败')),
   })
 
   // Save for Tab 4 (CookieCloud + Amap)
@@ -715,50 +751,200 @@ export function SettingsPage() {
 
       {/* TAB 3: AI 客服与文案 */}
       {activeTab === 'ai' && (
-        <section className="rounded-lg border border-border bg-card min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-5 py-4">
-            <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-foreground">AI 模型接口配置</h2>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                选配功能；未配置时自动发货、关键词回复与保活均正常运作。兼容 DeepSeek、硅基流动、Gemini 与 OpenAI 接口。
-              </p>
+        <div className="space-y-5 min-w-0">
+          <section className="rounded-lg border border-border bg-card min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-5 py-4">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-foreground">AI 模型接口配置</h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  选配功能；未配置时自动发货、关键词回复与保活均正常运作。兼容 DeepSeek、硅基流动、Gemini 与 OpenAI 接口。
+                </p>
+              </div>
+              <StatusBadge
+                tone={settings?.ai_api_key_set ? 'success' : 'neutral'}
+                dot={Boolean(settings?.ai_api_key_set)}
+                label={settings?.ai_api_key_set ? '已配置密钥' : '未配置'}
+              />
             </div>
-            <StatusBadge
-              tone={settings?.ai_api_key_set ? 'success' : 'neutral'}
-              dot={Boolean(settings?.ai_api_key_set)}
-              label={settings?.ai_api_key_set ? '已配置密钥' : '未配置'}
-            />
-          </div>
-          <div className="p-5 min-w-0">
-            <AiConfigPanel
-              idPrefix="settings-ai"
-              baseUrl={aiBaseUrl}
-              onBaseUrlChange={setAiBaseUrl}
-              model={aiModel}
-              onModelChange={setAiModel}
-              apiKey={aiApiKey}
-              onApiKeyChange={setAiApiKey}
-              apiKeySet={Boolean(settings?.ai_api_key_set)}
-              proxyUrl={aiProxyUrl}
-              onProxyUrlChange={setAiProxyUrl}
-              onSave={() => {
-                if (saveAiMutation.isPending || isLocked('settings:save:ai')) return
-                void runLocked('settings:save:ai', () => saveAiMutation.mutateAsync())
-              }}
-              saving={saveAiMutation.isPending || isLocked('settings:save:ai')}
-              saveLabel="保存设置"
-              onClearApiKey={() => {
-                if (clearAiKeyMutation.isPending || isLocked('settings:clear:ai')) return
-                void runLocked('settings:clear:ai', () =>
-                  clearAiKeyMutation.mutateAsync()
-                )
-              }}
-              clearingApiKey={
-                clearAiKeyMutation.isPending || isLocked('settings:clear:ai')
-              }
-            />
-          </div>
-        </section>
+            <div className="p-5 min-w-0">
+              <AiConfigPanel
+                idPrefix="settings-ai"
+                baseUrl={aiBaseUrl}
+                onBaseUrlChange={setAiBaseUrl}
+                model={aiModel}
+                onModelChange={setAiModel}
+                apiKey={aiApiKey}
+                onApiKeyChange={setAiApiKey}
+                apiKeySet={Boolean(settings?.ai_api_key_set)}
+                proxyUrl={aiProxyUrl}
+                onProxyUrlChange={setAiProxyUrl}
+                onSave={() => {
+                  if (saveAiMutation.isPending || isLocked('settings:save:ai')) return
+                  void runLocked('settings:save:ai', () => saveAiMutation.mutateAsync())
+                }}
+                saving={saveAiMutation.isPending || isLocked('settings:save:ai')}
+                saveLabel="保存设置"
+                onClearApiKey={() => {
+                  if (clearAiKeyMutation.isPending || isLocked('settings:clear:ai')) return
+                  void runLocked('settings:clear:ai', () =>
+                    clearAiKeyMutation.mutateAsync()
+                  )
+                }}
+                clearingApiKey={
+                  clearAiKeyMutation.isPending || isLocked('settings:clear:ai')
+                }
+              />
+            </div>
+          </section>
+
+          <section className="rounded-lg border border-border bg-card min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 px-5 py-4">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-foreground">AI 生图接口（选配）</h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  用于数据驱动优化实验按需生成高对比度商品首图；留空时仅使用本地商品模板图与货源图。兼容 OpenAI Images / 硅基流动接口。
+                </p>
+              </div>
+              <StatusBadge
+                tone={
+                  settings?.image_gen_api_key_set && settings?.image_gen_model
+                    ? 'success'
+                    : 'neutral'
+                }
+                dot={Boolean(settings?.image_gen_api_key_set && settings?.image_gen_model)}
+                label={
+                  settings?.image_gen_api_key_set
+                    ? '已配置密钥'
+                    : settings?.image_gen_model
+                      ? '沿用文本 AI 密钥'
+                      : '未配置'
+                }
+              />
+            </div>
+
+            <div className="p-5 space-y-4 min-w-0">
+              <div className="grid gap-4 sm:grid-cols-2 min-w-0">
+                <div className="space-y-1.5 min-w-0">
+                  <Label htmlFor="settings-imggen-url" className="text-xs font-medium">
+                    生图接口地址 (Base URL)
+                  </Label>
+                  <Input
+                    id="settings-imggen-url"
+                    className="h-9 font-mono text-xs"
+                    placeholder="https://api.openai.com/v1 或留空沿用上方接口"
+                    value={imageGenBaseUrl}
+                    onChange={(e) => setImageGenBaseUrl(e.target.value)}
+                  />
+                </div>
+
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="settings-imggen-key" className="text-xs font-medium">
+                      生图 API 密钥 (API Key)
+                    </Label>
+                    {settings?.image_gen_api_key_set && (
+                      <button
+                        type="button"
+                        disabled={
+                          clearImageGenKeyMutation.isPending ||
+                          isLocked('settings:clear:imagegen')
+                        }
+                        onClick={() => {
+                          if (
+                            clearImageGenKeyMutation.isPending ||
+                            isLocked('settings:clear:imagegen')
+                          ) {
+                            return
+                          }
+                          void runLocked('settings:clear:imagegen', () =>
+                            clearImageGenKeyMutation.mutateAsync()
+                          )
+                        }}
+                        className="text-[11px] text-destructive hover:underline cursor-pointer disabled:opacity-50"
+                      >
+                        清除密钥
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Input
+                      id="settings-imggen-key"
+                      type={showImageGenKey ? 'text' : 'password'}
+                      autoComplete="off"
+                      className="h-9 min-w-0 flex-1 font-mono text-xs"
+                      placeholder={
+                        settings?.image_gen_api_key_set
+                          ? '•••••••• 留空保持不变，输入则覆盖'
+                          : '选填，同服务商留空可复用上方密钥'
+                      }
+                      value={imageGenApiKey}
+                      onChange={(e) => setImageGenApiKey(e.target.value)}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="icon"
+                      className="size-9 shrink-0"
+                      aria-label={showImageGenKey ? '隐藏生图密钥' : '显示生图密钥'}
+                      onClick={() => setShowImageGenKey((v) => !v)}
+                    >
+                      {showImageGenKey ? (
+                        <EyeOff className="size-3.5" />
+                      ) : (
+                        <Eye className="size-3.5" />
+                      )}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2 min-w-0">
+                <div className="space-y-1.5 min-w-0">
+                  <Label htmlFor="settings-imggen-model" className="text-xs font-medium">
+                    生图模型 (Model)
+                  </Label>
+                  <Input
+                    id="settings-imggen-model"
+                    className="h-9 font-mono text-xs"
+                    placeholder="例如 dall-e-3 或 black-forest-labs/FLUX.1-schnell"
+                    value={imageGenModel}
+                    onChange={(e) => setImageGenModel(e.target.value)}
+                  />
+                </div>
+
+                <div className="space-y-1.5 min-w-0">
+                  <Label htmlFor="settings-imggen-proxy" className="text-xs font-medium">
+                    生图代理地址 (Proxy URL，选填)
+                  </Label>
+                  <Input
+                    id="settings-imggen-proxy"
+                    className="h-9 font-mono text-xs"
+                    placeholder="留空默认继承上方 AI 代理或直连"
+                    value={imageGenProxyUrl}
+                    onChange={(e) => setImageGenProxyUrl(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end border-t border-border/60 pt-3.5">
+                <ActionLockButton
+                  lockKey="settings:save:imagegen"
+                  size="sm"
+                  className="min-h-9 px-4 text-xs font-medium"
+                  externalLoading={saveImageGenMutation.isPending}
+                  loadingText="正在保存…"
+                  onAction={() =>
+                    runLocked('settings:save:imagegen', () =>
+                      saveImageGenMutation.mutateAsync()
+                    )
+                  }
+                >
+                  保存生图配置
+                </ActionLockButton>
+              </div>
+            </div>
+          </section>
+        </div>
       )}
 
       {/* TAB 4: 安全与系统 */}

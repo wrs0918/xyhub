@@ -110,7 +110,7 @@ func runServer() {
 	notifySvc := notify.NewService(store)
 	riskGuard := xianyu.NewRiskGuard(time.Duration(cfg.MutationMinIntervalSec*float64(time.Second)), func(c context.Context, event, title, md string) {
 		notifySvc.Send(c, event, title, md, false)
-	})
+	}).BindStore(store)
 
 	connMgr := xianyu.NewConnectionManager(store, riskGuard, nil)
 
@@ -219,7 +219,14 @@ func runServer() {
 			}
 		}(accountDBID)
 	}
-	srv.MCPHandler = mcp.NewHandler(cfg, store, srv.FulfillSvc, connMgr, riskGuard)
+	srv.MCPHandler = mcp.NewHandlerWithOptions(cfg, store, &mcp.HandlerOptions{
+		FulfillSvc:   srv.FulfillSvc,
+		ConnMgr:      connMgr,
+		RiskGuard:    riskGuard,
+		Watchdog:     srv.Watchdog,
+		NotifySvc:    notifySvc,
+		SupplierOpts: srv.SupplierOpts,
+	})
 
 	notifySvc.StartWeComBotDaemon(ctx, buildWeComBotHandler(cfg, store, connMgr, riskGuard, srv.FulfillSvc, notifySvc))
 

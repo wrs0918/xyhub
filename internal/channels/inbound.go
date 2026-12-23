@@ -445,6 +445,20 @@ func loadChannelConfig(ctx context.Context, store *db.Store, code, fallbackKind 
 		v := feeCap.Float64
 		cfg.FeeCapCNY = &v
 	}
+	if cfg.Secret != "" {
+		plainSecret, openErr := store.OpenSecret(cfg.Secret)
+		if openErr != nil {
+			return nil, fmt.Errorf("decrypt channel %q secret: %w", cfg.Code, openErr)
+		}
+		cfg.Secret = plainSecret
+	}
+	if cfg.APIKey != "" {
+		plainKey, openErr := store.OpenSecret(cfg.APIKey)
+		if openErr != nil {
+			return nil, fmt.Errorf("decrypt channel %q api_key: %w", cfg.Code, openErr)
+		}
+		cfg.APIKey = plainKey
+	}
 	return &cfg, nil
 }
 

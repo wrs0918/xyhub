@@ -111,6 +111,7 @@ func (s *Server) handleItemsSummary(w http.ResponseWriter, r *http.Request) {
 		"sold":           0,
 		"draft":          0,
 		"deleted":        0,
+		"archived":       0,
 		"unbound_online": 0,
 		"unbound_all":    0,
 	}
@@ -123,6 +124,10 @@ func (s *Server) handleItemsSummary(w http.ResponseWriter, r *http.Request) {
 		}
 		if status == "deleted" {
 			summary["deleted"] += cnt
+			continue
+		}
+		if status == "archived" {
+			summary["archived"] += cnt
 			continue
 		}
 		summary["all"] += cnt
@@ -165,11 +170,13 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 	}
 	if status == "deleted" {
 		conds = append(conds, "pi.status = 'deleted'")
+	} else if status == "archived" {
+		conds = append(conds, "pi.status = 'archived'")
 	} else if status != "" && status != "all" {
 		conds = append(conds, "pi.status = ?")
 		args = append(args, status)
 	} else {
-		conds = append(conds, "pi.status != 'deleted'")
+		conds = append(conds, "pi.status NOT IN ('deleted', 'archived')")
 	}
 	if kw != "" {
 		like := "%" + kw + "%"

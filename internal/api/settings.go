@@ -26,31 +26,39 @@ var defaultNotifyEvents = []string{
 }
 
 type effectiveSettings struct {
-	AutomationEnabled      bool     `json:"automation_enabled"`
-	GrowthAutopilotEnabled bool     `json:"growth_autopilot_enabled"`
-	AutolistEnabled        bool     `json:"autolist_enabled"`
-	AutolistDailyCap       int      `json:"autolist_daily_cap"`
-	AutolistOnlineCap      int      `json:"autolist_online_cap"`
-	AutolistMinProfitCNY   float64  `json:"autolist_min_profit_cny"`
-	AutolistMinMarginPct   float64  `json:"autolist_min_margin_pct"`
-	AutolistProbeAfterMin  int      `json:"autolist_probe_after_min"`
-	RulesAutocleanEnabled  bool     `json:"rules_autoclean_enabled"`
-	RulesAutogenEnabled    bool     `json:"rules_autogen_enabled"`
-	RulesAutogenBatchCap   int      `json:"rules_autogen_batch_cap"`
-	RulesAutogenTotalCap   int      `json:"rules_autogen_total_cap"`
-	MessageJitterEnabled   bool     `json:"message_jitter_enabled"`
-	FXRateUSDCNY         float64  `json:"fx_rate_usd_cny"`
-	WatchdogIntervalSec  int      `json:"watchdog_interval_sec"`
-	APIToken             string   `json:"api_token"`
-	APITokenSet          bool     `json:"api_token_set"`
-	APITokenMasked       bool     `json:"api_token_masked"`
-	MCPEndpoint          string   `json:"mcp_endpoint"`
-	AIBaseURL            string   `json:"ai_base_url"`
-	AIAPIKey             string   `json:"-"`
-	AIAPIKeySet          bool     `json:"ai_api_key_set"`
-	AIModel              string   `json:"ai_model"`
-	AIProxyURL           string   `json:"ai_proxy_url"`
-	AmapKey              string   `json:"-"`
+	AutomationEnabled       bool     `json:"automation_enabled"`
+	GrowthAutopilotEnabled  bool     `json:"growth_autopilot_enabled"`
+	AutoZombieRelistEnabled bool     `json:"auto_zombie_relist_enabled"`
+	PolishHeatmapEnabled    bool     `json:"polish_heatmap_enabled"`
+	GrowthDailyEditCap      int      `json:"growth_daily_edit_cap"`
+	AutolistEnabled         bool     `json:"autolist_enabled"`
+	AutolistDailyCap        int      `json:"autolist_daily_cap"`
+	AutolistOnlineCap       int      `json:"autolist_online_cap"`
+	AutolistMinProfitCNY    float64  `json:"autolist_min_profit_cny"`
+	AutolistMinMarginPct    float64  `json:"autolist_min_margin_pct"`
+	AutolistProbeAfterMin   int      `json:"autolist_probe_after_min"`
+	RulesAutocleanEnabled   bool     `json:"rules_autoclean_enabled"`
+	RulesAutogenEnabled     bool     `json:"rules_autogen_enabled"`
+	RulesAutogenBatchCap    int      `json:"rules_autogen_batch_cap"`
+	RulesAutogenTotalCap    int      `json:"rules_autogen_total_cap"`
+	MessageJitterEnabled    bool     `json:"message_jitter_enabled"`
+	FXRateUSDCNY            float64  `json:"fx_rate_usd_cny"`
+	WatchdogIntervalSec     int      `json:"watchdog_interval_sec"`
+	APIToken                string   `json:"api_token"`
+	APITokenSet             bool     `json:"api_token_set"`
+	APITokenMasked          bool     `json:"api_token_masked"`
+	MCPEndpoint             string   `json:"mcp_endpoint"`
+	AIBaseURL               string   `json:"ai_base_url"`
+	AIAPIKey                string   `json:"-"`
+	AIAPIKeySet             bool     `json:"ai_api_key_set"`
+	AIModel                 string   `json:"ai_model"`
+	AIProxyURL              string   `json:"ai_proxy_url"`
+	ImageGenBaseURL         string   `json:"image_gen_base_url"`
+	ImageGenAPIKey          string   `json:"-"`
+	ImageGenAPIKeySet       bool     `json:"image_gen_api_key_set"`
+	ImageGenModel           string   `json:"image_gen_model"`
+	ImageGenProxyURL        string   `json:"image_gen_proxy_url"`
+	AmapKey                 string   `json:"-"`
 	AmapKeySet           bool     `json:"amap_key_set"`
 	NotifyWeComBotID     string   `json:"notify_wecom_bot_id"`
 	NotifyWeComSecret    string   `json:"-"`
@@ -102,6 +110,10 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	aiAPIKey := getOr("ai_api_key", s.Cfg.AIAPIKey)
 	aiModel := getOr("ai_model", s.Cfg.AIModel)
 	aiProxyURL := getOr("ai_proxy_url", s.Cfg.AIProxyURL)
+	imageGenBaseURL := strings.TrimSpace(getOr("image_gen_base_url", ""))
+	imageGenAPIKey := strings.TrimSpace(getOr("image_gen_api_key", ""))
+	imageGenModel := strings.TrimSpace(getOr("image_gen_model", ""))
+	imageGenProxyURL := strings.TrimSpace(getOr("image_gen_proxy_url", ""))
 	amapKey := getOr("amap_key", s.Cfg.AmapKey)
 	botID := getOr("notify_wecom_bot_id", s.Cfg.NotifyWeComBotID)
 	botSecret := getOr("notify_wecom_secret", s.Cfg.NotifyWeComSecret)
@@ -126,6 +138,30 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	if raw, found, _ := s.Store.GetSetting(ctx, "polish_daily_cap", ""); found {
 		if n, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && n >= 1 && n <= 100 {
 			polishDailyCap = n
+		}
+	}
+	autoZombieRelistEnabled := true
+	if raw, found, _ := s.Store.GetSetting(ctx, "auto_zombie_relist_enabled", ""); found {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "false", "no", "off":
+			autoZombieRelistEnabled = false
+		case "1", "true", "yes", "on":
+			autoZombieRelistEnabled = true
+		}
+	}
+	polishHeatmapEnabled := true
+	if raw, found, _ := s.Store.GetSetting(ctx, "polish_heatmap_enabled", ""); found {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "false", "no", "off":
+			polishHeatmapEnabled = false
+		case "1", "true", "yes", "on":
+			polishHeatmapEnabled = true
+		}
+	}
+	growthDailyEditCap := 3
+	if raw, found, _ := s.Store.GetSetting(ctx, "growth_daily_edit_cap", ""); found {
+		if n, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && n >= 1 && n <= 20 {
+			growthDailyEditCap = n
 		}
 	}
 	publicBaseURL := strings.TrimRight(strings.TrimSpace(getOr("public_base_url", "")), "/")
@@ -215,30 +251,38 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	}
 
 	return &effectiveSettings{
-		AutomationEnabled:      autoEnabled,
-		GrowthAutopilotEnabled: growthEnabled,
-		AutolistEnabled:        autolistCfg.Enabled,
-		AutolistDailyCap:       autolistCfg.DailyCap,
-		AutolistOnlineCap:      autolistCfg.OnlineCap,
-		AutolistMinProfitCNY:   autolistCfg.MinProfitCNY,
-		AutolistMinMarginPct:   autolistCfg.MinMarginPct,
-		AutolistProbeAfterMin:  autolistCfg.ProbeAfterMin,
-		RulesAutocleanEnabled:  autolistCfg.RulesAutocleanEnabled,
-		RulesAutogenEnabled:    autolistCfg.RulesAutogenEnabled,
-		RulesAutogenBatchCap:   autolistCfg.RulesAutogenBatchCap,
-		RulesAutogenTotalCap:   autolistCfg.RulesAutogenTotalCap,
-		MessageJitterEnabled:   messageJitterEnabled,
-		FXRateUSDCNY:           fxRate,
-		WatchdogIntervalSec:    watchdogIntervalSec,
-		APIToken:               apiToken,
-		APITokenSet:            strings.TrimSpace(apiToken) != "",
-		MCPEndpoint:            "/mcp",
-		AIBaseURL:              aiBaseURL,
-		AIAPIKey:               aiAPIKey,
-		AIAPIKeySet:            strings.TrimSpace(aiAPIKey) != "",
-		AIModel:                aiModel,
-		AIProxyURL:             aiProxyURL,
-		AmapKey:                amapKey,
+		AutomationEnabled:       autoEnabled,
+		GrowthAutopilotEnabled:  growthEnabled,
+		AutoZombieRelistEnabled: autoZombieRelistEnabled,
+		PolishHeatmapEnabled:    polishHeatmapEnabled,
+		GrowthDailyEditCap:      growthDailyEditCap,
+		AutolistEnabled:         autolistCfg.Enabled,
+		AutolistDailyCap:        autolistCfg.DailyCap,
+		AutolistOnlineCap:       autolistCfg.OnlineCap,
+		AutolistMinProfitCNY:    autolistCfg.MinProfitCNY,
+		AutolistMinMarginPct:    autolistCfg.MinMarginPct,
+		AutolistProbeAfterMin:   autolistCfg.ProbeAfterMin,
+		RulesAutocleanEnabled:   autolistCfg.RulesAutocleanEnabled,
+		RulesAutogenEnabled:     autolistCfg.RulesAutogenEnabled,
+		RulesAutogenBatchCap:    autolistCfg.RulesAutogenBatchCap,
+		RulesAutogenTotalCap:    autolistCfg.RulesAutogenTotalCap,
+		MessageJitterEnabled:    messageJitterEnabled,
+		FXRateUSDCNY:            fxRate,
+		WatchdogIntervalSec:     watchdogIntervalSec,
+		APIToken:                apiToken,
+		APITokenSet:             strings.TrimSpace(apiToken) != "",
+		MCPEndpoint:             "/mcp",
+		AIBaseURL:               aiBaseURL,
+		AIAPIKey:                aiAPIKey,
+		AIAPIKeySet:             strings.TrimSpace(aiAPIKey) != "",
+		AIModel:                 aiModel,
+		AIProxyURL:              aiProxyURL,
+		ImageGenBaseURL:         imageGenBaseURL,
+		ImageGenAPIKey:          imageGenAPIKey,
+		ImageGenAPIKeySet:       strings.TrimSpace(imageGenAPIKey) != "",
+		ImageGenModel:           imageGenModel,
+		ImageGenProxyURL:        imageGenProxyURL,
+		AmapKey:                 amapKey,
 		AmapKeySet:             strings.TrimSpace(amapKey) != "",
 		NotifyWeComBotID:       botID,
 		NotifyWeComSecret:      botSecret,
@@ -376,6 +420,7 @@ func (e *effectiveSettings) redactedForAPI(revealAPIToken bool) *effectiveSettin
 	}
 	cp.NotifyWebhookURL = redactURLSecrets(cp.NotifyWebhookURL)
 	cp.AIProxyURL = redactURLSecrets(cp.AIProxyURL)
+	cp.ImageGenProxyURL = redactURLSecrets(cp.ImageGenProxyURL)
 	return &cp
 }
 
@@ -390,28 +435,36 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		AutomationEnabled      *bool     `json:"automation_enabled"`
-		GrowthAutopilotEnabled *bool     `json:"growth_autopilot_enabled"`
-		AutolistEnabled        *bool     `json:"autolist_enabled"`
-		AutolistDailyCap       *int      `json:"autolist_daily_cap"`
-		AutolistOnlineCap      *int      `json:"autolist_online_cap"`
-		AutolistMinProfitCNY   *float64  `json:"autolist_min_profit_cny"`
-		AutolistMinMarginPct   *float64  `json:"autolist_min_margin_pct"`
-		AutolistProbeAfterMin  *int      `json:"autolist_probe_after_min"`
-		RulesAutocleanEnabled  *bool     `json:"rules_autoclean_enabled"`
-		RulesAutogenEnabled    *bool     `json:"rules_autogen_enabled"`
-		RulesAutogenBatchCap   *int      `json:"rules_autogen_batch_cap"`
-		RulesAutogenTotalCap   *int      `json:"rules_autogen_total_cap"`
-		MessageJitterEnabled   *bool     `json:"message_jitter_enabled"`
-		FXRateUSDCNY         *float64  `json:"fx_rate_usd_cny"`
-		WatchdogIntervalSec  *int      `json:"watchdog_interval_sec"`
-		RegenerateAPIToken   bool      `json:"regenerate_api_token"`
-		AIBaseURL            *string   `json:"ai_base_url"`
-		AIAPIKey             *string   `json:"ai_api_key"`
-		ClearAIAPIKey        bool      `json:"clear_ai_api_key"`
-		AIModel              *string   `json:"ai_model"`
-		AIProxyURL           *string   `json:"ai_proxy_url"`
-		AmapKey              *string   `json:"amap_key"`
+		AutomationEnabled       *bool     `json:"automation_enabled"`
+		GrowthAutopilotEnabled  *bool     `json:"growth_autopilot_enabled"`
+		AutoZombieRelistEnabled *bool     `json:"auto_zombie_relist_enabled"`
+		PolishHeatmapEnabled    *bool     `json:"polish_heatmap_enabled"`
+		GrowthDailyEditCap      *int      `json:"growth_daily_edit_cap"`
+		AutolistEnabled         *bool     `json:"autolist_enabled"`
+		AutolistDailyCap        *int      `json:"autolist_daily_cap"`
+		AutolistOnlineCap       *int      `json:"autolist_online_cap"`
+		AutolistMinProfitCNY    *float64  `json:"autolist_min_profit_cny"`
+		AutolistMinMarginPct    *float64  `json:"autolist_min_margin_pct"`
+		AutolistProbeAfterMin   *int      `json:"autolist_probe_after_min"`
+		RulesAutocleanEnabled   *bool     `json:"rules_autoclean_enabled"`
+		RulesAutogenEnabled     *bool     `json:"rules_autogen_enabled"`
+		RulesAutogenBatchCap    *int      `json:"rules_autogen_batch_cap"`
+		RulesAutogenTotalCap    *int      `json:"rules_autogen_total_cap"`
+		MessageJitterEnabled    *bool     `json:"message_jitter_enabled"`
+		FXRateUSDCNY            *float64  `json:"fx_rate_usd_cny"`
+		WatchdogIntervalSec     *int      `json:"watchdog_interval_sec"`
+		RegenerateAPIToken      bool      `json:"regenerate_api_token"`
+		AIBaseURL               *string   `json:"ai_base_url"`
+		AIAPIKey                *string   `json:"ai_api_key"`
+		ClearAIAPIKey           bool      `json:"clear_ai_api_key"`
+		AIModel                 *string   `json:"ai_model"`
+		AIProxyURL              *string   `json:"ai_proxy_url"`
+		ImageGenBaseURL         *string   `json:"image_gen_base_url"`
+		ImageGenAPIKey          *string   `json:"image_gen_api_key"`
+		ClearImageGenAPIKey     bool      `json:"clear_image_gen_api_key"`
+		ImageGenModel           *string   `json:"image_gen_model"`
+		ImageGenProxyURL        *string   `json:"image_gen_proxy_url"`
+		AmapKey                 *string   `json:"amap_key"`
 		NotifyWeComBotID     *string   `json:"notify_wecom_bot_id"`
 		NotifyWeComSecret    *string   `json:"notify_wecom_secret"`
 		NotifyWeComChatIDs   *[]string `json:"notify_wecom_chat_ids"`
@@ -462,6 +515,27 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			val = "true"
 		}
 		_ = s.Store.SetSetting(ctx, "growth_autopilot_enabled", val)
+	}
+	if body.AutoZombieRelistEnabled != nil {
+		val := "false"
+		if *body.AutoZombieRelistEnabled {
+			val = "true"
+		}
+		_ = s.Store.SetSetting(ctx, "auto_zombie_relist_enabled", val)
+	}
+	if body.PolishHeatmapEnabled != nil {
+		val := "false"
+		if *body.PolishHeatmapEnabled {
+			val = "true"
+		}
+		_ = s.Store.SetSetting(ctx, "polish_heatmap_enabled", val)
+	}
+	if body.GrowthDailyEditCap != nil {
+		if *body.GrowthDailyEditCap < 1 || *body.GrowthDailyEditCap > 20 {
+			writeError(w, http.StatusBadRequest, "growth_daily_edit_cap 必须在 1~20 之间")
+			return
+		}
+		_ = s.Store.SetSetting(ctx, "growth_daily_edit_cap", strconv.Itoa(*body.GrowthDailyEditCap))
 	}
 	if body.AutolistEnabled != nil {
 		val := "false"
@@ -619,6 +693,20 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.AIProxyURL != nil && !isRedactedPlaceholder(*body.AIProxyURL) {
 		_ = s.Store.SetSetting(ctx, "ai_proxy_url", strings.TrimSpace(*body.AIProxyURL))
+	}
+	if body.ImageGenBaseURL != nil {
+		_ = s.Store.SetSetting(ctx, "image_gen_base_url", strings.TrimSpace(*body.ImageGenBaseURL))
+	}
+	if body.ClearImageGenAPIKey {
+		_ = s.Store.SetSetting(ctx, "image_gen_api_key", "")
+	} else if body.ImageGenAPIKey != nil && strings.TrimSpace(*body.ImageGenAPIKey) != "" && !isRedactedPlaceholder(*body.ImageGenAPIKey) {
+		_ = s.Store.SetSetting(ctx, "image_gen_api_key", strings.TrimSpace(*body.ImageGenAPIKey))
+	}
+	if body.ImageGenModel != nil {
+		_ = s.Store.SetSetting(ctx, "image_gen_model", strings.TrimSpace(*body.ImageGenModel))
+	}
+	if body.ImageGenProxyURL != nil && !isRedactedPlaceholder(*body.ImageGenProxyURL) {
+		_ = s.Store.SetSetting(ctx, "image_gen_proxy_url", strings.TrimSpace(*body.ImageGenProxyURL))
 	}
 	if body.AmapKey != nil && !isRedactedPlaceholder(*body.AmapKey) {
 		_ = s.Store.SetSetting(ctx, "amap_key", strings.TrimSpace(*body.AmapKey))

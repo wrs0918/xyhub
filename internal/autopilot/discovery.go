@@ -255,7 +255,8 @@ func DiscoverOpportunities(ctx context.Context, store *db.Store, opts DiscoveryO
 				peerSuggest  float64
 			)
 			searchKW := buildPeerSearchKeyword(title)
-			if market != nil && !riskHalted && !catBlacklisted && !skuBlacklisted && inStock && searchKW != "" {
+			skipForDelivery := up.RequiresEmail || (up.AutoDelivery != nil && !*up.AutoDelivery) || isUpstreamTestSKU(title)
+			if market != nil && !riskHalted && !catBlacklisted && !skuBlacklisted && inStock && !skipForDelivery && searchKW != "" {
 				peers, ref, sErr := market.Search(ctx, searchKW)
 				if sErr != nil {
 					if IsRiskError(sErr.Error()) {
@@ -305,6 +306,8 @@ func DiscoverOpportunities(ctx context.Context, store *db.Store, opts DiscoveryO
 				PeerMedianPriceCNY:  peerMedian,
 				PeerSuggestedCNY:    peerSuggest,
 				PeerWantSum:         peerWantSum,
+				RequiresEmail:       up.RequiresEmail,
+				AutoDelivery:        up.AutoDelivery,
 				RefundStats:         sr,
 				Compliance:          &scanRes,
 				CategoryBlacklisted: catBlacklisted,

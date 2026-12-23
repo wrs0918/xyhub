@@ -189,6 +189,8 @@ type ScorecardInput struct {
 	PeerMedianPriceCNY  float64
 	PeerSuggestedCNY    float64
 	PeerWantSum         int
+	RequiresEmail       bool
+	AutoDelivery        *bool
 	RefundStats         RefundStats
 	Compliance          *compliance.ScanResult
 	CategoryBlacklisted bool
@@ -234,6 +236,15 @@ type ScorecardOutput struct {
 	ComplianceStatus  string // pass | warn | block
 	Score             float64
 	Breakdown         ScoreBreakdown
+}
+
+func isUpstreamTestSKU(title string) bool {
+	norm := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(title)), " "))
+	switch norm {
+	case "api test", "test", "test product", "test item", "sandbox test":
+		return true
+	}
+	return false
 }
 
 // ScoreCandidate evaluates a single upstream SKU against all hard admission gates
@@ -395,6 +406,15 @@ func ScoreCandidate(in ScorecardInput) ScorecardOutput {
 	}
 	if in.CostCNY <= 0 {
 		return reject(StatusRejected, "invalid_cost", "上游成本缺失或无效")
+	}
+	if isUpstreamTestSKU(in.Title) {
+		return reject(StatusRejected, "test_sku", "上游接口测试专用条目，已自动排除")
+	}
+	if in.RequiresEmail {
+		return reject(StatusRejected, "requires_email", "该商品需买家邮箱激活，暂不支持全自动秒发")
+	}
+	if in.AutoDelivery != nil && !*in.AutoDelivery {
+		return reject(StatusRejected, "manual_delivery", "该商品为人工或异步交付，暂不支持全自动秒发")
 	}
 	if !scan.Passed || compStatus == compliance.VerdictBlock {
 		detail := "命中违禁红线或引流词"

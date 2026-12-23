@@ -31,6 +31,7 @@ type alertState struct {
 // (0m, 20m, 60m, 4h) until Reset is called upon recovery.
 type AlertGuard struct {
 	mu        sync.Mutex
+	store     *db.Store
 	states    map[string]*alertState
 	intervals []time.Duration
 	nowFn     func() time.Time
@@ -45,6 +46,87 @@ func NewAlertGuard() *AlertGuard {
 	}
 }
 
+// NewAlertGuardWithStore constructs an AlertGuard backed by SQLite persistence (`alert_guard_states`).
+func NewAlertGuardWithStore(store *db.Store) *AlertGuard {
+	return NewAlertGuard().BindStore(store)
+}
+
+// BindStore attaches a *db.Store for persistent alert cooldown state and loads existing
+// entries from `alert_guard_states`. Passing nil keeps in-memory-only behavior.
+func (g *AlertGuard) BindStore(store *db.Store) *AlertGuard {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	g.store = store
+	g.mu.Unlock()
+
+	if store == nil || store.DB == nil {
+		return g
+	}
+	reader := store.Reader()
+	if reader == nil {
+		reader = store.DB
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	rows, err := reader.QueryContext(ctx, `SELECT guard_key, count, last_sent_at FROM alert_guard_states`)
+	if err != nil {
+		slog.Warn("load alert_guard_states failed", "err", err)
+		return g
+	}
+	defer rows.Close()
+
+	type loadedRow struct {
+		key        string
+		count      int
+		lastSentAt time.Time
+	}
+	var loaded []loadedRow
+	for rows.Next() {
+		var (
+			key         string
+			count       int
+			lastSentStr string
+		)
+		if scanErr := rows.Scan(&key, &count, &lastSentStr); scanErr != nil {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key == "" || count <= 0 {
+			continue
+		}
+		ts, parseErr := db.ParseUTCTime(lastSentStr)
+		if parseErr != nil {
+			continue
+		}
+		loaded = append(loaded, loadedRow{
+			key:        key,
+			count:      count,
+			lastSentAt: ts,
+		})
+	}
+	if rErr := rows.Err(); rErr != nil {
+		slog.Warn("iterate alert_guard_states failed", "err", rErr)
+	}
+
+	if len(loaded) > 0 {
+		g.mu.Lock()
+		for _, item := range loaded {
+			if cur, exists := g.states[item.key]; !exists || item.lastSentAt.After(cur.lastSentAt) {
+				g.states[item.key] = &alertState{
+					count:      item.count,
+					lastSentAt: item.lastSentAt,
+				}
+			}
+		}
+		g.mu.Unlock()
+	}
+	return g
+}
+
 // ShouldSend returns true if an alert for key should be dispatched now, updating internal
 // escalation state. Returns false if still within the current cooldown window.
 func (g *AlertGuard) ShouldSend(key string) bool {
@@ -57,32 +139,52 @@ func (g *AlertGuard) ShouldSend(key string) bool {
 	}
 
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
 	now := g.nowFn()
 	st, exists := g.states[k]
+	var count int
+	var lastSent time.Time
 	if !exists {
+		count = 1
+		lastSent = now
 		g.states[k] = &alertState{
-			count:      1,
-			lastSentAt: now,
+			count:      count,
+			lastSentAt: lastSent,
 		}
-		return true
+	} else {
+		idx := st.count
+		if idx >= len(g.intervals) {
+			idx = len(g.intervals) - 1
+		}
+		if idx < 0 {
+			idx = 0
+		}
+		cooldown := g.intervals[idx]
+		if now.Sub(st.lastSentAt) < cooldown {
+			g.mu.Unlock()
+			return false
+		}
+		st.count++
+		st.lastSentAt = now
+		count = st.count
+		lastSent = st.lastSentAt
 	}
+	store := g.store
+	g.mu.Unlock()
 
-	idx := st.count
-	if idx >= len(g.intervals) {
-		idx = len(g.intervals) - 1
+	if store != nil && store.DB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := store.DB.ExecContext(ctx, `
+			INSERT INTO alert_guard_states (guard_key, count, last_sent_at, updated_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(guard_key) DO UPDATE SET
+				count = excluded.count,
+				last_sent_at = excluded.last_sent_at,
+				updated_at = excluded.updated_at
+		`, k, count, db.FormatUTCTime(lastSent), db.FormatUTCTime(db.NowUTC())); err != nil {
+			slog.Warn("persist alert_guard_states failed", "guard_key", k, "err", err)
+		}
 	}
-	if idx < 0 {
-		idx = 0
-	}
-	cooldown := g.intervals[idx]
-	if now.Sub(st.lastSentAt) < cooldown {
-		return false
-	}
-
-	st.count++
-	st.lastSentAt = now
 	return true
 }
 
@@ -96,17 +198,34 @@ func (g *AlertGuard) Reset(key string) {
 		k = "default"
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	delete(g.states, k)
+	store := g.store
+	g.mu.Unlock()
+
+	if store != nil && store.DB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := store.DB.ExecContext(ctx, `DELETE FROM alert_guard_states WHERE guard_key = ?`, k); err != nil {
+			slog.Warn("delete alert_guard_states failed", "guard_key", k, "err", err)
+		}
+	}
 }
 
 func (s *Service) alertGuard() *AlertGuard {
 	s.guardMu.Lock()
 	defer s.guardMu.Unlock()
 	if s.guard == nil {
-		s.guard = NewAlertGuard()
+		s.guard = NewAlertGuardWithStore(s.Store)
 	}
 	return s.guard
+}
+
+// AlertGuard returns the Service's persistent AlertGuard instance.
+func (s *Service) AlertGuard() *AlertGuard {
+	if s == nil {
+		return nil
+	}
+	return s.alertGuard()
 }
 
 func extractAccountKeyFromMarkdown(markdown string) string {

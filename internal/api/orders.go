@@ -1450,16 +1450,17 @@ func (s *Server) handleRefreshOrder(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	var (
-		accountID int64
-		orderNo   string
-		source    string
-		channel   string
-		isHistInt int
+		accountID  int64
+		orderNo    string
+		source     string
+		channel    string
+		isHistInt  int
+		prevStatus string
 	)
 	qErr := s.Store.Reader().QueryRowContext(ctx, `
-		SELECT account_id, order_no, COALESCE(source, 'poll'), COALESCE(NULLIF(channel, ''), 'xianyu'), COALESCE(is_history, 0)
+		SELECT account_id, order_no, COALESCE(source, 'poll'), COALESCE(NULLIF(channel, ''), 'xianyu'), COALESCE(is_history, 0), COALESCE(status, '')
 		FROM orders WHERE id = ?
-	`, id).Scan(&accountID, &orderNo, &source, &channel, &isHistInt)
+	`, id).Scan(&accountID, &orderNo, &source, &channel, &isHistInt, &prevStatus)
 	if errors.Is(qErr, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "订单不存在")
 		return
@@ -1479,11 +1480,22 @@ func (s *Server) handleRefreshOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	det := xianyu.FetchOrderDetail(ctx, cookie, orderNo, &xianyu.MTOPOptions{
-		OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accountID),
-		RiskGuard:      s.RiskGuard,
-		AccountDBID:    accountID,
-	})
+	var mtopOpts *xianyu.MTOPOptions
+	if s.ConnMgr != nil && s.ConnMgr.MTOPOpts != nil {
+		cp := *s.ConnMgr.MTOPOpts
+		cp.OnCookieUpdate = xianyu.MakeCookieUpdater(s.Store, accountID)
+		cp.RiskGuard = s.RiskGuard
+		cp.AccountDBID = accountID
+		mtopOpts = &cp
+	} else {
+		mtopOpts = &xianyu.MTOPOptions{
+			OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accountID),
+			RiskGuard:      s.RiskGuard,
+			AccountDBID:    accountID,
+		}
+	}
+
+	det := xianyu.FetchOrderDetail(ctx, cookie, orderNo, mtopOpts)
 	if det == nil || !det.Success {
 		msg := "从闲鱼查询订单详情失败"
 		if det != nil && strings.TrimSpace(det.Message) != "" {
@@ -1501,6 +1513,23 @@ func (s *Server) handleRefreshOrder(w http.ResponseWriter, r *http.Request) {
 	status := ""
 	if ord != nil {
 		status = ord.Status
+		if !ord.IsHistory && strings.EqualFold(ord.Status, "refunding") && !strings.EqualFold(prevStatus, "refunding") {
+			var refundNotifyFn func(context.Context, string, string, string) error
+			if s.NotifySvc != nil {
+				refundNotifyFn = func(nCtx context.Context, event, title, markdown string) error {
+					c, cancel := context.WithTimeout(context.WithoutCancel(nCtx), 15*time.Second)
+					defer cancel()
+					ok, detail := s.NotifySvc.Send(c, event, title, markdown, false)
+					if !ok && !strings.Contains(detail, "未配置") && !strings.Contains(detail, "未勾选推送") && !strings.Contains(detail, "未启用") && !strings.Contains(detail, "冷却期") {
+						return fmt.Errorf("通知推送失败: %s", detail)
+					}
+					return nil
+				}
+			}
+			if _, pErr := fulfillment.PushRefundingEvidencePack(ctx, s.Store, refundNotifyFn, ord.ID, actorFromRequest(r)); pErr != nil {
+				slog.Warn("push refunding evidence pack on order refresh failed", "order_id", ord.ID, "order_no", ord.OrderNo, "err", pErr)
+			}
+		}
 	}
 	s.EmitEvent("order.updated", map[string]any{
 		"order_id": id,

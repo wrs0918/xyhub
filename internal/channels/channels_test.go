@@ -19,6 +19,7 @@ import (
 
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/fulfillment"
+	"github.com/wrs0918/xyhub/internal/secretbox"
 )
 
 func setupChannelTestEnv(t *testing.T) (*db.Store, *fulfillment.Service, int64) {
@@ -378,5 +379,111 @@ func TestSellAuthAnyToIDString_Preserves19DigitID(t *testing.T) {
 	}
 	if got := anyToIDString(p.ProductID); got != "9007199254740993" {
 		t.Fatalf("product_id precision lost: got %q", got)
+	}
+}
+
+func TestChannelWebhooks_WithEncryptedSecretsAtRest(t *testing.T) {
+	ctx := context.Background()
+	store, fulfillSvc, _ := setupChannelTestEnv(t)
+	defer store.Close()
+
+	const secretKey = "channels-at-rest-test-key-0123456"
+	if _, err := store.ConfigureSecrets(ctx, secretKey, true); err != nil {
+		t.Fatalf("ConfigureSecrets: %v", err)
+	}
+
+	nowStr := db.FormatUTCTime(time.Now().UTC())
+	saSecret := "enc-sellauth-secret"
+	inSecret := "enc-inbound-secret"
+	inKey := "enc-inbound-apikey"
+	dgKey := "enc-digiseller-apikey"
+
+	sealedSASec, _ := store.SealSecret(saSecret)
+	sealedInSec, _ := store.SealSecret(inSecret)
+	sealedInKey, _ := store.SealSecret(inKey)
+	sealedDGKey, _ := store.SealSecret(dgKey)
+
+	for name, ct := range map[string]string{
+		"saSecret": sealedSASec,
+		"inSecret": sealedInSec,
+		"inKey":    sealedInKey,
+		"dgKey":    sealedDGKey,
+	} {
+		if !secretbox.IsEncrypted(ct) {
+			t.Fatalf("%s was not encrypted: %q", name, ct)
+		}
+	}
+
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO channel_configs (code, name, kind, enabled, secret, config_json, created_at, updated_at)
+		VALUES ('sellauth', 'SellAuth Enc', 'sellauth', 1, ?, '{"product_map":{"var-99":"SKU-PRO"},"fx":7.0}', ?, ?)
+	`, sealedSASec, nowStr, nowStr); err != nil {
+		t.Fatalf("insert sellauth: %v", err)
+	}
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO channel_configs (code, name, kind, enabled, secret, api_key, config_json, created_at, updated_at)
+		VALUES ('acgfaka', 'Faka Enc', 'inbound', 1, ?, ?, '{}', ?, ?)
+	`, sealedInSec, sealedInKey, nowStr, nowStr); err != nil {
+		t.Fatalf("insert inbound: %v", err)
+	}
+
+	fixedTime := time.Unix(1700000000, 0).UTC()
+	expectedSum := sha256.Sum256([]byte(dgKey + "1700000000"))
+	expectedSign := hex.EncodeToString(expectedSum[:])
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/apilogin":
+			var req struct {
+				SellerID  int64  `json:"seller_id"`
+				Timestamp int64  `json:"timestamp"`
+				Sign      string `json:"sign"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.SellerID != 4242 || req.Sign != expectedSign {
+				_, _ = w.Write([]byte(`{"retval":1,"desc":"bad sign"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"retval":0,"token":"digi-tok-enc"}`))
+		case r.Method == "GET" && r.URL.Path == "/purchases/unique-code/UCODEENC":
+			_, _ = w.Write([]byte(`{"retval":0,"inv":99901,"id_goods":9001,"amount":12.0,"type_curr":"USD","email":"gg@example.com","cnt_goods":1}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO channel_configs (code, name, kind, enabled, api_key, config_json, created_at, updated_at)
+		VALUES ('ggsel', 'GGSel Enc', 'digiseller', 1, ?, '{"seller_id":4242,"product_map":{"9001":"SKU-PRO"},"fx":7.0}', ?, ?)
+	`, sealedDGKey, nowStr, nowStr); err != nil {
+		t.Fatalf("insert digiseller: %v", err)
+	}
+
+	// 1. SellAuth authenticates using decrypted secret
+	saBody := []byte(`{"invoice_id":"INV-ENC-1","variant_id":"var-99","email":"b@test.com","price":10,"currency":"USD"}`)
+	saRes, err := HandleSellAuthWebhook(ctx, store, fulfillSvc, "sellauth", http.Header{"X-Sellauth-Signature": []string{signHMAC(saBody, saSecret)}}, saBody)
+	if err != nil || !saRes.OK {
+		t.Fatalf("SellAuth with encrypted secret failed: %+v, err=%v", saRes, err)
+	}
+
+	// 2. Inbound authenticates with encrypted api_key Bearer token and HMAC secret
+	inBody := []byte(`{"order_no":"FK-ENC-1","sku":"SKU-PRO","amount_cny":68,"email":"u@test.com"}`)
+	inRes, err := HandleInboundWebhook(ctx, store, fulfillSvc, "acgfaka", http.Header{"Authorization": []string{"Bearer " + inKey}}, inBody)
+	if err != nil || !inRes.OK {
+		t.Fatalf("Inbound with encrypted api_key failed: %+v, err=%v", inRes, err)
+	}
+
+	// 3. Digiseller authenticates with decrypted api_key
+	dgClient := &DigisellerClient{BaseURL: srv.URL, HTTPClient: srv.Client(), NowFn: func() time.Time { return fixedTime }}
+	dgRes, err := HandleDigisellerRedeem(ctx, store, fulfillSvc, dgClient, "ggsel", "UCODEENC", "", "")
+	if err != nil || !dgRes.OK {
+		t.Fatalf("Digiseller with encrypted api_key failed: %+v, err=%v", dgRes, err)
+	}
+
+	// 4. Without SECRET_KEY configured, encrypted channel_configs must fail decryption cleanly
+	store.SetSecretBox(nil)
+	if _, err := HandleInboundWebhook(ctx, store, fulfillSvc, "acgfaka", http.Header{"Authorization": []string{"Bearer " + inKey}}, inBody); err == nil {
+		t.Fatalf("expected decryption error when secret box is cleared")
 	}
 }

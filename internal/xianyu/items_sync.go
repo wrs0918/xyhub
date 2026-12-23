@@ -282,13 +282,13 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 		imgsJSON, _ := json.Marshal(entry.ImageURLs)
 		var existingID int64
 		var existingProdID sql.NullInt64
-		var existingTitle, existingDesc, existingCat, existingImgs, existingVid string
+		var existingTitle, existingDesc, existingCat, existingImgs, existingVid, existingStatus string
 		var existingPrice float64
 		var existingWant, existingView, existingExpo int
 		err := store.DB.QueryRowContext(ctx, `
-			SELECT id, product_id, title, description, price_cny, category_id, image_urls_json, video_url, want_count, view_count, COALESCE(exposure_count, 0)
+			SELECT id, product_id, title, description, price_cny, category_id, image_urls_json, video_url, want_count, view_count, COALESCE(exposure_count, 0), COALESCE(status, '')
 			FROM platform_items WHERE account_id = ? AND item_id = ?
-		`, accountDBID, iid).Scan(&existingID, &existingProdID, &existingTitle, &existingDesc, &existingPrice, &existingCat, &existingImgs, &existingVid, &existingWant, &existingView, &existingExpo)
+		`, accountDBID, iid).Scan(&existingID, &existingProdID, &existingTitle, &existingDesc, &existingPrice, &existingCat, &existingImgs, &existingVid, &existingWant, &existingView, &existingExpo, &existingStatus)
 
 		if errors.Is(err, sql.ErrNoRows) {
 			matchedPID := MatchProductIDForItem(ctx, store, accountDBID, iid, entry.Title)
@@ -330,13 +330,17 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 			if entry.HasExposureCount && entry.ExposureCount > expoC {
 				expoC = entry.ExposureCount
 			}
+			nextStatus := entry.Status
+			if strings.EqualFold(existingStatus, "archived") && entry.Status == "offline" {
+				nextStatus = "archived"
+			}
 			_, err = store.DB.ExecContext(ctx, `
 				UPDATE platform_items
 				SET title = ?, description = ?, price_cny = ?, quantity = ?, status = ?,
 				    category_id = ?, image_urls_json = ?, video_url = ?, want_count = ?, view_count = ?, exposure_count = ?,
 				    synced_at = ?, updated_at = ?
 				WHERE id = ?
-			`, title, desc, price, entry.Quantity, entry.Status, cat, imgs, vid, wantC, viewC, expoC, nowStr, nowStr, existingID)
+			`, title, desc, price, entry.Quantity, nextStatus, cat, imgs, vid, wantC, viewC, expoC, nowStr, nowStr, existingID)
 			if err != nil {
 				return nil, err
 			}
@@ -351,7 +355,7 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 					}
 				}
 			}
-			upsertItemDailyMetric(ctx, store.DB, accountDBID, iid, todayCST, expoC, viewC, wantC, price, entry.Status, nowStr)
+			upsertItemDailyMetric(ctx, store.DB, accountDBID, iid, todayCST, expoC, viewC, wantC, price, nextStatus, nowStr)
 			out.Updated++
 		} else {
 			return nil, err

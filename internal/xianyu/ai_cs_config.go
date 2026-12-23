@@ -19,8 +19,9 @@ const (
 	IntentAvailability  = "availability"
 	IntentProductQA     = "product_qa"
 
-	defaultTakeoverPauseMinutes = 30
-	defaultRateLimitPerMin      = 6
+	defaultTakeoverPauseMinutes    = 30
+	defaultEscalationPauseMinutes  = 60
+	defaultRateLimitPerMin         = 6
 	defaultMaxDailyPerConv      = 30
 	defaultMaxDailyGlobal       = 500
 	defaultMaxConsecutiveAuto   = 8

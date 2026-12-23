@@ -490,7 +490,19 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 		}
 
 		// Atomically unshelve old item ONLY after new item succeeded
+		newRelistRound := 0
 		if srcID := strings.TrimSpace(l.sourceItemID); srcID != "" {
+			var srcRound int
+			if qErr := s.Store.Reader().QueryRowContext(persistCtx, `
+				SELECT COALESCE(relist_round, 0) FROM platform_items
+				WHERE account_id = ? AND item_id = ?
+				LIMIT 1
+			`, l.accountID, srcID).Scan(&srcRound); qErr == nil {
+				newRelistRound = srcRound + 1
+			} else {
+				newRelistRound = 1
+			}
+
 			uRes := unshelveItemFn(persistCtx, l.cookie, srcID, &xianyu.MTOPOptions{
 				OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, l.accountID),
 			})
@@ -520,8 +532,8 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 		if _, iErr := s.Store.DB.ExecContext(persistCtx, `
 			INSERT INTO platform_items (
 				account_id, product_id, item_id, title, description, price_cny, quantity,
-				status, category_id, synced_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?)
+				status, category_id, relist_round, synced_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?)
 			ON CONFLICT(account_id, item_id) DO UPDATE SET
 				product_id = COALESCE(excluded.product_id, platform_items.product_id),
 				title = excluded.title,
@@ -530,10 +542,11 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 				quantity = excluded.quantity,
 				status = 'online',
 				category_id = CASE WHEN excluded.category_id != '' THEN excluded.category_id ELSE platform_items.category_id END,
+				relist_round = MAX(platform_items.relist_round, excluded.relist_round),
 				synced_at = excluded.synced_at,
 				updated_at = excluded.updated_at
 		`, l.accountID, prodIDVal, newItemID, l.title, l.description, l.price, finalQty,
-			l.categoryID, nowStr, nowStr, nowStr); iErr != nil {
+			l.categoryID, newRelistRound, nowStr, nowStr, nowStr); iErr != nil {
 			slog.Warn("scheduler upsert new platform_item error", "item_id", newItemID, "account_id", l.accountID, "error", iErr)
 		}
 

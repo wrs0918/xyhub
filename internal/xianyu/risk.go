@@ -44,6 +44,7 @@ const DefaultReadRateInterval = 300 * time.Millisecond
 // RiskGuard manages per-account mutation/read rate limiting and 15-minute RGV587 circuit breaking.
 type RiskGuard struct {
 	mu               sync.Mutex
+	store            *db.Store
 	accountLocks     map[int64]*sync.Mutex
 	readLocks        map[int64]*sync.Mutex
 	lastMutation     map[int64]time.Time
@@ -80,33 +81,136 @@ func NewRiskGuard(defaultInterval time.Duration, onAlert RiskAlertFunc) *RiskGua
 	}
 }
 
+// NewRiskGuardWithStore constructs a RiskGuard backed by SQLite persistence for circuit breaker state.
+func NewRiskGuardWithStore(defaultInterval time.Duration, store *db.Store, onAlert RiskAlertFunc) *RiskGuard {
+	return NewRiskGuard(defaultInterval, onAlert).BindStore(store)
+}
+
+// BindStore attaches a *db.Store for persistent circuit breaker state and loads any active
+// (non-expired) circuit breaker windows from `risk_circuit_states`, pruning expired rows best-effort.
+func (g *RiskGuard) BindStore(store *db.Store) *RiskGuard {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	g.store = store
+	now := g.nowFn()
+	g.mu.Unlock()
+
+	if store == nil || store.DB == nil {
+		return g
+	}
+	reader := store.Reader()
+	if reader == nil {
+		reader = store.DB
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	rows, err := reader.QueryContext(ctx, `SELECT account_id, open_until FROM risk_circuit_states`)
+	if err != nil {
+		slog.Warn("load risk_circuit_states failed", "err", err)
+		return g
+	}
+	type loadedCircuit struct {
+		accountID int64
+		until     time.Time
+	}
+	var active []loadedCircuit
+	var expiredIDs []int64
+	for rows.Next() {
+		var acctID int64
+		var openUntilStr string
+		if scanErr := rows.Scan(&acctID, &openUntilStr); scanErr != nil {
+			continue
+		}
+		until, parseErr := db.ParseUTCTime(openUntilStr)
+		if parseErr != nil || !until.After(now) {
+			expiredIDs = append(expiredIDs, acctID)
+			continue
+		}
+		active = append(active, loadedCircuit{accountID: acctID, until: until})
+	}
+	if rErr := rows.Err(); rErr != nil {
+		slog.Warn("iterate risk_circuit_states failed", "err", rErr)
+	}
+	_ = rows.Close()
+
+	if len(active) > 0 {
+		g.mu.Lock()
+		for _, item := range active {
+			if cur, exists := g.circuitOpenUntil[item.accountID]; !exists || item.until.After(cur) {
+				g.circuitOpenUntil[item.accountID] = item.until
+			}
+		}
+		g.mu.Unlock()
+	}
+
+	for _, id := range expiredIDs {
+		if _, dErr := store.DB.ExecContext(ctx, `DELETE FROM risk_circuit_states WHERE account_id = ?`, id); dErr != nil {
+			slog.Warn("prune expired risk_circuit_states row failed", "account_id", id, "err", dErr)
+		}
+	}
+	return g
+}
+
 // Reset clears all rate-limit timestamps and circuit breaker windows.
 func (g *RiskGuard) Reset() {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	g.lastMutation = make(map[int64]time.Time)
 	g.lastRead = make(map[int64]time.Time)
 	g.circuitOpenUntil = make(map[int64]time.Time)
+	store := g.store
+	g.mu.Unlock()
+
+	if store != nil && store.DB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := store.DB.ExecContext(ctx, `DELETE FROM risk_circuit_states`); err != nil {
+			slog.Warn("clear risk_circuit_states failed", "err", err)
+		}
+	}
 }
 
 // IsCircuitOpen returns true and remaining duration if the account is currently in risk cooldown.
 func (g *RiskGuard) IsCircuitOpen(accountDBID int64) (bool, time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	until := g.circuitOpenUntil[accountDBID]
+	until, ok := g.circuitOpenUntil[accountDBID]
+	if !ok {
+		return false, 0
+	}
 	now := g.nowFn()
 	if until.After(now) {
 		return true, until.Sub(now)
 	}
+	delete(g.circuitOpenUntil, accountDBID)
 	return false, 0
 }
 
 // OpenCircuit opens the per-account circuit breaker for the configured cooldown (default 15m).
 func (g *RiskGuard) OpenCircuit(accountDBID int64) time.Time {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	until := g.nowFn().Add(g.cooldown)
+	now := g.nowFn()
+	until := now.Add(g.cooldown)
 	g.circuitOpenUntil[accountDBID] = until
+	store := g.store
+	g.mu.Unlock()
+
+	if store != nil && store.DB != nil && accountDBID > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, err := store.DB.ExecContext(ctx, `
+			INSERT INTO risk_circuit_states (account_id, open_until, updated_at)
+			VALUES (?, ?, ?)
+			ON CONFLICT(account_id) DO UPDATE SET
+				open_until = excluded.open_until,
+				updated_at = excluded.updated_at
+		`, accountDBID, db.FormatUTCTime(until), db.FormatUTCTime(now)); err != nil {
+			slog.Warn("persist risk_circuit_states failed", "account_id", accountDBID, "err", err)
+		}
+	}
 	return until
 }
 
@@ -248,16 +352,27 @@ func (g *RiskGuard) InspectPlatformResultForRisk(ctx context.Context, store *db.
 	explicitExpired := asBool(result["account_invalid"]) || asBool(result["session_expired"])
 
 	if (result["success"] == true || result["ok"] == true) && !explicitRisk && !explicitExpired {
-		if store != nil && store.DB != nil && accountDBID > 0 {
-			var prevStatus, nick, acctID sql.NullString
-			_ = store.DB.QueryRowContext(ctx, `SELECT cookie_status, nickname, account_id FROM accounts WHERE id = ?`, accountDBID).Scan(&prevStatus, &nick, &acctID)
-			wasDown := prevStatus.String == "expired" || prevStatus.String == "risk_control"
-
-			nowStr := db.FormatUTCTime(db.NowUTC())
+		if accountDBID > 0 {
 			g.mu.Lock()
 			delete(g.circuitOpenUntil, accountDBID)
 			g.mu.Unlock()
-			if _, uErr := store.DB.ExecContext(ctx, `
+		}
+		persistStore := store
+		if persistStore == nil {
+			g.mu.Lock()
+			persistStore = g.store
+			g.mu.Unlock()
+		}
+		if persistStore != nil && persistStore.DB != nil && accountDBID > 0 {
+			var prevStatus, nick, acctID sql.NullString
+			_ = persistStore.DB.QueryRowContext(ctx, `SELECT cookie_status, nickname, account_id FROM accounts WHERE id = ?`, accountDBID).Scan(&prevStatus, &nick, &acctID)
+			wasDown := prevStatus.String == "expired" || prevStatus.String == "risk_control"
+
+			nowStr := db.FormatUTCTime(db.NowUTC())
+			if _, dErr := persistStore.DB.ExecContext(ctx, `DELETE FROM risk_circuit_states WHERE account_id = ?`, accountDBID); dErr != nil {
+				slog.Warn("delete recovered risk_circuit_states failed", "account_id", accountDBID, "err", dErr)
+			}
+			if _, uErr := persistStore.DB.ExecContext(ctx, `
 				UPDATE accounts SET cookie_status = 'valid', last_error = '', last_seen_at = ?, updated_at = ? WHERE id = ?
 			`, nowStr, nowStr, accountDBID); uErr != nil {
 				slog.Warn("clear recovered account risk status failed", "account_id", accountDBID, "err", uErr)

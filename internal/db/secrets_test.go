@@ -158,33 +158,49 @@ func TestStartupMigrationIdempotentAndDecryptRoundTrip(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("seed accounts: %v", err)
 	}
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO channel_configs (code, name, kind, enabled, secret, api_key, config_json)
+		VALUES ('sellauth', 'SellAuth', 'sellauth', 1, 'ch-sec-1', 'ch-api-1', '{}'),
+		       ('empty_ch', 'Empty', 'inbound', 1, '', '', '{}')
+	`); err != nil {
+		t.Fatalf("seed channel_configs: %v", err)
+	}
 
 	// First startup migration encrypts all non-empty sensitive rows.
 	stats1, err := store.ConfigureSecrets(ctx, testSecretKey, true)
 	if err != nil {
 		t.Fatalf("ConfigureSecrets(true) #1 error: %v", err)
 	}
-	if stats1.SettingsTransformed != 2 || stats1.SuppliersTransformed != 1 || stats1.AccountsTransformed != 1 {
+	if stats1.SettingsTransformed != 2 || stats1.SuppliersTransformed != 1 || stats1.AccountsTransformed != 1 || stats1.ChannelsTransformed != 1 {
 		t.Fatalf("unexpected first migration stats: %+v", stats1)
 	}
 
 	// Capture ciphertexts to verify second migration does not touch or re-encrypt them.
-	var encTok, encSupKey, encSupCfg, encCookie string
+	var encTok, encSupKey, encSupCfg, encCookie, encChSec, encChKey string
 	_ = store.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'api_token'`).Scan(&encTok)
 	_ = store.DB.QueryRowContext(ctx, `SELECT api_key, config_json FROM suppliers WHERE name = 'sup1'`).Scan(&encSupKey, &encSupCfg)
 	_ = store.DB.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE account_id = 'u100'`).Scan(&encCookie)
-	for name, ct := range map[string]string{"api_token": encTok, "sup.api_key": encSupKey, "sup.config_json": encSupCfg, "account.cookie": encCookie} {
+	_ = store.DB.QueryRowContext(ctx, `SELECT secret, api_key FROM channel_configs WHERE code = 'sellauth'`).Scan(&encChSec, &encChKey)
+	for name, ct := range map[string]string{
+		"api_token":        encTok,
+		"sup.api_key":      encSupKey,
+		"sup.config_json":  encSupCfg,
+		"account.cookie":   encCookie,
+		"channel.secret":   encChSec,
+		"channel.api_key":  encChKey,
+	} {
 		if !secretbox.IsEncrypted(ct) {
 			t.Fatalf("%s should be encrypted after migration, got %q", name, ct)
 		}
 	}
 
-	// Empty supplier config "{}" and empty channel cookie stay untouched.
-	var emptyCfg, emptyCookie string
+	// Empty supplier config "{}" and empty channel cookie/secrets stay untouched.
+	var emptyCfg, emptyCookie, emptyChSec, emptyChKey string
 	_ = store.DB.QueryRowContext(ctx, `SELECT config_json FROM suppliers WHERE name = 'sup2'`).Scan(&emptyCfg)
 	_ = store.DB.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE account_id = 'ch_1'`).Scan(&emptyCookie)
-	if emptyCfg != "{}" || emptyCookie != "" {
-		t.Fatalf("empty fields should remain untouched, got cfg=%q cookie=%q", emptyCfg, emptyCookie)
+	_ = store.DB.QueryRowContext(ctx, `SELECT secret, api_key FROM channel_configs WHERE code = 'empty_ch'`).Scan(&emptyChSec, &emptyChKey)
+	if emptyCfg != "{}" || emptyCookie != "" || emptyChSec != "" || emptyChKey != "" {
+		t.Fatalf("empty fields should remain untouched, got cfg=%q cookie=%q chSec=%q chKey=%q", emptyCfg, emptyCookie, emptyChSec, emptyChKey)
 	}
 
 	// Second migration must be strictly idempotent (0 rows transformed, ciphertexts unchanged).
@@ -195,10 +211,11 @@ func TestStartupMigrationIdempotentAndDecryptRoundTrip(t *testing.T) {
 	if stats2.TotalTransformed() != 0 {
 		t.Fatalf("expected 0 rows transformed on second run, got %+v", stats2)
 	}
-	var encCookieAfter string
+	var encCookieAfter, encChSecAfter string
 	_ = store.DB.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE account_id = 'u100'`).Scan(&encCookieAfter)
-	if encCookieAfter != encCookie {
-		t.Fatalf("cookie ciphertext changed on second migration (not idempotent)")
+	_ = store.DB.QueryRowContext(ctx, `SELECT secret FROM channel_configs WHERE code = 'sellauth'`).Scan(&encChSecAfter)
+	if encCookieAfter != encCookie || encChSecAfter != encChSec {
+		t.Fatalf("ciphertext changed on second migration (not idempotent)")
 	}
 
 	// DecryptExistingSecrets restores everything back to exact plaintext.
@@ -206,15 +223,16 @@ func TestStartupMigrationIdempotentAndDecryptRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecryptExistingSecrets error: %v", err)
 	}
-	if decStats.SettingsTransformed != 2 || decStats.SuppliersTransformed != 1 || decStats.AccountsTransformed != 1 {
+	if decStats.SettingsTransformed != 2 || decStats.SuppliersTransformed != 1 || decStats.AccountsTransformed != 1 || decStats.ChannelsTransformed != 1 {
 		t.Fatalf("unexpected decrypt stats: %+v", decStats)
 	}
 
-	var plainTok, plainSupKey, plainSupCfg, plainCookie string
+	var plainTok, plainSupKey, plainSupCfg, plainCookie, plainChSec, plainChKey string
 	_ = store.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'api_token'`).Scan(&plainTok)
 	_ = store.DB.QueryRowContext(ctx, `SELECT api_key, config_json FROM suppliers WHERE name = 'sup1'`).Scan(&plainSupKey, &plainSupCfg)
 	_ = store.DB.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE account_id = 'u100'`).Scan(&plainCookie)
-	if plainTok != "plain-tok-1" || plainSupKey != "sup-key-1" || plainSupCfg != `{"headers":{"X-Secret":"abc"}}` || plainCookie != "cookie2=live_val; _m_h5_tk=tok_1" {
-		t.Fatalf("decrypted values mismatch: tok=%q key=%q cfg=%q cookie=%q", plainTok, plainSupKey, plainSupCfg, plainCookie)
+	_ = store.DB.QueryRowContext(ctx, `SELECT secret, api_key FROM channel_configs WHERE code = 'sellauth'`).Scan(&plainChSec, &plainChKey)
+	if plainTok != "plain-tok-1" || plainSupKey != "sup-key-1" || plainSupCfg != `{"headers":{"X-Secret":"abc"}}` || plainCookie != "cookie2=live_val; _m_h5_tk=tok_1" || plainChSec != "ch-sec-1" || plainChKey != "ch-api-1" {
+		t.Fatalf("decrypted values mismatch: tok=%q key=%q cfg=%q cookie=%q chSec=%q chKey=%q", plainTok, plainSupKey, plainSupCfg, plainCookie, plainChSec, plainChKey)
 	}
 }

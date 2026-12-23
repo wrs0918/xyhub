@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/security"
@@ -74,10 +75,12 @@ func (a *GenericHTTPAdapter) DeliveryProfile() map[string]any {
 }
 
 func (a *GenericHTTPAdapter) Capabilities() types.SupplierCapabilities {
+	hasCatalog := strings.TrimSpace(ContentToText(a.section("catalog")["path"])) != ""
+	hasProductPath := strings.TrimSpace(ContentToText(a.section("product")["path"])) != ""
 	return types.SupplierCapabilities{
 		Balance:     strings.TrimSpace(ContentToText(a.section("balance")["path"])) != "",
-		Catalog:     strings.TrimSpace(ContentToText(a.section("catalog")["path"])) != "",
-		PriceLookup: strings.TrimSpace(ContentToText(a.section("product")["path"])) != "",
+		Catalog:     hasCatalog,
+		PriceLookup: hasProductPath || (hasCatalog && boolFromAny(a.section("product")["from_catalog"])),
 		OrderLookup: strings.TrimSpace(ContentToText(a.section("order_status")["path"])) != "",
 	}
 }
@@ -244,6 +247,19 @@ func (a *GenericHTTPAdapter) call(
 	var body any
 	if method == "POST" && sec["body"] != nil {
 		body = RenderJSON(sec["body"], vars)
+		if boolFromAny(sec["omit_empty_body"]) {
+			if bMap, ok := body.(map[string]any); ok {
+				for k, v := range bMap {
+					if v == nil {
+						delete(bMap, k)
+						continue
+					}
+					if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+						delete(bMap, k)
+					}
+				}
+			}
+		}
 	} else if method == "GET" {
 		if bMap, ok := sec["body"].(map[string]any); ok {
 			if rendered, ok := RenderJSON(bMap, vars).(map[string]any); ok {
@@ -258,7 +274,61 @@ func (a *GenericHTTPAdapter) call(
 		}
 	}
 
-	return a.http.request(ctx, method, targetURL, headers, query, body, ambiguous)
+	canRetry429 := method == "GET"
+	if !canRetry429 && method == "POST" {
+		idemHeader := "Idempotency-Key"
+		if v, exists := sec["idempotency_header"]; exists {
+			idemHeader = strings.TrimSpace(ContentToText(v))
+		}
+		if idemHeader != "" && strings.TrimSpace(extraHeaders[idemHeader]) != "" {
+			canRetry429 = true
+		}
+	}
+	maxRetries := 2
+	if rawRetries, exists := a.ctx.Config["rate_limit_retries"]; exists {
+		if f, ok := ToFloat(rawRetries); ok {
+			maxRetries = int(f)
+			if maxRetries < 0 {
+				maxRetries = 0
+			}
+			if maxRetries > 3 {
+				maxRetries = 3
+			}
+		}
+	}
+	if !canRetry429 {
+		maxRetries = 0
+	}
+	baseBackoff := 1100 * time.Millisecond
+	if rawBO, exists := a.ctx.Config["rate_limit_backoff_ms"]; exists {
+		if f, ok := ToFloat(rawBO); ok && f > 0 {
+			ms := int64(f)
+			if ms < 10 {
+				ms = 10
+			}
+			if ms > 10000 {
+				ms = 10000
+			}
+			baseBackoff = time.Duration(ms) * time.Millisecond
+		}
+	}
+
+	var res *httpResult
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		res, err = a.http.request(ctx, method, targetURL, headers, query, body, ambiguous)
+		if err != nil || res == nil || res.Status != 429 || attempt >= maxRetries {
+			return res, err
+		}
+		wait := baseBackoff * time.Duration(attempt+1)
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		}
+	}
+	return res, err
 }
 
 func (a *GenericHTTPAdapter) Balance(ctx context.Context) (*types.BalanceResult, error) {
@@ -373,7 +443,7 @@ func (a *GenericHTTPAdapter) mapProduct(item any, fieldsCfg map[string]any, skuH
 	if reqEmailField := f["requires_email"]; reqEmailField != "" {
 		reqEmail = boolFromAny(DotGet(item, reqEmailField))
 	} else {
-		for _, cand := range []string{"requires_email", "requiresEmail", "requiresEmailActivation"} {
+		for _, cand := range []string{"requires_email", "requiresEmail", "requiresEmailActivation", "requires_activation_email", "requiresActivationEmail"} {
 			if v := DotGet(item, cand); v != nil {
 				reqEmail = boolFromAny(v)
 				break
@@ -438,9 +508,13 @@ func (a *GenericHTTPAdapter) mapProduct(item any, fieldsCfg map[string]any, skuH
 		}
 		if autoDelivery == nil {
 			reqSupAct := boolFromAny(DotGet(item, "requiresSupplierActivation")) || boolFromAny(DotGet(item, "requires_supplier_activation"))
-			if reqSupAct || reqEmail {
+			isManualAct := boolFromAny(DotGet(item, "manual_activation")) || boolFromAny(DotGet(item, "manualActivation"))
+			delLower := strings.ToLower(strings.TrimSpace(delType))
+			if isManualAct || delLower == "manual_activation" || delLower == "manual" {
 				autoDelivery = boolPtr(false)
-			} else if strings.EqualFold(delType, "instant") || strings.EqualFold(delType, "auto") {
+			} else if reqSupAct || reqEmail {
+				autoDelivery = boolPtr(false)
+			} else if delLower == "instant" || delLower == "auto" || delLower == "account" || delLower == "key" || delLower == "code" {
 				autoDelivery = boolPtr(true)
 			}
 		}
@@ -474,15 +548,40 @@ func (a *GenericHTTPAdapter) mapProduct(item any, fieldsCfg map[string]any, skuH
 		}
 	}
 
-	var imgURL string
-	if imgField := f["image_url"]; imgField != "" {
-		imgURL = ContentToText(DotGet(item, imgField))
-	} else {
-		for _, cand := range []string{"image_url", "imageUrl", "image", "thumbnail", "icon"} {
-			if v := ContentToText(DotGet(item, cand)); v != "" {
-				imgURL = v
-				break
+	renderURLField := func(fieldSpec string, fallbacks ...string) string {
+		spec := strings.TrimSpace(fieldSpec)
+		if spec != "" {
+			if strings.Contains(spec, "{sku}") || strings.Contains(spec, "{upstream_sku}") ||
+				strings.HasPrefix(spec, "http://") || strings.HasPrefix(spec, "https://") {
+				if strings.TrimSpace(sku) != "" {
+					vars := map[string]any{
+						"sku":          url.PathEscape(sku),
+						"upstream_sku": url.PathEscape(sku),
+					}
+					return strings.TrimSpace(RenderStr(spec, vars))
+				}
+				return ""
 			}
+			return ContentToText(DotGet(item, spec))
+		}
+		for _, cand := range fallbacks {
+			if v := ContentToText(DotGet(item, cand)); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+
+	imgURL := renderURLField(f["image_url"], "image_url", "imageUrl", "image", "thumbnail", "icon")
+	productURL := renderURLField(f["product_url"], "product_url", "productUrl", "link", "url")
+
+	if (warranty == "" || deliveryInstructions == "") && description != "" {
+		w, inst := extractDescriptionSections(description)
+		if warranty == "" && w != "" {
+			warranty = w
+		}
+		if deliveryInstructions == "" && inst != "" {
+			deliveryInstructions = inst
 		}
 	}
 
@@ -499,6 +598,7 @@ func (a *GenericHTTPAdapter) mapProduct(item any, fieldsCfg map[string]any, skuH
 		RequiresEmail:        reqEmail,
 		DeliveryType:         delType,
 		ImageURL:             imgURL,
+		ProductURL:           productURL,
 		Description:          description,
 		DeliveryInstructions: deliveryInstructions,
 		Category:             category,
@@ -596,12 +696,28 @@ func sanitizeRawProductMap(item any, secrets []string) map[string]any {
 
 func (a *GenericHTTPAdapter) GetProduct(ctx context.Context, sku string) (*types.UpstreamProduct, error) {
 	sec := a.section("product")
-	if strings.TrimSpace(ContentToText(sec["path"])) == "" {
-		return nil, &types.SupplierError{Code: "unsupported", Message: "该供货商未配置实时查价接口 (product.path)"}
-	}
 	sku = strings.TrimSpace(sku)
 	if sku == "" {
 		return nil, &types.SupplierError{Code: "config_error", Message: "未配置上游商品 ID"}
+	}
+	if strings.TrimSpace(ContentToText(sec["path"])) == "" {
+		if boolFromAny(sec["from_catalog"]) && strings.TrimSpace(ContentToText(a.section("catalog")["path"])) != "" {
+			products, err := a.listProductsCached(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, p := range products {
+				if strings.EqualFold(strings.TrimSpace(p.SKU), sku) {
+					if p.Price == nil || *p.Price < 0 {
+						return nil, &types.SupplierError{Code: "price_invalid", Message: "上游返回价格缺失或异常"}
+					}
+					matched := cloneUpstreamProduct(p)
+					return &matched, nil
+				}
+			}
+			return nil, &types.SupplierError{Code: "not_found", StatusCode: 404, Message: "上游商品不存在或已下架（目录未命中）"}
+		}
+		return nil, &types.SupplierError{Code: "unsupported", Message: "该供货商未配置实时查价接口 (product.path)"}
 	}
 	res, err := a.call(ctx, sec, map[string]any{"api_key": a.ctx.APIKey, "upstream_sku": sku}, "GET", nil, false)
 	if err != nil {
@@ -621,6 +737,23 @@ func (a *GenericHTTPAdapter) GetProduct(ctx context.Context, sku string) (*types
 		}
 	}
 	fields, _ := sec["fields"].(map[string]any)
+	if itemsPath := strings.TrimSpace(ContentToText(sec["items_path"])); itemsPath != "" {
+		if arr, ok := DotGet(res.Data, itemsPath).([]any); ok {
+			for _, item := range arr {
+				if _, isMap := item.(map[string]any); !isMap {
+					continue
+				}
+				cand := a.mapProduct(item, fields, "")
+				if strings.EqualFold(strings.TrimSpace(cand.SKU), sku) {
+					if cand.Price == nil || *cand.Price < 0 {
+						return nil, &types.SupplierError{Code: "price_invalid", Message: "上游返回价格缺失或异常"}
+					}
+					return &cand, nil
+				}
+			}
+			return nil, &types.SupplierError{Code: "not_found", StatusCode: 404, Message: "上游商品不存在或已下架（列表未命中）"}
+		}
+	}
 	payload := res.Data
 	if itemPath := strings.TrimSpace(ContentToText(sec["item_path"])); itemPath != "" {
 		if sub := DotGet(res.Data, itemPath); sub != nil {
@@ -687,6 +820,23 @@ func (a *GenericHTTPAdapter) ListProducts(ctx context.Context) ([]types.Upstream
 			out = append(out, a.mapProduct(item, fields, ""))
 		}
 	}
+	if feedURL := strings.TrimSpace(ContentToText(sec["feed_url"])); feedURL != "" {
+		ttl := defaultFeedCacheTTL
+		if rawTTL, exists := sec["feed_cache_ttl_sec"]; exists {
+			if f, ok := ToFloat(rawTTL); ok && f > 0 {
+				ttl = time.Duration(f * float64(time.Second))
+			}
+		}
+		if feedMap := fetchMerchantFeedCached(ctx, a.http, feedURL, ttl); len(feedMap) > 0 {
+			secrets := a.ctx.Secrets()
+			for i := range out {
+				if fm, ok := feedMap[strings.TrimSpace(out[i].SKU)]; ok {
+					enrichProductFromFeed(&out[i], fm, secrets)
+				}
+			}
+		}
+	}
+	a.setCatalogCache(out)
 	return out, nil
 }
 
@@ -711,6 +861,14 @@ func (a *GenericHTTPAdapter) parseOrderResponse(res *httpResult, sec map[string]
 	oid := ""
 	if oidPath != "" {
 		oid = ContentToText(DotGet(data, oidPath))
+	}
+	if oid == "" {
+		for _, alt := range toStringSlice(sec["order_id_alt_paths"]) {
+			if v := ContentToText(DotGet(data, alt)); v != "" {
+				oid = v
+				break
+			}
+		}
 	}
 
 	statusVal := ""
@@ -769,6 +927,74 @@ func (a *GenericHTTPAdapter) parseOrderResponse(res *httpResult, sec map[string]
 		}
 	}
 
+	// Optional secondary status_path (e.g. instant orders omit "status" while async/approval orders include it).
+	if statusPath := strings.TrimSpace(ContentToText(sec["status_path"])); statusPath != "" {
+		rawSt := DotGet(data, statusPath)
+		if rawSt == nil || strings.TrimSpace(fmt.Sprint(rawSt)) == "" {
+			for _, alt := range toStringSlice(sec["status_alt_paths"]) {
+				if v := DotGet(data, alt); v != nil && strings.TrimSpace(fmt.Sprint(v)) != "" {
+					rawSt = v
+					statusPath = alt
+					break
+				}
+			}
+		}
+		if rawSt != nil {
+			stLower := strings.ToLower(strings.TrimSpace(fmt.Sprint(rawSt)))
+			if stLower != "" {
+				statusVal = stLower
+				for _, pv := range toStringSlice(sec["pending_values"]) {
+					if stLower == strings.ToLower(pv) {
+						return &types.PurchaseResult{
+							UpstreamOrderID: oid,
+							Status:          "pending",
+							RawStatus:       stLower,
+						}, nil
+					}
+				}
+				for _, fv := range toStringSlice(sec["failed_values"]) {
+					if stLower == strings.ToLower(fv) {
+						shown := ""
+						if errPath != "" {
+							shown = ContentToText(DotGet(data, errPath))
+						}
+						if shown == "" {
+							shown = fmt.Sprintf("%s=%s", statusPath, stLower)
+						}
+						return nil, &types.SupplierError{
+							Code:            "purchase_failed",
+							Message:         "上游订单失败: " + security.Redact(shown, secrets...),
+							UpstreamOrderID: oid,
+						}
+					}
+				}
+				if okStVals := toStringSlice(sec["status_success_values"]); len(okStVals) > 0 {
+					matched := false
+					for _, ov := range okStVals {
+						if stLower == strings.ToLower(ov) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						shown := ""
+						if errPath != "" {
+							shown = ContentToText(DotGet(data, errPath))
+						}
+						if shown == "" {
+							shown = fmt.Sprintf("%s=%s", statusPath, stLower)
+						}
+						return nil, &types.SupplierError{
+							Code:            "purchase_failed",
+							Message:         "上游订单失败: " + security.Redact(shown, secrets...),
+							UpstreamOrderID: oid,
+						}
+					}
+				}
+			}
+		}
+	}
+
 	contentMultiPath := strings.TrimSpace(ContentToText(sec["content_multi_path"]))
 	contentPath := strings.TrimSpace(ContentToText(sec["content_path"]))
 	var paths []string
@@ -785,6 +1011,17 @@ func (a *GenericHTTPAdapter) parseOrderResponse(res *httpResult, sec map[string]
 		if c := ContentToText(DotGet(data, p)); c != "" {
 			content = c
 			break
+		}
+	}
+	if content == "" {
+		actStatusPath := strings.TrimSpace(ContentToText(sec["activation_status_path"]))
+		actEmailPath := strings.TrimSpace(ContentToText(sec["activation_success_email_path"]))
+		if actStatusPath != "" && actEmailPath != "" {
+			if strings.EqualFold(strings.TrimSpace(ContentToText(DotGet(data, actStatusPath))), "success") {
+				if email := strings.TrimSpace(ContentToText(DotGet(data, actEmailPath))); email != "" {
+					content = fmt.Sprintf("已向邮箱 %s 发送开通邀请，请查收邮件（含垃圾箱）确认激活", email)
+				}
+			}
 		}
 	}
 	if content == "" && contentPath == "" && data == nil {
@@ -827,11 +1064,22 @@ func (a *GenericHTTPAdapter) Purchase(ctx context.Context, req types.PurchaseReq
 	if qty <= 0 {
 		qty = 1
 	}
+	idemMaxLen := 100
+	if rawMax, exists := sec["idempotency_max_len"]; exists {
+		if f, ok := ToFloat(rawMax); ok && int(f) > 0 && int(f) <= 120 {
+			idemMaxLen = int(f)
+		}
+	}
+	idem := strings.TrimSpace(req.IdempotencyKey)
+	if len(idem) > idemMaxLen {
+		idem = idem[:idemMaxLen]
+	}
+
 	vars := map[string]any{
 		"api_key":         a.ctx.APIKey,
 		"upstream_sku":    strings.TrimSpace(req.SKU),
 		"quantity":        qty,
-		"idempotency_key": req.IdempotencyKey,
+		"idempotency_key": idem,
 		"param":           req.Params,
 	}
 	for k, v := range req.OrderCtx {
@@ -845,11 +1093,7 @@ func (a *GenericHTTPAdapter) Purchase(ctx context.Context, req types.PurchaseReq
 	if v, exists := sec["idempotency_header"]; exists {
 		idemHeader = strings.TrimSpace(ContentToText(v))
 	}
-	if idemHeader != "" {
-		idem := req.IdempotencyKey
-		if len(idem) > 100 {
-			idem = idem[:100]
-		}
+	if idemHeader != "" && idem != "" {
 		extraHeaders[idemHeader] = idem
 	}
 
@@ -858,11 +1102,12 @@ func (a *GenericHTTPAdapter) Purchase(ctx context.Context, req types.PurchaseReq
 		return nil, err
 	}
 	detail := errorDetail(res, a.ctx.Secrets())
+	detailLower := strings.ToLower(detail)
 	switch {
 	case res.Status == 401 || res.Status == 403:
 		return nil, &types.SupplierError{Code: "auth_failed", StatusCode: res.Status, Message: fmt.Sprintf("鉴权失败（HTTP %d）", res.Status)}
-	case res.Status == 402:
-		return nil, &types.SupplierError{Code: "insufficient_balance", StatusCode: 402, Message: fmt.Sprintf("上游余额不足（HTTP 402）%s", detail)}
+	case res.Status == 402 || (res.Status == 400 && (strings.Contains(detailLower, "insufficient balance") || strings.Contains(detail, "余额不足"))):
+		return nil, &types.SupplierError{Code: "insufficient_balance", StatusCode: res.Status, Message: fmt.Sprintf("上游余额不足（HTTP %d）%s", res.Status, detail)}
 	case res.Status == 404:
 		return nil, &types.SupplierError{Code: "not_found", StatusCode: 404, Message: "上游商品不存在或已下架（HTTP 404）"}
 	case res.Status == 409:
@@ -887,9 +1132,21 @@ func (a *GenericHTTPAdapter) LookupOrder(ctx context.Context, upstreamOrderID st
 	if strings.TrimSpace(ContentToText(sec["path"])) == "" {
 		return nil, &types.SupplierError{Code: "unsupported", Message: "未配置订单回查接口 (order_status.path)"}
 	}
-	res, err := a.call(ctx, sec, map[string]any{
+	cleanID := strings.TrimSpace(upstreamOrderID)
+	reqSec := sec
+	approvalPrefix := strings.TrimSpace(ContentToText(sec["approval_prefix"]))
+	approvalPath := strings.TrimSpace(ContentToText(sec["approval_path"]))
+	if approvalPrefix != "" && approvalPath != "" && strings.HasPrefix(cleanID, approvalPrefix) {
+		cloned := make(map[string]any, len(sec))
+		for k, v := range sec {
+			cloned[k] = v
+		}
+		cloned["path"] = approvalPath
+		reqSec = cloned
+	}
+	res, err := a.call(ctx, reqSec, map[string]any{
 		"api_key":           a.ctx.APIKey,
-		"upstream_order_id": strings.TrimSpace(upstreamOrderID),
+		"upstream_order_id": cleanID,
 	}, "GET", nil, false)
 	if err != nil {
 		return nil, err
@@ -898,15 +1155,15 @@ func (a *GenericHTTPAdapter) LookupOrder(ctx context.Context, upstreamOrderID st
 		return nil, &types.SupplierError{Code: "lookup_failed", StatusCode: res.Status, Message: fmt.Sprintf("订单回查失败: HTTP %d", res.Status)}
 	}
 	qty := 1
-	if q, ok := ToFloat(DotGet(res.Data, "quantity")); ok && int(q) > 1 {
+	if q, ok := ToFloat(firstDotVal(res.Data, "quantity", "order.quantity")); ok && int(q) > 1 {
 		qty = int(q)
 	}
-	result, err := a.parseOrderResponse(res, sec, qty)
+	result, err := a.parseOrderResponse(res, reqSec, qty)
 	if err != nil {
 		return nil, err
 	}
 	if result.UpstreamOrderID == "" {
-		result.UpstreamOrderID = strings.TrimSpace(upstreamOrderID)
+		result.UpstreamOrderID = cleanID
 	}
 	return result, nil
 }
@@ -915,6 +1172,7 @@ func (a *GenericHTTPAdapter) LookupOrder(ctx context.Context, upstreamOrderID st
 // from an upstream supplier's orders/history endpoint.
 type UpstreamOrder struct {
 	UpstreamOrderID string   `json:"upstream_order_id"`
+	IdempotencyKey  string   `json:"idempotency_key,omitempty"`
 	SKU             string   `json:"sku"`
 	ProductName     string   `json:"product_name"`
 	Quantity        int      `json:"quantity"`
@@ -922,6 +1180,7 @@ type UpstreamOrder struct {
 	Currency        string   `json:"currency"`
 	CostCNY         *float64 `json:"cost_cny,omitempty"`
 	Status          string   `json:"status"`
+	Content         string   `json:"content,omitempty"`
 	CreatedAt       string   `json:"created_at,omitempty"`
 }
 
@@ -954,9 +1213,11 @@ func (a *GenericHTTPAdapter) mapUpstreamOrder(item any, fieldsCfg map[string]any
 	}
 
 	oid := ContentToText(firstDotVal(item, fieldStr("order_id"), "orderId", "id", "order_id", "orderNo"))
-	sku := ContentToText(firstDotVal(item, fieldStr("sku"), "productId", "product_id", "sku", "product.id"))
-	prodName := ContentToText(firstDotVal(item, fieldStr("product_name"), "productName", "product_name", "product.name", "name", "title"))
+	idemKey := ContentToText(firstDotVal(item, fieldStr("idempotency_key"), "idempotencyKey", "idempotency_key", "idem", "outTradeNo", "out_trade_no", "clientOrderId", "client_order_id", "external_order_id"))
+	sku := ContentToText(firstDotVal(item, fieldStr("sku"), "productId", "product_id", "service_id", "sku", "product.id"))
+	prodName := ContentToText(firstDotVal(item, fieldStr("product_name"), "productName", "product_name", "service", "product.name", "name", "title"))
 	status := strings.ToLower(ContentToText(firstDotVal(item, fieldStr("status"), "status", "state")))
+	content := ContentToText(firstDotVal(item, fieldStr("content"), "content", "key", "code", "cards", "data.content", "deliveredKey", "deliveredKeys"))
 	createdAt := ContentToText(firstDotVal(item, fieldStr("created_at"), "createdAt", "created_at", "date", "timestamp"))
 
 	qty := 1
@@ -985,6 +1246,7 @@ func (a *GenericHTTPAdapter) mapUpstreamOrder(item any, fieldsCfg map[string]any
 
 	return UpstreamOrder{
 		UpstreamOrderID: oid,
+		IdempotencyKey:  idemKey,
 		SKU:             sku,
 		ProductName:     prodName,
 		Quantity:        qty,
@@ -992,6 +1254,7 @@ func (a *GenericHTTPAdapter) mapUpstreamOrder(item any, fieldsCfg map[string]any
 		Currency:        curr,
 		CostCNY:         costCNY,
 		Status:          status,
+		Content:         content,
 		CreatedAt:       createdAt,
 	}
 }
@@ -1023,6 +1286,11 @@ func (a *GenericHTTPAdapter) ListOrders(ctx context.Context, limit int) ([]Upstr
 	}
 
 	vars := map[string]any{"api_key": a.ctx.APIKey}
+	if maxLimitRaw, exists := reqSec["max_limit"]; exists {
+		if f, ok := ToFloat(maxLimitRaw); ok && int(f) > 0 && limit > int(f) {
+			limit = int(f)
+		}
+	}
 	if limit > 0 {
 		vars["limit"] = limit
 	}

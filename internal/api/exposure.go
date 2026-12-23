@@ -15,12 +15,6 @@ import (
 
 var cstZone = time.FixedZone("CST", 8*3600)
 
-type hourlyHeatBucket struct {
-	Hour     int `json:"hour"`
-	Consults int `json:"consults"`
-	Orders   int `json:"orders"`
-}
-
 type exposureSummary struct {
 	TotalOnline       int     `json:"total_online"`
 	TotalViews        int     `json:"total_views"`
@@ -59,6 +53,7 @@ type exposureItemDTO struct {
 	LastCoreEditAt     *string  `json:"last_core_edit_at"`
 	CooldownDaysLeft   int      `json:"cooldown_days_left"`
 	CanPolishNow       bool     `json:"can_polish_now"`
+	RelistRound        int      `json:"relist_round"`
 	Diagnosis          string   `json:"diagnosis"`
 	Suggestion         string   `json:"suggestion"`
 	OOSProtected       bool     `json:"oos_protected"`
@@ -152,7 +147,6 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 	nowUTC := db.NowUTC()
 	todayCST := nowUTC.In(cstZone).Format("2006-01-02")
 	cutoff7d := db.FormatUTCTime(nowUTC.Add(-7 * 24 * time.Hour))
-	cutoff30d := db.FormatUTCTime(nowUTC.Add(-30 * 24 * time.Hour))
 
 	conds := []string{"LOWER(status) = 'online'"}
 	args := []any{}
@@ -165,7 +159,8 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 
 	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT item_id, account_id, title, price_cny, COALESCE(exposure_count, 0), view_count, want_count,
-		       polished_at, last_core_edit_at, created_at, COALESCE(oos_protected, 0), pre_oos_price_cny
+		       polished_at, last_core_edit_at, created_at, COALESCE(oos_protected, 0), pre_oos_price_cny,
+		       COALESCE(relist_round, 0)
 		FROM platform_items
 		WHERE `+strings.Join(conds, " AND ")+`
 		ORDER BY id DESC
@@ -187,11 +182,12 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 		createdAt       sql.NullString
 		oosProtectedInt int
 		preOOSPrice     sql.NullFloat64
+		relistRound     int
 	}
 	var rawItems []rawItemRow
 	for rows.Next() {
 		var ri rawItemRow
-		if scanErr := rows.Scan(&ri.itemID, &ri.accountID, &ri.title, &ri.priceCNY, &ri.exposureCount, &ri.viewCount, &ri.wantCount, &ri.polishedAt, &ri.lastCoreEdit, &ri.createdAt, &ri.oosProtectedInt, &ri.preOOSPrice); scanErr != nil {
+		if scanErr := rows.Scan(&ri.itemID, &ri.accountID, &ri.title, &ri.priceCNY, &ri.exposureCount, &ri.viewCount, &ri.wantCount, &ri.polishedAt, &ri.lastCoreEdit, &ri.createdAt, &ri.oosProtectedInt, &ri.preOOSPrice, &ri.relistRound); scanErr != nil {
 			continue
 		}
 		rawItems = append(rawItems, ri)
@@ -418,6 +414,7 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 			LastCoreEditAt:     lastEditPtr,
 			CooldownDaysLeft:   cdDaysLeft,
 			CanPolishNow:       canPolishNow,
+			RelistRound:        ri.relistRound,
 			Diagnosis:          diag,
 			Suggestion:         sugg,
 			OOSProtected:       oosProtectedInt != 0,
@@ -443,42 +440,35 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 		return items[i].ItemID < items[j].ItemID
 	})
 
-	heatmap := make([]hourlyHeatBucket, 24)
-	for h := 0; h < 24; h++ {
-		heatmap[h].Hour = h
-	}
-	if hcRows, hcErr := s.Store.Reader().QueryContext(ctx, `
-		SELECT COALESCE(last_message_at, created_at) FROM chat_conversations
-		WHERE COALESCE(last_message_at, created_at) >= ?
-	`, cutoff30d); hcErr == nil {
-		for hcRows.Next() {
-			var raw string
-			if hcRows.Scan(&raw) == nil {
-				if t, pErr := db.ParseUTCTime(raw); pErr == nil {
-					heatmap[t.In(cstZone).Hour()].Consults++
-				}
-			}
-		}
-		_ = hcRows.Close()
-	}
-	if hoRows, hoErr := s.Store.Reader().QueryContext(ctx, `
-		SELECT COALESCE(paid_at, order_created_at, created_at) FROM orders
-		WHERE is_history = 0
-		  AND LOWER(COALESCE(status, '')) NOT IN ('unpaid', 'pending_pay', 'pending_payment', '待付款', 'closed', '已关闭', '交易关闭', 'cancelled', 'canceled', 'unknown')
-		  AND COALESCE(paid_at, order_created_at, created_at) >= ?
-	`, cutoff30d); hoErr == nil {
-		for hoRows.Next() {
-			var raw string
-			if hoRows.Scan(&raw) == nil {
-				if t, pErr := db.ParseUTCTime(raw); pErr == nil {
-					heatmap[t.In(cstZone).Hour()].Orders++
-				}
-			}
-		}
-		_ = hoRows.Close()
-	}
+	heatmap, recommendedHours := xianyu.ComputeHourlyHeatmap(ctx, s.Store.Reader(), nowUTC)
 
-	recommendedHours := computeRecommendedPolishHours(heatmap)
+	growthStats := map[string]int{
+		"running":          0,
+		"won":              0,
+		"rolled_back":      0,
+		"playbooks_active": 0,
+	}
+	if geRows, geErr := s.Store.Reader().QueryContext(ctx, `
+		SELECT LOWER(COALESCE(status, '')), COUNT(*)
+		FROM growth_experiments
+		GROUP BY LOWER(COALESCE(status, ''))
+	`); geErr == nil {
+		for geRows.Next() {
+			var st string
+			var cnt int
+			if geRows.Scan(&st, &cnt) == nil {
+				switch st {
+				case "running", "won", "rolled_back":
+					growthStats[st] += cnt
+				}
+			}
+		}
+		_ = geRows.Close()
+	}
+	var activePB int
+	if pbErr := s.Store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM optimization_playbooks WHERE active = 1`).Scan(&activePB); pbErr == nil {
+		growthStats["playbooks_active"] = activePB
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"summary":                  summary,
@@ -486,49 +476,8 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 		"playbooks":                defaultExposurePlaybooks,
 		"hourly_heatmap":           heatmap,
 		"recommended_polish_hours": recommendedHours,
+		"growth_experiments":       growthStats,
 	})
-}
-
-func computeRecommendedPolishHours(heatmap []hourlyHeatBucket) []int {
-	type scored struct {
-		hour  int
-		score int
-	}
-	totalActivity := 0
-	var list []scored
-	for _, b := range heatmap {
-		sc := b.Orders*3 + b.Consults
-		totalActivity += sc
-		if b.Hour >= 8 && b.Hour <= 22 && sc > 0 {
-			list = append(list, scored{hour: b.Hour, score: sc})
-		}
-	}
-	if totalActivity == 0 || len(list) == 0 {
-		return []int{9, 13, 20}
-	}
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].score != list[j].score {
-			return list[i].score > list[j].score
-		}
-		return list[i].hour < list[j].hour
-	})
-	seen := map[int]bool{}
-	var out []int
-	for _, s := range list {
-		recH := s.hour - 1
-		if recH < 8 {
-			recH = 8
-		}
-		if !seen[recH] {
-			seen[recH] = true
-			out = append(out, recH)
-		}
-		if len(out) >= 3 {
-			break
-		}
-	}
-	sort.Ints(out)
-	return out
 }
 
 func shouldSkipRecentlyPolished(polishedAt string, nowUTC time.Time, force bool, hasExplicitItems bool) bool {

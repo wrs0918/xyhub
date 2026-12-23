@@ -177,10 +177,44 @@ func Preflight(
 			pf.Warnings = append(pf.Warnings, fmt.Sprintf("余额查询失败: %v", err))
 		} else if bal != nil {
 			pf.Balance = bal
-			if bal.OK && bal.Amount != nil && up != nil && up.Price != nil {
-				needed := *up.Price * float64(quantity)
-				if *bal.Amount+1e-9 < needed {
-					return pf.block("insufficient_balance", fmt.Sprintf("上游余额不足（%.2f %s < 需 %.2f %s）", *bal.Amount, bal.Currency, needed, up.Currency))
+			if bal.OK && bal.Amount != nil {
+				balCurr := strings.ToUpper(strings.TrimSpace(bal.Currency))
+				if balCurr == "" {
+					balCurr = "CNY"
+				}
+				fx := 1.0
+				if ga, ok := adapter.(*GenericHTTPAdapter); ok {
+					fx = ga.FXRate()
+					if balCurr != "CNY" {
+						if _, hasExplicitFX := ToFloat(ga.ctx.Config["fx"]); !hasExplicitFX {
+							fx = 7.1
+						}
+					}
+				} else if balCurr != "CNY" {
+					fx = 7.1
+				}
+				isFreeItem := up != nil && up.Price != nil && *up.Price <= 0
+				if *bal.Amount <= 0 && !isFreeItem {
+					return pf.block("insufficient_balance", fmt.Sprintf("供货商账户余额不足 (%.2f %s)", *bal.Amount, balCurr))
+				}
+				if up != nil && up.Price != nil {
+					needed := *up.Price * float64(quantity)
+					upCurr := strings.ToUpper(strings.TrimSpace(up.Currency))
+					if upCurr == "" || upCurr == balCurr {
+						if *bal.Amount+1e-9 < needed {
+							return pf.block("insufficient_balance", fmt.Sprintf("上游余额不足（%.2f %s < 需 %.2f %s）", *bal.Amount, balCurr, needed, up.Currency))
+						}
+					} else if pf.CostCNY != nil && *pf.CostCNY > 0 {
+						balCNY := ConvertToCNY(*bal.Amount, balCurr, fx)
+						if balCNY+1e-9 < *pf.CostCNY {
+							return pf.block("insufficient_balance", fmt.Sprintf("上游余额不足（%.2f %s ≈ ¥%.2f < 需 ¥%.2f）", *bal.Amount, balCurr, balCNY, *pf.CostCNY))
+						}
+					}
+				} else if pf.CostCNY != nil && *pf.CostCNY > 0 {
+					balCNY := ConvertToCNY(*bal.Amount, balCurr, fx)
+					if balCNY+1e-9 < *pf.CostCNY {
+						return pf.block("insufficient_balance", fmt.Sprintf("上游余额不足（%.2f %s ≈ ¥%.2f < 需 ¥%.2f）", *bal.Amount, balCurr, balCNY, *pf.CostCNY))
+					}
 				}
 			} else if !bal.OK {
 				pf.Warnings = append(pf.Warnings, fmt.Sprintf("余额查询失败: %s", bal.Error))
@@ -209,6 +243,153 @@ type PurchaseOrderInput struct {
 	Quantity                int
 	IdempotencyKey          string
 	ExistingUpstreamOrderID string
+	PriorAmbiguous          bool
+}
+
+// ReconcileBeforePurchaseRetry queries upstream order history (when supported) before
+// retrying an ambiguous purchase so an already-succeeded/pending upstream order is recovered
+// without double-buying or being blocked by depleted post-purchase balance/stock.
+// Returns (delivery, nil) if already delivered, (nil, err) if pending or reconcile failed,
+// or (nil, nil) when it is safe to proceed with idempotent Purchase retry.
+func ReconcileBeforePurchaseRetry(
+	ctx context.Context,
+	adapter types.SupplierAdapter,
+	product *db.Product,
+	idemKey string,
+	orderNo string,
+) (*SupplierDelivery, error) {
+	if adapter == nil {
+		return nil, nil
+	}
+	histProvider, ok := adapter.(OrderHistoryProvider)
+	if !ok {
+		return nil, nil
+	}
+	orders, err := histProvider.ListOrders(ctx, 50)
+	if err != nil {
+		if se, ok := errors.AsType[*types.SupplierError](err); ok && se != nil && se.Code == "unsupported" {
+			return nil, nil
+		}
+		return nil, &types.SupplierError{
+			Code:      "upstream_reconcile_failed",
+			Ambiguous: true,
+			Message:   fmt.Sprintf("重试前上游订单对账失败（为防止重复扣款已暂停下单）: %v", err),
+		}
+	}
+
+	cleanIdem := strings.TrimSpace(idemKey)
+	cleanOrderNo := strings.TrimSpace(orderNo)
+	var matched *UpstreamOrder
+	for i := range orders {
+		uo := &orders[i]
+		uoIdem := strings.TrimSpace(uo.IdempotencyKey)
+		uoID := strings.TrimSpace(uo.UpstreamOrderID)
+		if (cleanIdem != "" && ((uoIdem != "" && strings.EqualFold(uoIdem, cleanIdem)) || (uoID != "" && strings.EqualFold(uoID, cleanIdem)))) ||
+			(cleanOrderNo != "" && uoIdem != "" && strings.EqualFold(uoIdem, cleanOrderNo)) {
+			matched = uo
+			break
+		}
+	}
+	if matched == nil {
+		return nil, nil
+	}
+
+	st := strings.ToLower(strings.TrimSpace(matched.Status))
+	oid := strings.TrimSpace(matched.UpstreamOrderID)
+	switch st {
+	case "delivered", "completed", "success", "finished", "done":
+		if strings.TrimSpace(matched.Content) != "" {
+			return &SupplierDelivery{
+				Content:         matched.Content,
+				UpstreamOrderID: oid,
+				CostCNY:         matched.CostCNY,
+				UpstreamStatus:  st,
+			}, nil
+		}
+		if adapter.Capabilities().OrderLookup && oid != "" {
+			looked, lErr := adapter.LookupOrder(ctx, oid)
+			if lErr == nil && looked != nil && looked.Status == "delivered" && strings.TrimSpace(looked.Content) != "" {
+				resOID := strings.TrimSpace(looked.UpstreamOrderID)
+				if resOID == "" {
+					resOID = oid
+				}
+				rawSt := strings.TrimSpace(looked.RawStatus)
+				if rawSt == "" {
+					rawSt = st
+				}
+				cost := looked.CostCNY
+				if cost == nil {
+					cost = matched.CostCNY
+				}
+				return &SupplierDelivery{
+					Content:         looked.Content,
+					UpstreamOrderID: resOID,
+					CostCNY:         cost,
+					UpstreamStatus:  rawSt,
+				}, nil
+			}
+			rawSt := st
+			if looked != nil && strings.TrimSpace(looked.RawStatus) != "" {
+				rawSt = looked.RawStatus
+			}
+			msg := fmt.Sprintf("上游订单 %s 尚未完成发货（状态 %s），稍后重试", oid, rawSt)
+			if lErr != nil {
+				msg = fmt.Sprintf("上游订单 %s 已匹配但回查详情失败（为防止重复下单已保留单号）: %v", oid, lErr)
+			}
+			return nil, &types.SupplierError{
+				Code:            "pending_delivery",
+				UpstreamOrderID: oid,
+				RawStatus:       rawSt,
+				Message:         msg,
+			}
+		}
+		if oid != "" {
+			return nil, &types.SupplierError{
+				Code:            "pending_delivery",
+				UpstreamOrderID: oid,
+				RawStatus:       st,
+				Message:         fmt.Sprintf("上游订单 %s 已匹配且状态为 %s，但列表未含发货内容且未配置回查接口，请人工核查", oid, st),
+			}
+		}
+		return nil, &types.SupplierError{
+			Code:      "pending_delivery",
+			RawStatus: st,
+			Message:   fmt.Sprintf("上游订单已匹配（幂等键 %s，状态 %s）但缺少发货内容，已拦截防重下单", cleanIdem, st),
+		}
+
+	case "pending", "processing", "pending_activation", "pending_approval", "awaiting_approval", "approval_pending", "created", "paid":
+		return nil, &types.SupplierError{
+			Code:            "pending_delivery",
+			UpstreamOrderID: oid,
+			RawStatus:       st,
+			Message:         fmt.Sprintf("上游订单 %s 已创建并处于 %s 状态，等待发货", oid, st),
+		}
+
+	case "cancelled", "canceled", "failed", "refunded", "rejected", "expired":
+		return nil, nil
+	}
+
+	if strings.TrimSpace(matched.Content) != "" {
+		rawSt := st
+		if rawSt == "" {
+			rawSt = "delivered"
+		}
+		return &SupplierDelivery{
+			Content:         matched.Content,
+			UpstreamOrderID: oid,
+			CostCNY:         matched.CostCNY,
+			UpstreamStatus:  rawSt,
+		}, nil
+	}
+	if oid != "" {
+		return nil, &types.SupplierError{
+			Code:            "pending_delivery",
+			UpstreamOrderID: oid,
+			RawStatus:       st,
+			Message:         fmt.Sprintf("上游订单 %s 已存在（状态 %s），等待确认", oid, st),
+		}
+	}
+	return nil, nil
 }
 
 // PurchaseForOrder buys from the configured supplier with Fail-Closed preflight,
@@ -232,7 +413,12 @@ func PurchaseForOrder(
 		qty = 1
 	}
 
-	// Recovery path: if an upstream order ID already exists, look it up instead of buying again!
+	idemKey := strings.TrimSpace(in.IdempotencyKey)
+	if idemKey == "" {
+		idemKey = MakeIdempotencyKey(in.OrderNo)
+	}
+
+	// Recovery path 1: if an upstream order ID already exists, look it up instead of buying again!
 	if strings.TrimSpace(in.ExistingUpstreamOrderID) != "" && adapter.Capabilities().OrderLookup {
 		looked, err := adapter.LookupOrder(ctx, in.ExistingUpstreamOrderID)
 		if err != nil {
@@ -257,11 +443,20 @@ func PurchaseForOrder(
 		return nil, &types.SupplierError{
 			Code:            "pending_delivery",
 			UpstreamOrderID: in.ExistingUpstreamOrderID,
+			RawStatus:       looked.RawStatus,
 			Message:         fmt.Sprintf("上游订单 %s 尚未发货（状态 %s），稍后重试", in.ExistingUpstreamOrderID, looked.RawStatus),
 		}
 	}
 
-	pf := Preflight(ctx, adapter, product, in.AmountCNY, qty, false)
+	// Recovery path 2: if a prior attempt was ambiguous (5xx/network), reconcile BEFORE Preflight
+	// so an already-succeeded purchase isn't blocked by depleted balance or last-item OOS.
+	if in.PriorAmbiguous && strings.TrimSpace(in.ExistingUpstreamOrderID) == "" {
+		if del, recErr := ReconcileBeforePurchaseRetry(ctx, adapter, product, idemKey, in.OrderNo); recErr != nil || del != nil {
+			return del, recErr
+		}
+	}
+
+	pf := Preflight(ctx, adapter, product, in.AmountCNY, qty, true)
 	if !pf.OK {
 		code := pf.BlockedReason
 		if code == "" {
@@ -270,10 +465,6 @@ func PurchaseForOrder(
 		return nil, &types.SupplierError{Code: code, StatusCode: pf.StatusCode, Message: pf.Error}
 	}
 
-	idemKey := strings.TrimSpace(in.IdempotencyKey)
-	if idemKey == "" {
-		idemKey = MakeIdempotencyKey(in.OrderNo)
-	}
 	res, err := adapter.Purchase(ctx, types.PurchaseRequest{
 		SKU:            strings.TrimSpace(product.UpstreamSKU),
 		Quantity:       qty,
@@ -295,6 +486,7 @@ func PurchaseForOrder(
 		return nil, &types.SupplierError{
 			Code:            "pending_delivery",
 			UpstreamOrderID: res.UpstreamOrderID,
+			RawStatus:       res.RawStatus,
 			Message:         fmt.Sprintf("上游订单 %s 已创建但尚未发货（状态 %s），稍后将自动回查", res.UpstreamOrderID, res.RawStatus),
 		}
 	}

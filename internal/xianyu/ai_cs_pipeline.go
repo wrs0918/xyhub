@@ -2,6 +2,7 @@ package xianyu
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/wrs0918/xyhub/internal/db"
 	"log/slog"
@@ -24,6 +25,7 @@ type AICSTestInput struct {
 	BargainEnabled  *bool             `json:"bargain_enabled"`
 	UpstreamCostCNY float64           `json:"upstream_cost_cny"`
 	ItemDescription string            `json:"item_description"`
+	FAQGuide        string            `json:"faq_guide,omitempty"`
 	InStock         *bool             `json:"in_stock"`
 	History         []AICSHistoryTurn `json:"history"`
 }
@@ -67,6 +69,7 @@ func RunAICSTest(ctx context.Context, store *db.Store, cfg AICSConfig, in AICSTe
 		ItemPriceCNY:      in.ItemPrice,
 		InStock:           inStock,
 		PublicDescription: strings.TrimSpace(in.ItemDescription),
+		FAQGuide:          strings.TrimSpace(in.FAQGuide),
 	}
 
 	promptMsgs := BuildAICSMessages(cfg, pub, in.History, msg, intent, buyerOffer, floorPrice, bargainingAllowed)
@@ -252,22 +255,25 @@ func ShouldProcessIncomingMessage(direction, msgType, content, senderID, myUID s
 
 // IncomingAutoReplyRequest describes an incoming live chat message to evaluate through the auto-reply pipeline.
 type IncomingAutoReplyRequest struct {
-	AccountDBID    int64
-	MyUID          string
-	SellerNickname string
-	ConversationID string
-	PeerID         string
-	BuyerNick      string
-	ItemID         string
-	Direction      string
-	MsgType        string
-	Content        string
-	Payload        map[string]any
-	IsPaidEvent    bool
-	FallbackAI     AIConfig
-	SendTextFn     func(ctx context.Context, accountID int64, conversationID, peerID, text string) (string, error)
-	NotifyFn       func(ctx context.Context, event, title, markdown string)
-	NowUTC         time.Time
+	AccountDBID       int64
+	MessageDBID       int64
+	MyUID             string
+	SellerNickname    string
+	ConversationID    string
+	PeerID            string
+	BuyerNick         string
+	ItemID            string
+	Direction         string
+	MsgType           string
+	Content           string
+	Payload           map[string]any
+	IsPaidEvent       bool
+	FallbackAI        AIConfig
+	SendTextFn        func(ctx context.Context, accountID int64, conversationID, peerID, text string) (string, error)
+	NotifyFn          func(ctx context.Context, event, title, markdown string)
+	TranscribeAudioFn func(ctx context.Context, store *db.Store, fallbackAI AIConfig, payload map[string]any) (string, error)
+	AnalyzeImageFn    func(ctx context.Context, aiCfg AIConfig, imageURL, hint string) (string, error)
+	NowUTC            time.Time
 }
 
 // AutoReplyOutcome reports what action ProcessIncomingAutoReply took.
@@ -294,19 +300,197 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 		nowUTC = db.NowUTC()
 	}
 
+	if req.IsPaidEvent || strings.ToLower(strings.TrimSpace(req.Direction)) != "in" {
+		return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+	}
+	cleanSender := stripGoofishDomain(req.PeerID)
+	cleanMe := stripGoofishDomain(req.MyUID)
+	if cleanMe != "" && cleanSender != "" && cleanSender == cleanMe {
+		return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+	}
+
+	msgType := strings.ToLower(strings.TrimSpace(req.MsgType))
 	effContent := strings.TrimSpace(req.Content)
-	if strings.EqualFold(req.MsgType, "audio") && (effContent == "" || isMediaPlaceholder(effContent)) && req.Payload != nil {
+	if msgType == "audio" && (effContent == "" || isMediaPlaceholder(effContent)) && req.Payload != nil {
 		if tr := strings.TrimSpace(mapStr(req.Payload, "transcript")); tr != "" {
 			effContent = tr
 		}
 	}
 
-	// (a) Filter out non-buyer / system / empty / card messages.
-	if !ShouldProcessIncomingMessage(req.Direction, req.MsgType, effContent, req.PeerID, req.MyUID, req.IsPaidEvent) {
+	cid := stripGoofishDomain(req.ConversationID)
+	var alreadyPaused bool
+	var preloadedCfg *AICSConfig
+	multimodalFallback := ""
+
+	switch msgType {
+	case "text":
+		if !ShouldProcessIncomingMessage(req.Direction, req.MsgType, effContent, req.PeerID, req.MyUID, req.IsPaidEvent) {
+			return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+		}
+	case "audio":
+		if effContent != "" && !isMediaPlaceholder(effContent) {
+			if !ShouldProcessIncomingMessage(req.Direction, req.MsgType, effContent, req.PeerID, req.MyUID, req.IsPaidEvent) {
+				return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+			}
+			break
+		}
+		if req.SendTextFn == nil && req.NotifyFn == nil {
+			return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+		}
+		audioURL := ExtractAudioURLFromPayload(req.Payload)
+		if audioURL == "" {
+			return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+		}
+		if cid == "" {
+			return AutoReplyOutcome{SkippedReason: "empty_conversation_id"}
+		}
+		alreadyPaused, _ = IsConversationAIPaused(ctx, store, req.AccountDBID, cid, nowUTC)
+		if alreadyPaused {
+			return AutoReplyOutcome{SkippedReason: "human_takeover_paused"}
+		}
+		cfg := LoadAICSConfig(ctx, store, req.FallbackAI)
+		preloadedCfg = &cfg
+
+		transcribed := ""
+		if !alreadyPaused && req.SendTextFn != nil {
+			if !AllowAutoReply(ctx, store, req.AccountDBID, cid, cfg.RateLimitPerMin, nowUTC) {
+				return AutoReplyOutcome{SkippedReason: "rate_limited"}
+			}
+			if ok, reason := CanSpendAutoReplyBudget(req.AccountDBID, cid, nowUTC, cfg); !ok {
+				buyerLabel := firstNonEmpty(strings.TrimSpace(req.BuyerNick), strings.TrimSpace(req.PeerID))
+				dispatchMultimodalAlert(req, cid, "buyer_voice_alert", "买家发送了语音消息（待查看）",
+					fmt.Sprintf("**买家**：%s\n**会话**：`%s`\n**说明**：收到未附带平台文字转写的语音消息，请及时查看处理。", buyerLabel, cid))
+				return AutoReplyOutcome{SkippedReason: reason}
+			}
+			transcribeFn := req.TranscribeAudioFn
+			if transcribeFn == nil {
+				transcribeFn = TranscribeChatAudio
+			}
+			tr, tErr := transcribeFn(ctx, store, cfg.ToAIConfig(), req.Payload)
+			if tErr == nil && strings.TrimSpace(tr) != "" {
+				transcribed = strings.TrimSpace(tr)
+			}
+		}
+		if transcribed != "" {
+			effContent = transcribed
+			persistAudioTranscriptToDB(ctx, store, req.AccountDBID, cid, req.MessageDBID, transcribed)
+			if !ShouldProcessIncomingMessage(req.Direction, "text", effContent, req.PeerID, req.MyUID, req.IsPaidEvent) {
+				return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+			}
+		} else {
+			buyerLabel := firstNonEmpty(strings.TrimSpace(req.BuyerNick), strings.TrimSpace(req.PeerID))
+			dispatchMultimodalAlert(req, cid, "buyer_voice_alert", "买家发送了语音消息（待查看）",
+				fmt.Sprintf("**买家**：%s\n**会话**：`%s`\n**说明**：收到未附带平台文字转写的语音消息，请及时查看处理。", buyerLabel, cid))
+			return sendMultimodalHoldingReply(ctx, store, req, cid, cfg, alreadyPaused, false,
+				"亲您好，已收到您的语音消息，暂时未能自动识别语音内容，方便的话请发文字说明，或稍等人工客服上线为您回复～", nowUTC)
+		}
+	case "image":
+		if detectPaidEvent(effContent) {
+			return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+		}
+		if req.SendTextFn == nil && req.NotifyFn == nil {
+			return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+		}
+		if cid == "" {
+			return AutoReplyOutcome{SkippedReason: "empty_conversation_id"}
+		}
+		alreadyPaused, _ = IsConversationAIPaused(ctx, store, req.AccountDBID, cid, nowUTC)
+		if alreadyPaused {
+			return AutoReplyOutcome{SkippedReason: "human_takeover_paused"}
+		}
+		cfg := LoadAICSConfig(ctx, store, req.FallbackAI)
+		preloadedCfg = &cfg
+		urls := ExtractImageURLsFromPayload(req.Payload)
+		visionDesc := ""
+		if !alreadyPaused && req.SendTextFn != nil && cfg.AIEnabled && cfg.AICSEnabled && cfg.ToAIConfig().IsConfigured() && len(urls) > 0 {
+			if !AllowAutoReply(ctx, store, req.AccountDBID, cid, cfg.RateLimitPerMin, nowUTC) {
+				return AutoReplyOutcome{SkippedReason: "rate_limited"}
+			}
+			if ok, reason := CanSpendAutoReplyBudget(req.AccountDBID, cid, nowUTC, cfg); !ok {
+				buyerLabel := firstNonEmpty(strings.TrimSpace(req.BuyerNick), strings.TrimSpace(req.PeerID))
+				detail := fmt.Sprintf("**买家**：%s\n**会话**：`%s`\n**消息**：买家发送了图片消息，请及时核实处理。", buyerLabel, cid)
+				if len(urls) > 0 {
+					detail += fmt.Sprintf("\n**图片链接**：%s", urls[0])
+				}
+				dispatchMultimodalAlert(req, cid, "buyer_media_alert", "买家发送了图片消息", detail)
+				return AutoReplyOutcome{SkippedReason: reason}
+			}
+			analyzeFn := req.AnalyzeImageFn
+			if analyzeFn == nil {
+				analyzeFn = func(c context.Context, ac AIConfig, u, h string) (string, error) {
+					return AnalyzeImageWithVision(c, ac, u, h, nil)
+				}
+			}
+			if desc, vErr := analyzeFn(ctx, cfg.ToAIConfig(), urls[0], effContent); vErr == nil && strings.TrimSpace(desc) != "" {
+				visionDesc = strings.TrimSpace(desc)
+			}
+		}
+		if visionDesc != "" {
+			effContent = "[买家发送了图片] 图片内容识别：" + visionDesc
+			multimodalFallback = "image"
+		} else {
+			buyerLabel := firstNonEmpty(strings.TrimSpace(req.BuyerNick), strings.TrimSpace(req.PeerID))
+			detail := fmt.Sprintf("**买家**：%s\n**会话**：`%s`\n**消息**：买家发送了图片消息，请及时核实处理。", buyerLabel, cid)
+			if len(urls) > 0 {
+				detail += fmt.Sprintf("\n**图片链接**：%s", urls[0])
+			}
+			dispatchMultimodalAlert(req, cid, "buyer_media_alert", "买家发送了图片消息", detail)
+			return sendMultimodalHoldingReply(ctx, store, req, cid, cfg, alreadyPaused, false,
+				"亲您好，已收到您发送的图片，已通知人工客服为您核实处理，请稍候～", nowUTC)
+		}
+	case "video":
+		if detectPaidEvent(effContent) {
+			return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+		}
+		if req.SendTextFn == nil && req.NotifyFn == nil {
+			return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
+		}
+		if cid == "" {
+			return AutoReplyOutcome{SkippedReason: "empty_conversation_id"}
+		}
+		alreadyPaused, _ = IsConversationAIPaused(ctx, store, req.AccountDBID, cid, nowUTC)
+		if alreadyPaused {
+			return AutoReplyOutcome{SkippedReason: "human_takeover_paused"}
+		}
+		cfg := LoadAICSConfig(ctx, store, req.FallbackAI)
+		preloadedCfg = &cfg
+		videoURL, snapshotURL := ExtractVideoInfoFromPayload(req.Payload)
+		buyerLabel := firstNonEmpty(strings.TrimSpace(req.BuyerNick), strings.TrimSpace(req.PeerID))
+		detail := fmt.Sprintf("**买家**：%s\n**会话**：`%s`\n**消息**：买家发送了视频消息，请及时查看处理。", buyerLabel, cid)
+		if videoURL != "" {
+			detail += fmt.Sprintf("\n**视频链接**：%s", videoURL)
+		}
+		dispatchMultimodalAlert(req, cid, "buyer_media_alert", "买家发送了视频消息", detail)
+
+		visionDesc := ""
+		if snapshotURL != "" && !alreadyPaused && req.SendTextFn != nil && cfg.AIEnabled && cfg.AICSEnabled && cfg.ToAIConfig().IsConfigured() {
+			if !AllowAutoReply(ctx, store, req.AccountDBID, cid, cfg.RateLimitPerMin, nowUTC) {
+				return AutoReplyOutcome{SkippedReason: "rate_limited"}
+			}
+			if ok, reason := CanSpendAutoReplyBudget(req.AccountDBID, cid, nowUTC, cfg); !ok {
+				return AutoReplyOutcome{SkippedReason: reason}
+			}
+			analyzeFn := req.AnalyzeImageFn
+			if analyzeFn == nil {
+				analyzeFn = func(c context.Context, ac AIConfig, u, h string) (string, error) {
+					return AnalyzeImageWithVision(c, ac, u, h, nil)
+				}
+			}
+			if desc, vErr := analyzeFn(ctx, cfg.ToAIConfig(), snapshotURL, effContent); vErr == nil && strings.TrimSpace(desc) != "" {
+				visionDesc = strings.TrimSpace(desc)
+			}
+		}
+		if visionDesc != "" {
+			effContent = "[买家发送了视频] 视频封面识别：" + visionDesc
+			multimodalFallback = "video"
+		} else {
+			return sendMultimodalHoldingReply(ctx, store, req, cid, cfg, alreadyPaused, false,
+				"亲您好，已收到您发送的视频消息，已通知人工客服尽快为您查看处理，请稍候～", nowUTC)
+		}
+	default:
 		return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
 	}
 
-	cid := stripGoofishDomain(req.ConversationID)
 	if cid == "" {
 		return AutoReplyOutcome{SkippedReason: "empty_conversation_id"}
 	}
@@ -316,12 +500,30 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 	intent, buyerOffer, bulkQty := ClassifyBuyerIntent(effContent)
 	maybeTriggerSellerAlert(req, cid, effContent, intent, bulkQty)
 
-	// (b) Check Human Takeover Pause: if paused, skip auto-reply completely!
-	if paused, _ := IsConversationAIPaused(ctx, store, req.AccountDBID, cid, nowUTC); paused {
+	if preloadedCfg == nil {
+		alreadyPaused, _ = IsConversationAIPaused(ctx, store, req.AccountDBID, cid, nowUTC)
+	}
+	if intent == IntentHumanHandover || intent == IntentRefundDispute {
+		if _, pErr := PauseConversationForEscalation(ctx, store, req.AccountDBID, cid, req.PeerID, req.BuyerNick, req.ItemID, nowUTC); pErr != nil {
+			slog.Warn("pause conversation for escalation failed", "account_id", req.AccountDBID, "conversation_id", cid, "intent", intent, "err", pErr)
+		}
+	}
+
+	// (b) Check Human Takeover Pause: if already paused before this turn, skip auto-reply completely!
+	if alreadyPaused {
 		return AutoReplyOutcome{SkippedReason: "human_takeover_paused", Intent: intent}
 	}
 
-	cfg := LoadAICSConfig(ctx, store, req.FallbackAI)
+	if req.SendTextFn == nil {
+		return AutoReplyOutcome{SkippedReason: "no_sender", Intent: intent}
+	}
+
+	var cfg AICSConfig
+	if preloadedCfg != nil {
+		cfg = *preloadedCfg
+	} else {
+		cfg = LoadAICSConfig(ctx, store, req.FallbackAI)
+	}
 
 	// (c) Per-conversation rate limit / loop guard.
 	if !AllowAutoReply(ctx, store, req.AccountDBID, cid, cfg.RateLimitPerMin, nowUTC) {
@@ -357,12 +559,12 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 		floor, bargainingAllowed = HoldFirstBargain(intent, history, pub.ItemPriceCNY, floor, bargainingAllowed)
 		floorPrice = floor
 
-		if intent == IntentHumanHandover {
+		if intent == IntentHumanHandover || intent == IntentRefundDispute {
 			if ok, reason := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); !ok {
 				return AutoReplyOutcome{SkippedReason: reason, Intent: intent, FloorPrice: floor}
 			}
 			budgetReserved = true
-			replyText = localFallbackCSReply(IntentHumanHandover, pub, floor, bargainingAllowed, buyerOffer)
+			replyText = localFallbackCSReply(intent, pub, floor, bargainingAllowed, buyerOffer)
 			replySource = "ai_cs"
 		} else if cfg.ToAIConfig().IsConfigured() {
 			// Pre-deduct daily/consecutive/per-min budget BEFORE calling paid LLM API.
@@ -392,6 +594,17 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 	}
 
 	if strings.TrimSpace(replyText) == "" {
+		if multimodalFallback == "image" {
+			buyerLabel := firstNonEmpty(strings.TrimSpace(req.BuyerNick), strings.TrimSpace(req.PeerID))
+			dispatchMultimodalAlert(req, cid, "buyer_media_alert", "买家发送了图片消息",
+				fmt.Sprintf("**买家**：%s\n**会话**：`%s`\n**消息**：%s", buyerLabel, cid, truncateRunes(effContent, 200)))
+			return sendMultimodalHoldingReply(ctx, store, req, cid, cfg, alreadyPaused, budgetReserved,
+				"亲您好，已收到您发送的图片，已通知人工客服为您核实处理，请稍候～", nowUTC)
+		}
+		if multimodalFallback == "video" {
+			return sendMultimodalHoldingReply(ctx, store, req, cid, cfg, alreadyPaused, budgetReserved,
+				"亲您好，已收到您发送的视频消息，已通知人工客服尽快为您查看处理，请稍候～", nowUTC)
+		}
 		return AutoReplyOutcome{SkippedReason: "no_rule_or_ai_disabled", Intent: intent, FloorPrice: floorPrice}
 	}
 
@@ -409,41 +622,7 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 		RecordAutoReplySent(req.AccountDBID, cid, nowUTC)
 	}
 
-	replyAt := db.NowUTC()
-	if !req.NowUTC.IsZero() {
-		replyAt = req.NowUTC
-	}
-	replyExtID := strings.TrimSpace(serverMsgID)
-	if replyExtID == "" {
-		replyExtID = "autoreply-" + GenerateUUID()
-	}
-	if store != nil && store.DB != nil {
-		if _, mErr := UpsertChatMessage(ctx, store, req.AccountDBID, NormalizedMessage{
-			ExternalID: replyExtID,
-			SessionID:  cid,
-			SenderID:   req.MyUID,
-			SenderNick: req.SellerNickname,
-			ItemID:     req.ItemID,
-			Direction:  "out",
-			Content:    replyText,
-			Type:       "text",
-			Payload:    map[string]any{"peer_read": false},
-			CreatedAt:  &replyAt,
-		}, "auto"); mErr != nil {
-			slog.Warn("persist auto-reply chat message failed", "account_id", req.AccountDBID, "conversation_id", cid, "err", mErr)
-		}
-		if cErr := UpsertChatConversation(ctx, store, req.AccountDBID, NormalizedSession{
-			ConversationID:       cid,
-			PeerID:               req.PeerID,
-			ItemID:               req.ItemID,
-			LastMessage:          replyText,
-			LastMessageAt:        &replyAt,
-			LastMessageDirection: "out",
-			Unread:               0,
-		}); cErr != nil {
-			slog.Warn("persist auto-reply chat conversation failed", "account_id", req.AccountDBID, "conversation_id", cid, "err", cErr)
-		}
-	}
+	persistAutoReplyToDB(ctx, store, req, cid, serverMsgID, replyText, nowUTC)
 
 	return AutoReplyOutcome{
 		Replied:            true,
@@ -453,6 +632,203 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 		FloorPrice:         floorPrice,
 		TriggeredGuardrail: triggeredGuardrail,
 	}
+}
+
+func persistAutoReplyToDB(ctx context.Context, store *db.Store, req IncomingAutoReplyRequest, cid, serverMsgID, replyText string, nowUTC time.Time) {
+	if store == nil || store.DB == nil {
+		return
+	}
+	replyAt := db.NowUTC()
+	if !nowUTC.IsZero() && !req.NowUTC.IsZero() {
+		replyAt = req.NowUTC
+	}
+	replyExtID := strings.TrimSpace(serverMsgID)
+	if replyExtID == "" {
+		replyExtID = "autoreply-" + GenerateUUID()
+	}
+	if _, mErr := UpsertChatMessage(ctx, store, req.AccountDBID, NormalizedMessage{
+		ExternalID: replyExtID,
+		SessionID:  cid,
+		SenderID:   req.MyUID,
+		SenderNick: req.SellerNickname,
+		ItemID:     req.ItemID,
+		Direction:  "out",
+		Content:    replyText,
+		Type:       "text",
+		Payload:    map[string]any{"peer_read": false},
+		CreatedAt:  &replyAt,
+	}, "auto"); mErr != nil {
+		slog.Warn("persist auto-reply chat message failed", "account_id", req.AccountDBID, "conversation_id", cid, "err", mErr)
+	}
+	if cErr := UpsertChatConversation(ctx, store, req.AccountDBID, NormalizedSession{
+		ConversationID:       cid,
+		PeerID:               req.PeerID,
+		ItemID:               req.ItemID,
+		LastMessage:          replyText,
+		LastMessageAt:        &replyAt,
+		LastMessageDirection: "out",
+		Unread:               0,
+	}); cErr != nil {
+		slog.Warn("persist auto-reply chat conversation failed", "account_id", req.AccountDBID, "conversation_id", cid, "err", cErr)
+	}
+}
+
+func sendMultimodalHoldingReply(
+	ctx context.Context,
+	store *db.Store,
+	req IncomingAutoReplyRequest,
+	cid string,
+	cfg AICSConfig,
+	alreadyPaused bool,
+	budgetReserved bool,
+	holdingText string,
+	nowUTC time.Time,
+) AutoReplyOutcome {
+	if alreadyPaused {
+		return AutoReplyOutcome{SkippedReason: "human_takeover_paused"}
+	}
+	if req.SendTextFn == nil {
+		return AutoReplyOutcome{SkippedReason: "no_sender"}
+	}
+	if !cfg.AIEnabled || !cfg.AICSEnabled {
+		return AutoReplyOutcome{SkippedReason: "no_rule_or_ai_disabled"}
+	}
+	if !budgetReserved {
+		if !AllowAutoReply(ctx, store, req.AccountDBID, cid, cfg.RateLimitPerMin, nowUTC) {
+			return AutoReplyOutcome{SkippedReason: "rate_limited"}
+		}
+		if ok, reason := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); !ok {
+			return AutoReplyOutcome{SkippedReason: reason}
+		}
+	}
+	replyText, _ := SanitizeAICompliance(ctx, store, holdingText)
+	if strings.TrimSpace(replyText) == "" {
+		replyText = holdingText
+	}
+	RecordAutoOutbound(req.AccountDBID, cid, replyText)
+	serverMsgID, err := req.SendTextFn(ctx, req.AccountDBID, cid, req.PeerID, replyText)
+	if err != nil {
+		return AutoReplyOutcome{SkippedReason: "send_failed"}
+	}
+	persistAutoReplyToDB(ctx, store, req, cid, serverMsgID, replyText, nowUTC)
+	return AutoReplyOutcome{
+		Replied:   true,
+		Source:    "ai_cs",
+		ReplyText: replyText,
+	}
+}
+
+func persistAudioTranscriptToDB(ctx context.Context, store *db.Store, accountDBID int64, cid string, msgDBID int64, transcript string) {
+	if store == nil || store.DB == nil || strings.TrimSpace(transcript) == "" {
+		return
+	}
+	var (
+		targetID    int64
+		payloadJSON string
+		qErr        error
+	)
+	if msgDBID > 0 {
+		qErr = store.DB.QueryRowContext(ctx, `
+			SELECT id, COALESCE(payload_json, '{}') FROM messages WHERE id = ? LIMIT 1
+		`, msgDBID).Scan(&targetID, &payloadJSON)
+	} else {
+		qErr = store.DB.QueryRowContext(ctx, `
+			SELECT id, COALESCE(payload_json, '{}') FROM messages
+			WHERE account_id = ? AND conversation_id = ? AND msg_type = 'audio'
+			ORDER BY id DESC LIMIT 1
+		`, accountDBID, cid).Scan(&targetID, &payloadJSON)
+	}
+	if qErr != nil || targetID <= 0 {
+		return
+	}
+	payload := make(map[string]any)
+	if strings.TrimSpace(payloadJSON) != "" {
+		_ = UnmarshalJSONPreserveInts([]byte(payloadJSON), &payload)
+		if payload == nil {
+			payload = make(map[string]any)
+		}
+	}
+	payload["transcript"] = strings.TrimSpace(transcript)
+	raw, mErr := json.Marshal(payload)
+	if mErr != nil {
+		return
+	}
+	if _, uErr := store.DB.ExecContext(ctx, `UPDATE messages SET payload_json = ? WHERE id = ?`, string(raw), targetID); uErr != nil {
+		slog.Warn("persist audio transcript failed", "message_id", targetID, "err", uErr)
+	}
+}
+
+func dispatchMultimodalAlert(req IncomingAutoReplyRequest, cid, event, title, detail string) {
+	if req.NotifyFn == nil {
+		return
+	}
+	if !shouldSendAlertWithCooldown(req.AccountDBID, cid, event, 10*time.Minute) {
+		return
+	}
+	notifyFn := req.NotifyFn
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		notifyFn(bgCtx, event, title, detail)
+	}()
+}
+
+// CanSpendAutoReplyBudget performs a non-mutating check of per-minute rate limit,
+// per-conversation daily cap, global daily cap, and consecutive auto-reply limit
+// before invoking paid multimodal (Whisper/Vision) or chat LLM APIs.
+func CanSpendAutoReplyBudget(accountDBID int64, conversationID string, nowUTC time.Time, cfg AICSConfig) (bool, string) {
+	cid := stripGoofishDomain(conversationID)
+	if cid == "" {
+		return false, "invalid_conversation"
+	}
+	if nowUTC.IsZero() {
+		nowUTC = db.NowUTC()
+	}
+	maxPerMin := cfg.RateLimitPerMin
+	if maxPerMin <= 0 {
+		maxPerMin = defaultRateLimitPerMin
+	}
+	maxDailyConv := cfg.MaxDailyPerConv
+	if maxDailyConv <= 0 {
+		maxDailyConv = defaultMaxDailyPerConv
+	}
+	maxDailyGlobal := cfg.MaxDailyGlobal
+	if maxDailyGlobal <= 0 {
+		maxDailyGlobal = defaultMaxDailyGlobal
+	}
+	maxConsec := cfg.MaxConsecutiveAuto
+	if maxConsec <= 0 {
+		maxConsec = defaultMaxConsecutiveAuto
+	}
+
+	key := fmt.Sprintf("%d:%s", accountDBID, cid)
+	day := nowUTC.UTC().Format("2006-01-02")
+	cutoff := nowUTC.Add(-1 * time.Minute)
+
+	rateLimitMu.Lock()
+	defer rateLimitMu.Unlock()
+
+	if dailyBudgetDay == day {
+		if dailyConvCount[key] >= maxDailyConv {
+			return false, "daily_conv_limit"
+		}
+		if dailyGlobalCount >= maxDailyGlobal {
+			return false, "daily_global_limit"
+		}
+	}
+	if consecutiveAutoCount[key] >= maxConsec {
+		return false, "consecutive_auto_limit"
+	}
+	recent := 0
+	for _, ts := range rateLimitMap[key] {
+		if ts.After(cutoff) {
+			recent++
+		}
+	}
+	if recent >= maxPerMin {
+		return false, "rate_limited"
+	}
+	return true, ""
 }
 
 func maybeTriggerSellerAlert(req IncomingAutoReplyRequest, cid, content, intent string, bulkQty int) {

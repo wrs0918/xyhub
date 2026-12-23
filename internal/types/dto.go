@@ -43,6 +43,7 @@ type UpstreamProduct struct {
 	RequiresEmail        bool           `json:"requires_email"`
 	DeliveryType         string         `json:"delivery_type"`
 	ImageURL             string         `json:"image_url"`
+	ProductURL           string         `json:"product_url,omitempty"`
 	Description          string         `json:"description,omitempty"`
 	DeliveryInstructions string         `json:"delivery_instructions,omitempty"`
 	Category             string         `json:"category,omitempty"`
@@ -91,6 +92,7 @@ type SupplierError struct {
 	StatusCode      int
 	Ambiguous       bool
 	UpstreamOrderID string
+	RawStatus       string
 }
 
 func (e *SupplierError) Error() string {

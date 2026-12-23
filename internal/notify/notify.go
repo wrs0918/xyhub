@@ -369,6 +369,11 @@ func containsString(items []string, target string) bool {
 			(target == "order_failed" && item == "fulfillment_failed") {
 			return true
 		}
+		// Route supplier low-balance alerts to users subscribed to low_stock or watchdog_alert as well.
+		if target == "supplier_low_balance" &&
+			(item == "low_stock" || item == "watchdog_alert") {
+			return true
+		}
 	}
 	return false
 }

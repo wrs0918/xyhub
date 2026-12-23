@@ -22,6 +22,7 @@ type AICSPublicItemContext struct {
 	InStock           bool    `json:"in_stock"`
 	StockStatus       string  `json:"stock_status"`
 	PublicDescription string  `json:"public_description"`
+	FAQGuide          string  `json:"faq_guide,omitempty"`
 	WarrantyLabel     string  `json:"warranty_label"`
 }
 
@@ -93,6 +94,9 @@ func BuildAICSMessages(
 	}
 	if desc := scrub(pub.PublicDescription); desc != "" {
 		ctxLines = append(ctxLines, fmt.Sprintf("- 公开说明/FAQ：%s", truncateRunes(desc, 500)))
+	}
+	if faq := scrub(pub.FAQGuide); faq != "" {
+		ctxLines = append(ctxLines, fmt.Sprintf("- 使用说明与常见问题（FAQ）：%s", truncateRunes(faq, 800)))
 	}
 
 	safeFloor := roundUpCents(floorPrice)
@@ -251,20 +255,28 @@ func LoadAICSContextFromDB(
 	var minProfitCNY, upstreamCostCNY float64
 	if boundProductID != nil && *boundProductID > 0 {
 		pid := *boundProductID
-		var pName, pDesc, pMode, pWarranty, pWebhookURL string
+		var pName, pDesc, pMode, pWarranty, pWebhookURL, pFAQGuide string
 		var pPrice float64
 		var pActive bool
 		var pUpStock, pSupID sql.NullInt64
 		var pUpCost sql.NullFloat64
 		var pMinProfit float64
 
-		// Query with min_profit_cny (falling back cleanly on bare legacy test DBs without min_profit_cny).
+		// Query with min_profit_cny and faq_guide (falling back cleanly on bare legacy test DBs).
 		err := store.Reader().QueryRowContext(ctx, `
 			SELECT name, description, default_price_cny, delivery_mode, COALESCE(warranty_type, ''),
 			       active, upstream_stock, upstream_cost_cny, COALESCE(min_profit_cny, 0),
-			       COALESCE(webhook_url, ''), supplier_id
+			       COALESCE(webhook_url, ''), supplier_id, COALESCE(faq_guide, '')
 			FROM products WHERE id = ?
-		`, pid).Scan(&pName, &pDesc, &pPrice, &pMode, &pWarranty, &pActive, &pUpStock, &pUpCost, &pMinProfit, &pWebhookURL, &pSupID)
+		`, pid).Scan(&pName, &pDesc, &pPrice, &pMode, &pWarranty, &pActive, &pUpStock, &pUpCost, &pMinProfit, &pWebhookURL, &pSupID, &pFAQGuide)
+		if err != nil {
+			err = store.Reader().QueryRowContext(ctx, `
+				SELECT name, description, default_price_cny, delivery_mode, COALESCE(warranty_type, ''),
+				       active, upstream_stock, upstream_cost_cny, COALESCE(min_profit_cny, 0),
+				       COALESCE(webhook_url, ''), supplier_id
+				FROM products WHERE id = ?
+			`, pid).Scan(&pName, &pDesc, &pPrice, &pMode, &pWarranty, &pActive, &pUpStock, &pUpCost, &pMinProfit, &pWebhookURL, &pSupID)
+		}
 		if err != nil {
 			err = store.Reader().QueryRowContext(ctx, `
 				SELECT name, description, default_price_cny, delivery_mode, COALESCE(warranty_type, ''),
@@ -308,6 +320,7 @@ func LoadAICSContextFromDB(
 			if pub.PublicDescription == "" && strings.TrimSpace(pDesc) != "" {
 				pub.PublicDescription = strings.TrimSpace(pDesc)
 			}
+			pub.FAQGuide = strings.TrimSpace(pFAQGuide)
 			pub.WarrantyLabel = warrantyLabelFor(pWarranty)
 			minProfitCNY = math.Max(0, pMinProfit)
 			if pUpCost.Valid && pUpCost.Float64 > 0 {

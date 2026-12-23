@@ -2,6 +2,7 @@ package xianyu
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,11 +13,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/db"
+	_ "modernc.org/sqlite"
 )
 
 func openAICSTestStore(t *testing.T) *db.Store {
@@ -677,21 +680,39 @@ func TestPipeline_KeywordFirst_Compliance_RateLimit_SameDayExpiry_And_Alerts(t *
 		t.Fatalf("compliance sanitizer should preserve 19-digit order ID, got: %q", aiOut.ReplyText)
 	}
 
-	// 4. Alert notification + 3rd reply within 1 minute hits RateLimitPerMin=3 on the 4th attempt!
-	alertCh := make(chan string, 4)
-	alertOut := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+	// 4. 3rd reply within 1 minute on conv_pipe, then 4th hits RateLimitPerMin=3; also verify handover alert on conv_handover!
+	thirdOut := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
 		AccountDBID:    accID,
 		MyUID:          "seller_pipe",
 		ConversationID: "conv_pipe",
 		PeerID:         "buyer_1",
+		ItemID:         "item_zoom",
+		Direction:      "in",
+		MsgType:        "text",
+		Content:        "支持Windows系统吗？",
+		NowUTC:         nowUTC.Add(4 * time.Second),
+		SendTextFn: func(ctx context.Context, accountID int64, conversationID, peerID, text string) (string, error) {
+			return "ai-2", nil
+		},
+	})
+	if !thirdOut.Replied || thirdOut.Source != "ai_cs" {
+		t.Fatalf("expected 3rd reply on conv_pipe to succeed, got %+v", thirdOut)
+	}
+
+	alertCh := make(chan string, 4)
+	alertOut := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+		AccountDBID:    accID,
+		MyUID:          "seller_pipe",
+		ConversationID: "conv_handover_alert",
+		PeerID:         "buyer_2",
 		BuyerNick:      "急事买家",
 		ItemID:         "item_zoom",
 		Direction:      "in",
 		MsgType:        "text",
 		Content:        "转人工客服，我有急事找老板",
-		NowUTC:         nowUTC.Add(4 * time.Second),
+		NowUTC:         nowUTC.Add(5 * time.Second),
 		SendTextFn: func(ctx context.Context, accountID int64, conversationID, peerID, text string) (string, error) {
-			return "ai-2", nil
+			return "ai-alert", nil
 		},
 		NotifyFn: func(ctx context.Context, event, title, markdown string) {
 			alertCh <- event
@@ -1086,3 +1107,429 @@ func boolPtr(b bool) *bool        { return &b }
 func strPtr(s string) *string     { return &s }
 func intPtr(v int) *int           { return &v }
 func floatPtr(v float64) *float64 { return &v }
+
+func TestLoadAICSContextFromDB_And_BuildAICSMessages_FAQGuide(t *testing.T) {
+	store := openAICSTestStore(t)
+	ctx := context.Background()
+	accID := seedTestSellerAccount(t, store, "seller_faq", "FAQ测试店")
+	nowStr := db.FormatUTCTime(db.NowUTC())
+
+	faqRaw := "  登录步骤：1. 打开客户端输入卡密；2. 如遇密码错误请重置。禁止访问 https://offsite-leak.example.org ，内部密钥 sk-leaktoken1234567890 和 SECRET_INTERNAL_TOKEN_999 。  "
+	prodRes, err := store.DB.Exec(`
+		INSERT INTO products (sku_code, name, description, faq_guide, default_price_cny, delivery_mode, min_profit_cny, active, created_at, updated_at)
+		VALUES ('FAQ-SKU', 'AI效率工具月卡', '公开简介：拍下自动秒发', ?, 29.90, 'stock', 5.00, 1, ?, ?)
+	`, faqRaw, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert product: %v", err)
+	}
+	prodID, _ := prodRes.LastInsertId()
+	_, _ = store.DB.Exec(`
+		INSERT INTO inventory_items (product_id, content, content_hash, created_at)
+		VALUES (?, 'CARD-FAQ-001', 'hfaq1', ?)
+	`, prodID, nowStr)
+	_, err = store.DB.Exec(`
+		INSERT INTO platform_items (account_id, product_id, item_id, title, price_cny, quantity, status, synced_at, created_at, updated_at)
+		VALUES (?, ?, 'item_faq_1', 'AI效率工具月卡独享', 29.90, 3, 'online', ?, ?, ?)
+	`, accID, prodID, nowStr, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("insert platform_item: %v", err)
+	}
+
+	pub, _, _, _, _ := LoadAICSContextFromDB(ctx, store, accID, "conv_faq", "item_faq_1", false)
+	if pub.FAQGuide != strings.TrimSpace(faqRaw) {
+		t.Fatalf("expected pub.FAQGuide=%q, got %q", strings.TrimSpace(faqRaw), pub.FAQGuide)
+	}
+
+	cfg := LoadAICSConfig(ctx, store, AIConfig{})
+	msgs := BuildAICSMessages(cfg, pub, nil, "怎么登录使用？", IntentProductQA, nil, 29.90, false, "SECRET_INTERNAL_TOKEN_999")
+	if len(msgs) == 0 || msgs[0].Role != "system" {
+		t.Fatalf("expected system prompt message first, got %+v", msgs)
+	}
+	sysPrompt := msgs[0].Content
+	if !strings.Contains(sysPrompt, "- 使用说明与常见问题（FAQ）：") || !strings.Contains(sysPrompt, "打开客户端输入卡密") {
+		t.Fatalf("expected injected FAQGuide in system prompt, got: %s", sysPrompt)
+	}
+	for _, leaked := range []string{"https://offsite-leak.example.org", "sk-leaktoken1234567890", "SECRET_INTERNAL_TOKEN_999"} {
+		if strings.Contains(sysPrompt, leaked) {
+			t.Fatalf("FAQGuide scrubbing failed, leaked %q in system prompt: %s", leaked, sysPrompt)
+		}
+	}
+
+	// Verify RunAICSTest also forwards AICSTestInput.FAQGuide into LLM prompt.
+	var capturedBody string
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"亲按照FAQ步骤登录即可哦～"}}]}`))
+	}))
+	defer mockLLM.Close()
+
+	cfg.BaseURL = mockLLM.URL
+	cfg.APIKey = "sk-test-faq-run"
+	cfg.Model = "gpt-4o-mini"
+	res, err := RunAICSTest(ctx, store, cfg, AICSTestInput{
+		Message:   "怎么激活？",
+		ItemTitle: "测试商品",
+		ItemPrice: 29.90,
+		FAQGuide:  "激活说明：首次登录绑定设备",
+	})
+	if err != nil {
+		t.Fatalf("RunAICSTest with FAQGuide: %v", err)
+	}
+	if !res.LLMUsed || !strings.Contains(capturedBody, "激活说明：首次登录绑定设备") {
+		t.Fatalf("expected RunAICSTest prompt to include FAQGuide, body=%s", capturedBody)
+	}
+
+	// Verify legacy-schema fallback when products lacks faq_guide (and when lacking both min_profit_cny and faq_guide).
+	for _, tc := range []struct {
+		name      string
+		createSQL string
+		insertSQL string
+	}{
+		{
+			name: "missing_faq_guide_only",
+			createSQL: `
+				CREATE TABLE chat_conversations (account_id INTEGER, conversation_id TEXT, item_id TEXT, item_title TEXT);
+				CREATE TABLE platform_items (account_id INTEGER, product_id INTEGER, item_id TEXT, title TEXT, description TEXT, price_cny REAL, quantity INTEGER, status TEXT);
+				CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, description TEXT, default_price_cny REAL, delivery_mode TEXT, warranty_type TEXT, active BOOLEAN, upstream_stock INTEGER, upstream_cost_cny REAL, min_profit_cny REAL, webhook_url TEXT, supplier_id INTEGER);
+				CREATE TABLE inventory_items (product_id INTEGER, content TEXT, status TEXT, consumed_at DATETIME, expires_at DATETIME);
+				CREATE TABLE fulfillments (order_id INTEGER, delivered_content TEXT);
+				CREATE TABLE orders (id INTEGER PRIMARY KEY, account_id INTEGER, conversation_id TEXT);
+				CREATE TABLE messages (id INTEGER PRIMARY KEY, account_id INTEGER, conversation_id TEXT, direction TEXT, content TEXT, msg_type TEXT, payload_json TEXT, external_id TEXT, created_at TEXT);
+			`,
+			insertSQL: `
+				INSERT INTO products (id, name, description, default_price_cny, delivery_mode, warranty_type, active, upstream_stock, upstream_cost_cny, min_profit_cny, webhook_url, supplier_id)
+				VALUES (10, '旧表商品A', '旧表说明A', 19.90, 'stock', 'first_login', 1, NULL, 8.0, 2.0, '', NULL);
+				INSERT INTO platform_items (account_id, product_id, item_id, title, description, price_cny, quantity, status)
+				VALUES (1, 10, 'legacy_item_1', '旧表上架A', '', 19.90, 2, 'online');
+				INSERT INTO inventory_items (product_id, content, status) VALUES (10, 'LEG-CARD-1', 'available');
+			`,
+		},
+		{
+			name: "missing_both_min_profit_and_faq_guide",
+			createSQL: `
+				CREATE TABLE chat_conversations (account_id INTEGER, conversation_id TEXT, item_id TEXT, item_title TEXT);
+				CREATE TABLE platform_items (account_id INTEGER, product_id INTEGER, item_id TEXT, title TEXT, description TEXT, price_cny REAL, quantity INTEGER, status TEXT);
+				CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, description TEXT, default_price_cny REAL, delivery_mode TEXT, warranty_type TEXT, active BOOLEAN, upstream_stock INTEGER, upstream_cost_cny REAL, webhook_url TEXT, supplier_id INTEGER);
+				CREATE TABLE inventory_items (product_id INTEGER, content TEXT, status TEXT, consumed_at DATETIME, expires_at DATETIME);
+				CREATE TABLE fulfillments (order_id INTEGER, delivered_content TEXT);
+				CREATE TABLE orders (id INTEGER PRIMARY KEY, account_id INTEGER, conversation_id TEXT);
+				CREATE TABLE messages (id INTEGER PRIMARY KEY, account_id INTEGER, conversation_id TEXT, direction TEXT, content TEXT, msg_type TEXT, payload_json TEXT, external_id TEXT, created_at TEXT);
+			`,
+			insertSQL: `
+				INSERT INTO products (id, name, description, default_price_cny, delivery_mode, warranty_type, active, upstream_stock, upstream_cost_cny, webhook_url, supplier_id)
+				VALUES (11, '极简旧表商品B', '极简说明B', 25.00, 'stock', 'none', 1, NULL, 10.0, '', NULL);
+				INSERT INTO platform_items (account_id, product_id, item_id, title, description, price_cny, quantity, status)
+				VALUES (1, 11, 'legacy_item_1', '极简旧表上架B', '', 25.00, 2, 'online');
+				INSERT INTO inventory_items (product_id, content, status) VALUES (11, 'LEG-CARD-2', 'available');
+			`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacyDB, err := sql.Open("sqlite", ":memory:")
+			if err != nil {
+				t.Fatalf("sql.Open: %v", err)
+			}
+			defer legacyDB.Close()
+			if _, err := legacyDB.Exec(tc.createSQL + tc.insertSQL); err != nil {
+				t.Fatalf("seed legacy schema: %v", err)
+			}
+			legacyStore := &db.Store{DB: legacyDB}
+			legPub, _, legFloor, _, _ := LoadAICSContextFromDB(ctx, legacyStore, 1, "conv_leg", "legacy_item_1", true)
+			if legPub.ItemTitle == "" || legPub.ItemPriceCNY <= 0 || !legPub.InStock || legFloor <= 0 {
+				t.Fatalf("legacy fallback failed: pub=%+v floor=%.2f", legPub, legFloor)
+			}
+			if legPub.FAQGuide != "" {
+				t.Fatalf("expected empty FAQGuide on legacy schema, got %q", legPub.FAQGuide)
+			}
+		})
+	}
+}
+
+func TestEscalationAutoMute_HumanHandover_And_RefundDispute(t *testing.T) {
+	store := openAICSTestStore(t)
+	ctx := context.Background()
+	accID := seedTestSellerAccount(t, store, "seller_mute", "静音测试卖家")
+
+	var llmCalls atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"亲在的，拍下秒发哦～"}}]}`))
+	}))
+	defer mockLLM.Close()
+
+	if err := SaveAICSConfig(ctx, store, AICSConfigPatch{
+		AIEnabled:            boolPtr(true),
+		AICSEnabled:          boolPtr(true),
+		BaseURL:              strPtr(mockLLM.URL),
+		APIKey:               strPtr("sk-mute-test-12345"),
+		Model:                strPtr("gpt-4o-mini"),
+		TakeoverPauseMinutes: intPtr(30), // lower than defaultEscalationPauseMinutes (60)
+		RateLimitPerMin:      intPtr(20),
+	}); err != nil {
+		t.Fatalf("SaveAICSConfig: %v", err)
+	}
+
+	nowUTC := db.NowUTC()
+	nowStr := db.FormatUTCTime(nowUTC)
+	_, _ = store.DB.Exec(`
+		INSERT INTO reply_rules (name, keyword, match_type, reply_text, enabled, created_at, updated_at)
+		VALUES ('发货', '多久发货', 'contains', '拍下自动秒发哦～', 1, ?, ?)
+	`, nowStr, nowStr)
+
+	var sendCalls atomic.Int32
+	sendFn := func(ctx context.Context, accountID int64, conversationID, peerID, text string) (string, error) {
+		n := sendCalls.Add(1)
+		return fmt.Sprintf("sent-%d", n), nil
+	}
+
+	// 1. human_handover on a brand-new conversation (no prior chat_conversations row).
+	handoverOut := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+		AccountDBID:    accID,
+		MyUID:          "seller_mute",
+		ConversationID: "conv_handover_new",
+		PeerID:         "buyer_h1",
+		BuyerNick:      "急转人工买家",
+		ItemID:         "item_h1",
+		Direction:      "in",
+		MsgType:        "text",
+		Content:        "我要转人工客服",
+		NowUTC:         nowUTC,
+		SendTextFn:     sendFn,
+	})
+	if !handoverOut.Replied || handoverOut.Intent != IntentHumanHandover || handoverOut.Source != "ai_cs" {
+		t.Fatalf("expected single handover acknowledgement, got %+v", handoverOut)
+	}
+	if llmCalls.Load() != 0 {
+		t.Fatalf("expected 0 LLM calls on handover escalation, got %d", llmCalls.Load())
+	}
+
+	paused, until := IsConversationAIPaused(ctx, store, accID, "conv_handover_new", nowUTC)
+	if !paused || until == nil {
+		t.Fatalf("expected conv_handover_new to be paused in DB")
+	}
+	if until.Before(nowUTC.Add(59 * time.Minute)) {
+		t.Fatalf("expected escalation pause >= 60m (max of config 30m and default 60m), got %s (now=%s)", until, nowUTC)
+	}
+
+	// Subsequent buyer messages (general QA + keyword rule match + repeat escalation) MUST return human_takeover_paused with 0 replies & 0 LLM calls.
+	for i, msg := range []string{"还在吗？多少钱？", "多久发货", "转人工"} {
+		out := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+			AccountDBID:    accID,
+			MyUID:          "seller_mute",
+			ConversationID: "conv_handover_new",
+			PeerID:         "buyer_h1",
+			ItemID:         "item_h1",
+			Direction:      "in",
+			MsgType:        "text",
+			Content:        msg,
+			NowUTC:         nowUTC.Add(time.Duration(i+1) * time.Minute),
+			SendTextFn:     sendFn,
+		})
+		if out.Replied || out.SkippedReason != "human_takeover_paused" {
+			t.Fatalf("msg %q after handover: expected human_takeover_paused, got %+v", msg, out)
+		}
+	}
+	if sendCalls.Load() != 1 || llmCalls.Load() != 0 {
+		t.Fatalf("expected sendCalls=1, llmCalls=0 after handover pause; got send=%d llm=%d", sendCalls.Load(), llmCalls.Load())
+	}
+
+	// The 3rd loop message ("转人工" at +3m) extended ai_paused_until to nowUTC+63m, so +61m is still paused,
+	// and +64m expires naturally and AI resumes.
+	stillPaused := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+		AccountDBID:    accID,
+		MyUID:          "seller_mute",
+		ConversationID: "conv_handover_new",
+		PeerID:         "buyer_h1",
+		ItemID:         "item_h1",
+		Direction:      "in",
+		MsgType:        "text",
+		Content:        "还在吗？",
+		NowUTC:         nowUTC.Add(61 * time.Minute),
+		SendTextFn:     sendFn,
+	})
+	if stillPaused.Replied || stillPaused.SkippedReason != "human_takeover_paused" {
+		t.Fatalf("expected still paused at +61m (extended to +63m), got %+v", stillPaused)
+	}
+
+	afterExpiry := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+		AccountDBID:    accID,
+		MyUID:          "seller_mute",
+		ConversationID: "conv_handover_new",
+		PeerID:         "buyer_h1",
+		ItemID:         "item_h1",
+		Direction:      "in",
+		MsgType:        "text",
+		Content:        "还在吗？",
+		NowUTC:         nowUTC.Add(64 * time.Minute),
+		SendTextFn:     sendFn,
+	})
+	if !afterExpiry.Replied || llmCalls.Load() != 1 {
+		t.Fatalf("expected reply via LLM after 64m pause expiry, got %+v (llmCalls=%d)", afterExpiry, llmCalls.Load())
+	}
+
+	// 2. refund_dispute on an existing conversation uses safe local fallback (no LLM refund promise) and mutes subsequent messages.
+	if err := UpsertChatConversation(ctx, store, accID, NormalizedSession{
+		ConversationID: "conv_dispute_existing",
+		PeerID:         "buyer_d1",
+		PeerNick:       "售后买家",
+		Role:           "seller",
+	}); err != nil {
+		t.Fatalf("UpsertChatConversation: %v", err)
+	}
+	llmCallsBeforeDispute := llmCalls.Load()
+	sendCallsBeforeDispute := sendCalls.Load()
+
+	disputeOut := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+		AccountDBID:    accID,
+		MyUID:          "seller_mute",
+		ConversationID: "conv_dispute_existing",
+		PeerID:         "buyer_d1",
+		ItemID:         "item_d1",
+		Direction:      "in",
+		MsgType:        "text",
+		Content:        "账号用不了，我要退款投诉",
+		NowUTC:         nowUTC,
+		SendTextFn:     sendFn,
+	})
+	if !disputeOut.Replied || disputeOut.Intent != IntentRefundDispute || disputeOut.Source != "ai_cs" {
+		t.Fatalf("expected polite refund_dispute fallback reply, got %+v", disputeOut)
+	}
+	if llmCalls.Load() != llmCallsBeforeDispute {
+		t.Fatalf("refund_dispute must not invoke LLM, got llmCalls=%d", llmCalls.Load()-llmCallsBeforeDispute)
+	}
+	pausedD, untilD := IsConversationAIPaused(ctx, store, accID, "conv_dispute_existing", nowUTC)
+	if !pausedD || untilD == nil || untilD.Before(nowUTC.Add(59*time.Minute)) {
+		t.Fatalf("expected conv_dispute_existing paused >= 60m, got paused=%v until=%v", pausedD, untilD)
+	}
+
+	followDispute := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+		AccountDBID:    accID,
+		MyUID:          "seller_mute",
+		ConversationID: "conv_dispute_existing",
+		PeerID:         "buyer_d1",
+		ItemID:         "item_d1",
+		Direction:      "in",
+		MsgType:        "text",
+		Content:        "快点退钱",
+		NowUTC:         nowUTC.Add(2 * time.Minute),
+		SendTextFn:     sendFn,
+	})
+	if followDispute.Replied || followDispute.SkippedReason != "human_takeover_paused" {
+		t.Fatalf("expected subsequent dispute message to be human_takeover_paused, got %+v", followDispute)
+	}
+	if sendCalls.Load() != sendCallsBeforeDispute+1 || llmCalls.Load() != llmCallsBeforeDispute {
+		t.Fatalf("expected zero extra sends/LLM calls after dispute pause")
+	}
+
+	// 3. Existing longer pause (180m) MUST NOT be shortened by escalation!
+	if err := UpsertChatConversation(ctx, store, accID, NormalizedSession{
+		ConversationID: "conv_long_pause",
+		PeerID:         "buyer_l1",
+		Role:           "seller",
+	}); err != nil {
+		t.Fatalf("UpsertChatConversation long: %v", err)
+	}
+	longUntil, err := SetConversationAIPause(ctx, store, accID, "conv_long_pause", true, 180, nowUTC)
+	if err != nil || longUntil == nil {
+		t.Fatalf("SetConversationAIPause 180m: %v", err)
+	}
+	longOut := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+		AccountDBID:    accID,
+		MyUID:          "seller_mute",
+		ConversationID: "conv_long_pause",
+		PeerID:         "buyer_l1",
+		Direction:      "in",
+		MsgType:        "text",
+		Content:        "转人工",
+		NowUTC:         nowUTC.Add(1 * time.Minute),
+		SendTextFn:     sendFn,
+	})
+	if longOut.Replied || longOut.SkippedReason != "human_takeover_paused" {
+		t.Fatalf("expected pre-paused conversation to skip reply, got %+v", longOut)
+	}
+	_, gotLongUntil := IsConversationAIPaused(ctx, store, accID, "conv_long_pause", nowUTC)
+	if gotLongUntil == nil || gotLongUntil.Before(longUntil.Add(-time.Second)) {
+		t.Fatalf("escalation must not shorten existing 180m pause: got=%v want>=%v", gotLongUntil, longUntil)
+	}
+
+	// 4. Even when AI CS is disabled and SendTextFn == nil, escalation still persists ai_paused_until.
+	if err := SaveAICSConfig(ctx, store, AICSConfigPatch{AICSEnabled: boolPtr(false)}); err != nil {
+		t.Fatalf("disable ai_cs_enabled: %v", err)
+	}
+	disabledOut := ProcessIncomingAutoReply(ctx, store, IncomingAutoReplyRequest{
+		AccountDBID:    accID,
+		MyUID:          "seller_mute",
+		ConversationID: "conv_disabled_mute",
+		PeerID:         "buyer_x1",
+		Direction:      "in",
+		MsgType:        "text",
+		Content:        "退款",
+		NowUTC:         nowUTC,
+	})
+	if disabledOut.Replied {
+		t.Fatalf("expected Replied=false when AI CS disabled, got %+v", disabledOut)
+	}
+	if pausedDisabled, _ := IsConversationAIPaused(ctx, store, accID, "conv_disabled_mute", nowUTC); !pausedDisabled {
+		t.Fatalf("expected ai_paused_until persisted even when ai_cs_enabled=false")
+	}
+}
+
+func TestPauseConversationForEscalation_AtomicPreservesLongerPause(t *testing.T) {
+	store := openAICSTestStore(t)
+	ctx := context.Background()
+	accID := seedTestSellerAccount(t, store, "seller_atomic", "原子静音卖家")
+	nowUTC := db.NowUTC().Truncate(time.Second)
+
+	// 1. Legacy space-separated timestamp (+180m) that is lexicographically LESS than 'T'-separated
+	//    but chronologically GREATER -> atomic DO UPDATE julianday() comparison must preserve it.
+	legacyLong := nowUTC.Add(180 * time.Minute).UTC().Format("2006-01-02 15:04:05")
+	nowStr := db.FormatUTCTime(nowUTC)
+	_, err := store.DB.ExecContext(ctx, `
+		INSERT INTO chat_conversations (account_id, conversation_id, role, buyer_id, ai_paused_until, created_at, updated_at)
+		VALUES (?, 'conv_legacy_fmt', 'seller', 'b1', ?, ?, ?)
+	`, accID, legacyLong, nowStr, nowStr)
+	if err != nil {
+		t.Fatalf("seed legacy row: %v", err)
+	}
+	gotUntil, err := PauseConversationForEscalation(ctx, store, accID, "conv_legacy_fmt", "b1", "", "", nowUTC)
+	if err != nil || gotUntil == nil {
+		t.Fatalf("PauseConversationForEscalation legacy: until=%v err=%v", gotUntil, err)
+	}
+	if gotUntil.Before(nowUTC.Add(179 * time.Minute)) {
+		t.Fatalf("expected legacy 180m pause preserved, got %s (now=%s)", gotUntil, nowUTC)
+	}
+
+	// 2. Concurrent SetConversationAIPause(180m) racing with PauseConversationForEscalation(60m)
+	//    must never end up with a shortened 60m pause in DB.
+	if err := UpsertChatConversation(ctx, store, accID, NormalizedSession{
+		ConversationID: "conv_race_pause",
+		PeerID:         "b2",
+		Role:           "seller",
+	}); err != nil {
+		t.Fatalf("UpsertChatConversation: %v", err)
+	}
+	for round := 0; round < 10; round++ {
+		if _, err := SetConversationAIPause(ctx, store, accID, "conv_race_pause", false, 0, nowUTC); err != nil {
+			t.Fatalf("reset pause: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = SetConversationAIPause(ctx, store, accID, "conv_race_pause", true, 180, nowUTC)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = PauseConversationForEscalation(ctx, store, accID, "conv_race_pause", "b2", "", "", nowUTC)
+		}()
+		wg.Wait()
+
+		paused, finalUntil := IsConversationAIPaused(ctx, store, accID, "conv_race_pause", nowUTC)
+		if !paused || finalUntil == nil || finalUntil.Before(nowUTC.Add(179*time.Minute)) {
+			t.Fatalf("round %d: longer 180m pause overwritten by concurrent escalation: paused=%v until=%v", round, paused, finalUntil)
+		}
+	}
+}

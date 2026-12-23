@@ -13,7 +13,7 @@ var (
 )
 
 // EnsureKeepAliveMigrations idempotently applies the account keep-alive,
-// relogin_tokens, and notification_logs schema additions.
+// relogin_tokens, notification_logs, risk_circuit_states, and alert_guard_states schema additions.
 func EnsureKeepAliveMigrations(ctx context.Context, sqlDB *sql.DB) error {
 	if sqlDB == nil {
 		return fmt.Errorf("sqlDB is nil")
@@ -84,6 +84,27 @@ func EnsureKeepAliveMigrations(ctx context.Context, sqlDB *sql.DB) error {
 		CREATE INDEX IF NOT EXISTS idx_notification_logs_created_at ON notification_logs(created_at DESC)
 	`); err != nil {
 		return fmt.Errorf("create idx_notification_logs_created_at: %w", err)
+	}
+
+	if _, err := sqlDB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS risk_circuit_states (
+			account_id INTEGER PRIMARY KEY,
+			open_until TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)
+	`); err != nil {
+		return fmt.Errorf("create risk_circuit_states: %w", err)
+	}
+
+	if _, err := sqlDB.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS alert_guard_states (
+			guard_key TEXT PRIMARY KEY,
+			count INTEGER NOT NULL,
+			last_sent_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)
+	`); err != nil {
+		return fmt.Errorf("create alert_guard_states: %w", err)
 	}
 
 	if len(acctCols) > 0 {

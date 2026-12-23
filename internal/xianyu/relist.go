@@ -16,6 +16,7 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"image/png"
+	"log/slog"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -66,6 +67,7 @@ type ZombieRelistExecuteReq struct {
 	Mode         string  `json:"mode"`          // "now" | "schedule_peak"
 	PeakHourCST  int     `json:"peak_hour_cst"` // default 20
 	StaticRoot   string  `json:"-"`
+	nowFn        func() time.Time
 }
 
 // ZombieRelistExecuteResult summarizes the outcome of ExecuteZombieRelist.
@@ -78,6 +80,7 @@ type ZombieRelistExecuteResult struct {
 	ListingID       int64    `json:"listing_id,omitempty"`
 	ScheduledAt     string   `json:"scheduled_at,omitempty"`
 	OldUnshelved    bool     `json:"old_unshelved"`
+	RelistRound     int      `json:"relist_round,omitempty"`
 	ImagesRefreshed int      `json:"images_refreshed"`
 	OriginalHashes  []string `json:"original_hashes,omitempty"`
 	RefreshedHashes []string `json:"refreshed_hashes,omitempty"`
@@ -234,6 +237,7 @@ type relistItemRow struct {
 	PriceCNY    float64
 	CategoryID  string
 	ImageURLs   []string
+	RelistRound int
 	Cookie      string
 	SellerType  string
 }
@@ -242,6 +246,7 @@ func loadRelistItemRow(ctx context.Context, store *db.Store, itemID string) (*re
 	if store == nil || store.DB == nil {
 		return nil, errors.New("database store is nil")
 	}
+	_ = db.EnsureAutopilotMigrations(ctx, store.DB)
 	cleanID := strings.TrimSpace(itemID)
 	if cleanID == "" {
 		return nil, errors.New("item_id 不能为空")
@@ -255,7 +260,7 @@ func loadRelistItemRow(ctx context.Context, store *db.Store, itemID string) (*re
 	err := store.Reader().QueryRowContext(ctx, `
 		SELECT pi.account_id, pi.product_id, pi.item_id, COALESCE(pi.title, ''), COALESCE(pi.description, ''),
 		       COALESCE(pi.price_cny, 0), COALESCE(pi.category_id, ''), COALESCE(pi.image_urls_json, '[]'),
-		       COALESCE(a.cookie, ''), COALESCE(a.seller_type, '')
+		       COALESCE(pi.relist_round, 0), COALESCE(a.cookie, ''), COALESCE(a.seller_type, '')
 		FROM platform_items pi
 		JOIN accounts a ON a.id = pi.account_id
 		WHERE pi.item_id = ?
@@ -264,7 +269,7 @@ func loadRelistItemRow(ctx context.Context, store *db.Store, itemID string) (*re
 	`, cleanID).Scan(
 		&row.AccountDBID, &prodID, &row.ItemID, &row.Title, &row.Description,
 		&row.PriceCNY, &row.CategoryID, &imgRawJSON,
-		&row.Cookie, &row.SellerType,
+		&row.RelistRound, &row.Cookie, &row.SellerType,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -527,6 +532,28 @@ func collectComplianceWarnings(scanRes compliance.ScanResult) []string {
 // and either schedules a peak-hour listing (`mode="schedule_peak"`) or atomically publishes
 // a new item and only unshelves the old item after PublishItem returns a valid NewItemID (`mode="now"`).
 func ExecuteZombieRelist(ctx context.Context, store *db.Store, guard *RiskGuard, req ZombieRelistExecuteReq, opts *MTOPOptions) (*ZombieRelistExecuteResult, error) {
+	return executeZombieRelist(ctx, store, guard, req, opts, PublishItem, UnshelveItem)
+}
+
+func executeZombieRelist(
+	ctx context.Context,
+	store *db.Store,
+	guard *RiskGuard,
+	req ZombieRelistExecuteReq,
+	opts *MTOPOptions,
+	publishFn func(ctx context.Context, cookie string, input PublishInput, opts *MTOPOptions) *PublishResult,
+	unshelveFn func(ctx context.Context, cookie, itemID string, opts *MTOPOptions) *ItemMutationResult,
+) (*ZombieRelistExecuteResult, error) {
+	if publishFn == nil {
+		publishFn = PublishItem
+	}
+	if unshelveFn == nil {
+		unshelveFn = UnshelveItem
+	}
+	nowFn := req.nowFn
+	if nowFn == nil {
+		nowFn = db.NowUTC
+	}
 	row, err := loadRelistItemRow(ctx, store, req.ItemID)
 	if err != nil {
 		return nil, err
@@ -632,9 +659,9 @@ func ExecuteZombieRelist(ctx context.Context, store *db.Store, guard *RiskGuard,
 				peakHour = 20
 			}
 		}
-		scheduledAtUTC := nextPeakHourCST(db.NowUTC(), peakHour)
+		scheduledAtUTC := nextPeakHourCST(nowFn(), peakHour)
 		scheduledAtStr := db.FormatUTCTime(scheduledAtUTC)
-		nowStr := db.FormatUTCTime(db.NowUTC())
+		nowStr := db.FormatUTCTime(nowFn())
 
 		imgJSONBytes, _ := json.Marshal(finalImagePaths)
 		var prodIDArg any
@@ -687,7 +714,7 @@ func ExecuteZombieRelist(ctx context.Context, store *db.Store, guard *RiskGuard,
 			fishShopPtr = &v
 		}
 
-		pubRes := PublishItem(ctx, row.Cookie, PublishInput{
+		pubRes := publishFn(ctx, row.Cookie, PublishInput{
 			Title:          title,
 			Description:    desc,
 			PriceCNY:       price,
@@ -720,21 +747,22 @@ func ExecuteZombieRelist(ctx context.Context, store *db.Store, guard *RiskGuard,
 		currentCookie := firstNonEmpty(pubRes.CookiesStr, row.Cookie)
 
 		// ONLY unshelve old item AFTER PublishItem returns a valid NewItemID.
-		unshelveRes := UnshelveItem(ctx, currentCookie, row.ItemID, pubOpts)
+		unshelveRes := unshelveFn(ctx, currentCookie, row.ItemID, pubOpts)
 		oldUnshelved := unshelveRes != nil && unshelveRes.Success
 
-		nowStr := db.FormatUTCTime(db.NowUTC())
+		nowStr := db.FormatUTCTime(nowFn())
+		nextRound := row.RelistRound + 1
 		imgJSONBytes, _ := json.Marshal(finalImagePaths)
 		var prodIDArg any
 		if row.ProductID != nil {
 			prodIDArg = *row.ProductID
 		}
 
-		_, _ = store.DB.ExecContext(ctx, `
+		if _, uErr := store.DB.ExecContext(ctx, `
 			INSERT INTO platform_items (
 				account_id, product_id, item_id, title, description, price_cny, quantity,
-				status, category_id, image_urls_json, synced_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, 1, 'online', ?, ?, ?, ?, ?)
+				status, category_id, image_urls_json, relist_round, synced_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, 1, 'online', ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(account_id, item_id) DO UPDATE SET
 				product_id = COALESCE(excluded.product_id, platform_items.product_id),
 				title = excluded.title,
@@ -743,22 +771,29 @@ func ExecuteZombieRelist(ctx context.Context, store *db.Store, guard *RiskGuard,
 				status = 'online',
 				category_id = excluded.category_id,
 				image_urls_json = excluded.image_urls_json,
+				relist_round = MAX(platform_items.relist_round, excluded.relist_round),
 				synced_at = excluded.synced_at,
 				updated_at = excluded.updated_at
-		`, row.AccountDBID, prodIDArg, newItemID, title, desc, price, row.CategoryID, string(imgJSONBytes), nowStr, nowStr, nowStr)
+		`, row.AccountDBID, prodIDArg, newItemID, title, desc, price, row.CategoryID, string(imgJSONBytes), nextRound, nowStr, nowStr, nowStr); uErr != nil {
+			slog.Warn("relist upsert new platform_item failed", "account_id", row.AccountDBID, "item_id", newItemID, "error", uErr)
+		}
 
 		if oldUnshelved {
-			_, _ = store.DB.ExecContext(ctx, `
+			if _, uErr := store.DB.ExecContext(ctx, `
 				UPDATE platform_items
 				SET status = 'offline', relisted_item_id = ?, updated_at = ?
 				WHERE account_id = ? AND item_id = ?
-			`, newItemID, nowStr, row.AccountDBID, row.ItemID)
+			`, newItemID, nowStr, row.AccountDBID, row.ItemID); uErr != nil {
+				slog.Warn("relist mark old platform_item offline failed", "account_id", row.AccountDBID, "item_id", row.ItemID, "error", uErr)
+			}
 		} else {
-			_, _ = store.DB.ExecContext(ctx, `
+			if _, uErr := store.DB.ExecContext(ctx, `
 				UPDATE platform_items
 				SET relisted_item_id = ?, updated_at = ?
 				WHERE account_id = ? AND item_id = ?
-			`, newItemID, nowStr, row.AccountDBID, row.ItemID)
+			`, newItemID, nowStr, row.AccountDBID, row.ItemID); uErr != nil {
+				slog.Warn("relist mark old platform_item relisted_item_id failed", "account_id", row.AccountDBID, "item_id", row.ItemID, "error", uErr)
+			}
 		}
 
 		if guard != nil {
@@ -773,7 +808,9 @@ func ExecuteZombieRelist(ctx context.Context, store *db.Store, guard *RiskGuard,
 			}
 			msg = fmt.Sprintf("新商品 %s 已上架，但旧商品 %s 自动下架失败（%s），请手动下架", newItemID, row.ItemID, unshelveErr)
 		}
-		_ = store.LogAudit(ctx, "admin", "relist.now", fmt.Sprintf("old=%s new=%s unshelved=%v refreshed=%d", row.ItemID, newItemID, oldUnshelved, imagesRefreshed))
+		if aErr := store.LogAudit(ctx, "admin", "relist.now", fmt.Sprintf("old=%s new=%s round=%d unshelved=%v refreshed=%d", row.ItemID, newItemID, nextRound, oldUnshelved, imagesRefreshed)); aErr != nil {
+			slog.Warn("relist log audit failed", "old_item_id", row.ItemID, "error", aErr)
+		}
 
 		return &ZombieRelistExecuteResult{
 			Success:         true,
@@ -782,6 +819,7 @@ func ExecuteZombieRelist(ctx context.Context, store *db.Store, guard *RiskGuard,
 			NewItemID:       newItemID,
 			NewItemURL:      newItemURL,
 			OldUnshelved:    oldUnshelved,
+			RelistRound:     nextRound,
 			ImagesRefreshed: imagesRefreshed,
 			OriginalHashes:  originalHashes,
 			RefreshedHashes: refreshedHashes,
@@ -791,6 +829,102 @@ func ExecuteZombieRelist(ctx context.Context, store *db.Store, guard *RiskGuard,
 	default:
 		return nil, fmt.Errorf("不支持的重发模式: %q（仅支持 now 或 schedule_peak）", req.Mode)
 	}
+}
+
+// AutoArchiveZombieItem unshelves an online zombie item (if still online), marks its local status
+// as 'archived', and writes an audit_logs entry ('relist.auto_archive').
+func AutoArchiveZombieItem(ctx context.Context, store *db.Store, guard *RiskGuard, accountID int64, itemID, reason string, opts *MTOPOptions) error {
+	return autoArchiveZombieItemWithFn(ctx, store, guard, accountID, itemID, reason, opts, db.NowUTC, UnshelveItem)
+}
+
+func autoArchiveZombieItemWithFn(
+	ctx context.Context,
+	store *db.Store,
+	guard *RiskGuard,
+	accountID int64,
+	itemID, reason string,
+	opts *MTOPOptions,
+	nowFn func() time.Time,
+	unshelveFn func(ctx context.Context, cookie, itemID string, opts *MTOPOptions) *ItemMutationResult,
+) error {
+	if store == nil || store.DB == nil {
+		return errors.New("database store is nil")
+	}
+	_ = db.EnsureAutopilotMigrations(ctx, store.DB)
+	cleanID := strings.TrimSpace(itemID)
+	if accountID <= 0 || cleanID == "" {
+		return errors.New("account_id 和 item_id 不能为空")
+	}
+	if nowFn == nil {
+		nowFn = db.NowUTC
+	}
+	if unshelveFn == nil {
+		unshelveFn = UnshelveItem
+	}
+
+	var curStatus, rawCookie string
+	err := store.Reader().QueryRowContext(ctx, `
+		SELECT COALESCE(pi.status, ''), COALESCE(a.cookie, '')
+		FROM platform_items pi
+		JOIN accounts a ON a.id = pi.account_id
+		WHERE pi.account_id = ? AND pi.item_id = ?
+		LIMIT 1
+	`, accountID, cleanID).Scan(&curStatus, &rawCookie)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("未找到商品 %s", cleanID)
+		}
+		return fmt.Errorf("查询商品失败: %w", err)
+	}
+
+	if strings.EqualFold(strings.TrimSpace(curStatus), "online") {
+		cookie, decErr := store.OpenCookie(rawCookie)
+		if decErr != nil {
+			return fmt.Errorf("解密账号 Cookie 失败: %w", decErr)
+		}
+		if strings.TrimSpace(cookie) == "" {
+			return errors.New("账号缺少有效 Cookie，无法自动下架归档")
+		}
+		if guard != nil {
+			if rlErr := guard.EnforceAccountRateLimit(ctx, accountID, 0); rlErr != nil {
+				return rlErr
+			}
+		}
+		callOpts := cloneMTOPOptions(opts, MakeCookieUpdater(store, accountID))
+		uRes := unshelveFn(ctx, cookie, cleanID, callOpts)
+		if guard != nil && uRes != nil {
+			guard.InspectPlatformResultForRisk(ctx, store, accountID, map[string]any{
+				"success": uRes.Success,
+				"message": uRes.Message,
+				"raw":     uRes.Raw,
+			})
+		}
+		if uRes == nil || !uRes.Success {
+			msg := "未知原因"
+			if uRes != nil && strings.TrimSpace(uRes.Message) != "" {
+				msg = uRes.Message
+			}
+			return fmt.Errorf("自动下架归档失败（%s）：%s", cleanID, msg)
+		}
+	}
+
+	nowStr := db.FormatUTCTime(nowFn())
+	if _, uErr := store.DB.ExecContext(ctx, `
+		UPDATE platform_items
+		SET status = 'archived', updated_at = ?
+		WHERE account_id = ? AND item_id = ?
+	`, nowStr, accountID, cleanID); uErr != nil {
+		return fmt.Errorf("更新商品归档状态失败: %w", uErr)
+	}
+
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason == "" {
+		cleanReason = "连续多轮重发无曝光，自动下架归档"
+	}
+	if aErr := store.LogAudit(ctx, "autopilot", "relist.auto_archive", fmt.Sprintf("account=%d item=%s reason=%s", accountID, cleanID, cleanReason)); aErr != nil {
+		slog.Warn("relist auto_archive log audit failed", "account_id", accountID, "item_id", cleanID, "error", aErr)
+	}
+	return nil
 }
 
 func nextPeakHourCST(nowUTC time.Time, peakHour int) time.Time {

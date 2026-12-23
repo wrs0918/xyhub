@@ -418,6 +418,57 @@ func MarkConversationAIPausedByTakeover(ctx context.Context, store *db.Store, ac
 	return &candidate, nil
 }
 
+// PauseConversationForEscalation auto-mutes AI auto-reply on a conversation when
+// human_handover or refund_dispute is detected, persisting ai_paused_until without
+// shortening any longer active pause.
+func PauseConversationForEscalation(ctx context.Context, store *db.Store, accountDBID int64, conversationID, buyerID, buyerNick, itemID string, nowUTC time.Time) (*time.Time, error) {
+	if store == nil || store.DB == nil {
+		return nil, nil
+	}
+	cid := stripGoofishDomain(conversationID)
+	if cid == "" {
+		return nil, nil
+	}
+	if nowUTC.IsZero() {
+		nowUTC = db.NowUTC()
+	}
+	nowUTC = nowUTC.UTC()
+
+	mins := max(LoadAICSTakeoverPauseMinutes(ctx, store), defaultEscalationPauseMinutes)
+	mins = clampInt(mins, 1, 10080)
+	until := nowUTC.Add(time.Duration(mins) * time.Minute)
+
+	// Never shorten an already longer active pause.
+	if active, existingUntil := IsConversationAIPaused(ctx, store, accountDBID, cid, nowUTC); active && existingUntil != nil && existingUntil.After(until) {
+		return existingUntil, nil
+	}
+
+	untilStr := db.FormatUTCTime(until)
+	nowStr := db.FormatUTCTime(nowUTC)
+	ResetConsecutiveAutoReply(accountDBID, cid)
+	var effectiveRaw string
+	err := store.DB.QueryRowContext(ctx, `
+		INSERT INTO chat_conversations (account_id, conversation_id, role, buyer_id, buyer_nick, item_id, ai_paused_until, created_at, updated_at)
+		VALUES (?, ?, 'seller', ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+			ai_paused_until = CASE
+				WHEN TRIM(COALESCE(chat_conversations.ai_paused_until, '')) != ''
+				 AND julianday(chat_conversations.ai_paused_until) > julianday(excluded.ai_paused_until)
+				THEN chat_conversations.ai_paused_until
+				ELSE excluded.ai_paused_until
+			END,
+			updated_at = excluded.updated_at
+		RETURNING COALESCE(ai_paused_until, '')
+	`, accountDBID, cid, strings.TrimSpace(buyerID), strings.TrimSpace(buyerNick), strings.TrimSpace(itemID), untilStr, nowStr, nowStr).Scan(&effectiveRaw)
+	if err != nil {
+		return nil, err
+	}
+	if parsed, pErr := db.ParseUTCTime(effectiveRaw); pErr == nil {
+		return &parsed, nil
+	}
+	return &until, nil
+}
+
 // MaybePauseConversationOnManualOut inspects an outgoing message observed during live WS or IM sync
 // and sets chat_conversations.ai_paused_until ONLY when it is a genuine manual seller message
 // (never xyhub's own auto-reply, auto-fulfillment, or stale historical import).

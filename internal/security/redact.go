@@ -1,7 +1,9 @@
 package security
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -30,35 +32,193 @@ func Redact(text string, secrets ...string) string {
 	return out
 }
 
-// RedactConfig returns a deep copy of a supplier config map with sensitive
-// static HTTP header values replaced by "***".
-func RedactConfig(cfg map[string]any) map[string]any {
-	out := cloneMap(cfg)
-	if headers, ok := out["headers"].(map[string]any); ok {
-		for k, v := range headers {
-			if s, ok := v.(string); ok && sensitiveHeaderRe.MatchString(k) && !strings.Contains(s, "{api_key}") {
-				headers[k] = Mask
-			}
+func isSensitiveConfigKey(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if lk == "" || strings.HasSuffix(lk, "_path") || strings.HasSuffix(lk, "_paths") {
+		return false
+	}
+	return sensitiveHeaderRe.MatchString(lk)
+}
+
+func isHTTPURLString(s string) bool {
+	ls := strings.ToLower(strings.TrimSpace(s))
+	return strings.HasPrefix(ls, "http://") || strings.HasPrefix(ls, "https://")
+}
+
+func containsMaskPlaceholder(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return strings.Contains(trimmed, Mask) || strings.Contains(strings.ToUpper(trimmed), "%2A%2A%2A")
+}
+
+func redactURLSecrets(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return raw
+	}
+	changed := false
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass || u.User.Username() != "" {
+			u.User = url.UserPassword(Mask, Mask)
+			changed = true
 		}
 	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		for qk, qvals := range q {
+			if !sensitiveHeaderRe.MatchString(qk) {
+				continue
+			}
+			for i := range qvals {
+				if strings.TrimSpace(qvals[i]) != "" && !strings.Contains(qvals[i], "{api_key}") {
+					qvals[i] = Mask
+					changed = true
+				}
+			}
+			q[qk] = qvals
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+		}
+	}
+	if !changed {
+		return Redact(raw)
+	}
+	return u.String()
+}
+
+func redactValue(key string, val any) any {
+	switch x := val.(type) {
+	case map[string]any:
+		redactMapInPlace(x)
+		return x
+	case []any:
+		for i, item := range x {
+			x[i] = redactValue(key, item)
+		}
+		return x
+	case string:
+		if strings.TrimSpace(x) == "" || strings.Contains(x, "{api_key}") {
+			return x
+		}
+		if isHTTPURLString(x) {
+			return redactURLSecrets(x)
+		}
+		if isSensitiveConfigKey(key) {
+			return Mask
+		}
+		return Redact(x)
+	default:
+		return val
+	}
+}
+
+func redactMapInPlace(m map[string]any) {
+	for k, v := range m {
+		m[k] = redactValue(k, v)
+	}
+}
+
+// RedactConfig returns a deep copy of a supplier config map with sensitive
+// keys, nested credentials, headers, query params, and URL query secrets
+// replaced by "***" (preserving {api_key} template placeholders and json.Number precision).
+func RedactConfig(cfg map[string]any) map[string]any {
+	out := cloneMap(cfg)
+	redactMapInPlace(out)
 	return out
 }
 
-// MergeConfig merges a UI-submitted config over a stored one; header values
-// equal to "***" preserve the previously stored secret.
-func MergeConfig(oldCfg, newCfg map[string]any) map[string]any {
-	merged := cloneMap(newCfg)
-	newHeaders, okNew := merged["headers"].(map[string]any)
-	oldHeaders, okOld := oldCfg["headers"].(map[string]any)
-	if okNew && okOld {
-		for k, v := range newHeaders {
-			if s, ok := v.(string); ok && s == Mask {
-				if prev, exists := oldHeaders[k]; exists {
-					newHeaders[k] = prev
+func mergeURLSecrets(oldRaw, newRaw string) string {
+	oldU, errOld := url.Parse(strings.TrimSpace(oldRaw))
+	newU, errNew := url.Parse(strings.TrimSpace(newRaw))
+	if errOld != nil || errNew != nil {
+		return newRaw
+	}
+	if !strings.EqualFold(oldU.Scheme, newU.Scheme) || !strings.EqualFold(oldU.Host, newU.Host) || oldU.Path != newU.Path {
+		return newRaw
+	}
+	changed := false
+	if newU.User != nil && oldU.User != nil {
+		newPass, _ := newU.User.Password()
+		if containsMaskPlaceholder(newU.User.Username()) || containsMaskPlaceholder(newPass) {
+			newU.User = oldU.User
+			changed = true
+		}
+	}
+	if newU.RawQuery != "" && oldU.RawQuery != "" {
+		newQ := newU.Query()
+		oldQ := oldU.Query()
+		for qk, qvals := range newQ {
+			oldVals, ok := oldQ[qk]
+			if !ok || len(oldVals) == 0 {
+				continue
+			}
+			for i, qv := range qvals {
+				if containsMaskPlaceholder(qv) && i < len(oldVals) {
+					qvals[i] = oldVals[i]
+					changed = true
+				}
+			}
+			newQ[qk] = qvals
+		}
+		if changed {
+			newU.RawQuery = newQ.Encode()
+		}
+	}
+	if !changed {
+		return newRaw
+	}
+	return newU.String()
+}
+
+func mergeValue(key string, oldVal, newVal any) any {
+	switch nv := newVal.(type) {
+	case map[string]any:
+		if ov, ok := oldVal.(map[string]any); ok {
+			mergeMapInPlace(ov, nv)
+		}
+		return nv
+	case []any:
+		if ov, ok := oldVal.([]any); ok {
+			for i := range nv {
+				if i < len(ov) {
+					nv[i] = mergeValue(key, ov[i], nv[i])
 				}
 			}
 		}
+		return nv
+	case string:
+		os, okOld := oldVal.(string)
+		if !okOld {
+			return nv
+		}
+		if isHTTPURLString(nv) && isHTTPURLString(os) {
+			return mergeURLSecrets(os, nv)
+		}
+		trimmed := strings.TrimSpace(nv)
+		if trimmed == Mask || (isSensitiveConfigKey(key) && containsMaskPlaceholder(trimmed)) {
+			return os
+		}
+		return nv
+	default:
+		return newVal
 	}
+}
+
+func mergeMapInPlace(oldMap, newMap map[string]any) {
+	for k, nv := range newMap {
+		if ov, exists := oldMap[k]; exists {
+			newMap[k] = mergeValue(k, ov, nv)
+		}
+	}
+}
+
+// MergeConfig merges a UI-submitted config over a stored one; masked values
+// ("***", "Bearer ***", or masked URL query params) recursively preserve
+// the previously stored secrets and 19-digit json.Number values.
+func MergeConfig(oldCfg, newCfg map[string]any) map[string]any {
+	oldCloned := cloneMap(oldCfg)
+	merged := cloneMap(newCfg)
+	mergeMapInPlace(oldCloned, merged)
 	return merged
 }
 
@@ -71,7 +231,9 @@ func cloneMap(in map[string]any) map[string]any {
 		return map[string]any{}
 	}
 	out := map[string]any{}
-	if err := json.Unmarshal(raw, &out); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
 		return map[string]any{}
 	}
 	return out

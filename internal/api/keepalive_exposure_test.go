@@ -261,7 +261,14 @@ func TestExposureInsightsDiagnosisAndNotificationLogs(t *testing.T) {
 	// 4. healthy: polished 1h ago (cannot polish now, polished today)
 	sevenDaysAgo := db.FormatUTCTime(now.Add(-7 * 24 * time.Hour))
 	oneDayAgo := db.FormatUTCTime(now.Add(-24 * time.Hour))
-	oneHourAgo := db.FormatUTCTime(now.Add(-1 * time.Hour))
+	cstLoc := time.FixedZone("CST", 8*3600)
+	cstNow := now.In(cstLoc)
+	cstDayStart := time.Date(cstNow.Year(), cstNow.Month(), cstNow.Day(), 0, 0, 0, 0, cstLoc).UTC()
+	polishedTime := now.Add(-1 * time.Hour)
+	if polishedTime.Before(cstDayStart) {
+		polishedTime = cstDayStart
+	}
+	oneHourAgo := db.FormatUTCTime(polishedTime)
 
 	seedItems := []struct {
 		id         string

@@ -41,6 +41,19 @@ func channelWebhookURL(kind, code string) string {
 	}
 }
 
+func (s *Server) hasChannelSecret(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if s != nil && s.Store != nil {
+		if plain, err := s.Store.OpenSecret(trimmed); err == nil {
+			return strings.TrimSpace(plain) != ""
+		}
+	}
+	return true
+}
+
 func (s *Server) queryChannels(ctx context.Context, singleID *int64) ([]channelDTO, error) {
 	where := ""
 	args := []any{}
@@ -74,8 +87,8 @@ func (s *Server) queryChannels(ctx context.Context, singleID *int64) ([]channelD
 		); err != nil {
 			continue
 		}
-		d.HasSecret = strings.TrimSpace(secret) != ""
-		d.HasAPIKey = strings.TrimSpace(apiKey) != ""
+		d.HasSecret = s.hasChannelSecret(secret)
+		d.HasAPIKey = s.hasChannelSecret(apiKey)
 		d.Config = suppliers.ParseJSONMap(cfgJSON)
 		if feeCap.Valid {
 			v := feeCap.Float64
@@ -130,13 +143,24 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		cfgJSON = []byte("{}")
 	}
 
+	sealedSecret, err := s.Store.SealSecret(strings.TrimSpace(body.Secret))
+	if err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
+	sealedAPIKey, err := s.Store.SealSecret(strings.TrimSpace(body.APIKey))
+	if err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
+
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	res, err := s.Store.DB.ExecContext(r.Context(), `
 		INSERT INTO channel_configs (
 			code, name, kind, enabled, secret, api_key, config_json, fee_rate, fee_cap_cny, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, code, strings.TrimSpace(body.Name), kind, boolToInt(enabled), strings.TrimSpace(body.Secret),
-		strings.TrimSpace(body.APIKey), string(cfgJSON), body.FeeRate, body.FeeCapCNY, nowStr, nowStr)
+	`, code, strings.TrimSpace(body.Name), kind, boolToInt(enabled), sealedSecret,
+		sealedAPIKey, string(cfgJSON), body.FeeRate, body.FeeCapCNY, nowStr, nowStr)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("创建渠道失败: %v", err))
 		return
@@ -174,12 +198,22 @@ func (s *Server) handlePatchChannel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if v, ok := raw["secret"]; ok && v != nil && strings.TrimSpace(fmt.Sprint(v)) != "" {
+		sealedSecret, err := s.Store.SealSecret(strings.TrimSpace(fmt.Sprint(v)))
+		if err != nil {
+			writeInternalError(w, r, "api", err)
+			return
+		}
 		sets = append(sets, "secret = ?")
-		args = append(args, strings.TrimSpace(fmt.Sprint(v)))
+		args = append(args, sealedSecret)
 	}
 	if v, ok := raw["api_key"]; ok && v != nil && strings.TrimSpace(fmt.Sprint(v)) != "" {
+		sealedAPIKey, err := s.Store.SealSecret(strings.TrimSpace(fmt.Sprint(v)))
+		if err != nil {
+			writeInternalError(w, r, "api", err)
+			return
+		}
 		sets = append(sets, "api_key = ?")
-		args = append(args, strings.TrimSpace(fmt.Sprint(v)))
+		args = append(args, sealedAPIKey)
 	}
 	if v, ok := raw["config"]; ok && v != nil {
 		b, _ := json.Marshal(v)

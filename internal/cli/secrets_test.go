@@ -59,6 +59,15 @@ func TestRunDecryptSecretsCLI(t *testing.T) {
 		store.Close()
 		t.Fatalf("insert account: %v", err)
 	}
+	sealedChSec, _ := store.SealSecret("cli-ch-secret")
+	sealedChKey, _ := store.SealSecret("cli-ch-api-key")
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO channel_configs (code, name, kind, enabled, secret, api_key, config_json)
+		VALUES ('cli-ch', 'CLI Channel', 'sellauth', 1, ?, ?, '{}')
+	`, sealedChSec, sealedChKey); err != nil {
+		store.Close()
+		t.Fatalf("insert channel_config: %v", err)
+	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("store.Close: %v", err)
 	}
@@ -69,7 +78,7 @@ func TestRunDecryptSecretsCLI(t *testing.T) {
 		t.Fatalf("RunDecryptSecretsTo() error: %v", err)
 	}
 	summary := out.String()
-	for _, want := range []string{"settings:  1", "suppliers: 1", "accounts:  1", "total:     3"} {
+	for _, want := range []string{"settings:  1", "suppliers: 1", "accounts:  1", "channels:  1", "total:     4"} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("CLI output missing %q:\n%s", want, summary)
 		}
@@ -82,15 +91,16 @@ func TestRunDecryptSecretsCLI(t *testing.T) {
 	}
 	defer verifyStore.Close()
 
-	var tok, supKey, supCfg, cookie string
+	var tok, supKey, supCfg, cookie, chSec, chKey string
 	_ = verifyStore.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'api_token'`).Scan(&tok)
 	_ = verifyStore.DB.QueryRowContext(ctx, `SELECT api_key, config_json FROM suppliers WHERE name = 'cli-sup'`).Scan(&supKey, &supCfg)
 	_ = verifyStore.DB.QueryRowContext(ctx, `SELECT cookie FROM accounts WHERE account_id = '999'`).Scan(&cookie)
+	_ = verifyStore.DB.QueryRowContext(ctx, `SELECT secret, api_key FROM channel_configs WHERE code = 'cli-ch'`).Scan(&chSec, &chKey)
 
-	if tok != "cli-api-token" || supKey != "cli-sup-key" || supCfg != `{"token":"cli-sup-cfg"}` || cookie != "cookie2=cli_cookie_val; unb=999" {
-		t.Fatalf("post-CLI values mismatch: tok=%q key=%q cfg=%q cookie=%q", tok, supKey, supCfg, cookie)
+	if tok != "cli-api-token" || supKey != "cli-sup-key" || supCfg != `{"token":"cli-sup-cfg"}` || cookie != "cookie2=cli_cookie_val; unb=999" || chSec != "cli-ch-secret" || chKey != "cli-ch-api-key" {
+		t.Fatalf("post-CLI values mismatch: tok=%q key=%q cfg=%q cookie=%q chSec=%q chKey=%q", tok, supKey, supCfg, cookie, chSec, chKey)
 	}
-	for _, v := range []string{tok, supKey, supCfg, cookie} {
+	for _, v := range []string{tok, supKey, supCfg, cookie, chSec, chKey} {
 		if secretbox.IsEncrypted(v) {
 			t.Fatalf("value still encrypted after decrypt-secrets: %q", v)
 		}

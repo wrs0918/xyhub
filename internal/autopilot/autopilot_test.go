@@ -641,3 +641,49 @@ func TestRunAutolistTick_ProbeBlacklistDedupAndGraduation(t *testing.T) {
 		t.Fatalf("expected risk_circuit_open pause, got rep=%+v err=%v", repRG, err)
 	}
 }
+
+func TestScoreCandidate_BlocksTestEmailAndManualDelivery(t *testing.T) {
+	cfg := db.DefaultAutolistConfig()
+	stock := 10
+	base := ScorecardInput{
+		Config:             cfg,
+		SupplierID:         1,
+		UpstreamSKU:        "sku-check",
+		Title:              "Figma 设计模板兑换码",
+		Description:        "正版授权码，站内交付",
+		Category:           "design_template",
+		DeliveryType:       "redeem_code",
+		CostCNY:            10.0,
+		Stock:              &stock,
+		InStock:            true,
+		PeerCount:          8,
+		PeerMedianPriceCNY: 39.9,
+		PeerSuggestedCNY:   39.9,
+		PeerWantSum:        25,
+	}
+
+	// 1. Upstream API test item
+	inTest := base
+	inTest.Title = "Api test"
+	resTest := ScoreCandidate(inTest)
+	if resTest.Eligible || resTest.Breakdown.HardGateFailed != "test_sku" {
+		t.Fatalf("expected test_sku rejection, got %+v", resTest)
+	}
+
+	// 2. Requires buyer email activation
+	inEmail := base
+	inEmail.RequiresEmail = true
+	resEmail := ScoreCandidate(inEmail)
+	if resEmail.Eligible || resEmail.Breakdown.HardGateFailed != "requires_email" {
+		t.Fatalf("expected requires_email rejection, got %+v", resEmail)
+	}
+
+	// 3. Manual / non-auto delivery
+	manual := false
+	inManual := base
+	inManual.AutoDelivery = &manual
+	resManual := ScoreCandidate(inManual)
+	if resManual.Eligible || resManual.Breakdown.HardGateFailed != "manual_delivery" {
+		t.Fatalf("expected manual_delivery rejection, got %+v", resManual)
+	}
+}

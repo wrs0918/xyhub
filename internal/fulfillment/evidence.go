@@ -3,10 +3,13 @@ package fulfillment
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/types"
@@ -42,8 +45,13 @@ func WarrantyDescription(warrantyType string) string {
 // BuildEvidencePack constructs a structured types.EvidencePack and ready-to-paste
 // Xianyu Small-Court (闲鱼小法庭) dispute rebuttal Markdown document for the given order.
 func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*types.EvidencePack, error) {
+	pack, _, _, err := buildEvidenceDetails(ctx, store, orderID)
+	return pack, err
+}
+
+func buildEvidenceDetails(ctx context.Context, store *db.Store, orderID int64) (*types.EvidencePack, string, []string, error) {
 	if store == nil || store.DB == nil {
-		return nil, fmt.Errorf("store is nil")
+		return nil, "", nil, fmt.Errorf("store is nil")
 	}
 
 	var (
@@ -71,10 +79,10 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 		&itemTitle, &conversationID, &amount, &orderStatus, &paidAt, &shippedAt, &completedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("订单不存在 (id=%d)", orderID)
+		return nil, "", nil, fmt.Errorf("订单不存在 (id=%d)", orderID)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("query order: %w", err)
+		return nil, "", nil, fmt.Errorf("query order: %w", err)
 	}
 
 	warrantyType := "first_login"
@@ -105,7 +113,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 	if errors.Is(err, sql.ErrNoRows) {
 		fulfillmentState = "none"
 	} else if err != nil {
-		return nil, fmt.Errorf("query fulfillment: %w", err)
+		return nil, "", nil, fmt.Errorf("query fulfillment: %w", err)
 	}
 
 	// Fetch stock SHA-256 proof if inventory was consumed or locked for this order.
@@ -127,7 +135,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 		}
 		return hashRows.Err()
 	}(); err != nil {
-		return nil, fmt.Errorf("query inventory hashes: %w", err)
+		return nil, "", nil, fmt.Errorf("query inventory hashes: %w", err)
 	}
 
 	// Fetch station-internal IM messages for this conversation.
@@ -160,7 +168,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 			}
 			return msgRows.Err()
 		}(); err != nil {
-			return nil, fmt.Errorf("query conversation messages: %w", err)
+			return nil, "", nil, fmt.Errorf("query conversation messages: %w", err)
 		}
 	}
 
@@ -194,7 +202,7 @@ func BuildEvidencePack(ctx context.Context, store *db.Store, orderID int64) (*ty
 	}
 
 	pack.MarkdownSummary = renderEvidenceMarkdown(pack, productDesc, fulfillmentMode, externalOrderID, stockHashes)
-	return pack, nil
+	return pack, externalOrderID, stockHashes, nil
 }
 
 func renderEvidenceMarkdown(
@@ -272,4 +280,200 @@ func renderEvidenceMarkdown(
 		p.GeneratedAt.In(shanghaiLoc).Format("2006-01-02 15:04:05"),
 	))
 	return b.String()
+}
+
+type refundLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	refundPushMu    sync.Mutex
+	refundPushLocks = make(map[int64]*refundLockEntry)
+)
+
+func acquireRefundPushLock(orderID int64) func() {
+	refundPushMu.Lock()
+	entry, ok := refundPushLocks[orderID]
+	if !ok {
+		entry = &refundLockEntry{}
+		refundPushLocks[orderID] = entry
+	}
+	entry.refs++
+	refundPushMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		refundPushMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(refundPushLocks, orderID)
+		}
+		refundPushMu.Unlock()
+	}
+}
+
+func truncateUTF8MaxBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	suffix := "\n…（更多举证明细请在后台订单详情查看）"
+	limit := maxBytes - len(suffix)
+	if limit <= 0 {
+		limit = maxBytes
+		suffix = ""
+	}
+	n := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		n = i
+	}
+	for n > 0 && !utf8.ValidString(s[:n]) {
+		n--
+	}
+	return s[:n] + suffix
+}
+
+func formatRefundingEvidenceMarkdown(pack *types.EvidencePack, externalOrderID string, stockHashes []string) string {
+	var b strings.Builder
+	b.WriteString("### ⚠️ 买家申请退款 · 小法庭举证包\n")
+	b.WriteString(fmt.Sprintf("- **订单号**：`%s`（渠道：`%s`）\n", pack.OrderNo, pack.Channel))
+	b.WriteString(fmt.Sprintf("- **商品**：%s\n", pack.ItemTitle))
+	b.WriteString(fmt.Sprintf("- **金额**：¥%.2f | **买家**：%s\n", pack.AmountCNY, pack.BuyerNick))
+	b.WriteString(fmt.Sprintf("- **订单/履约状态**：`%s` / `%s`\n", pack.OrderStatus, pack.FulfillmentState))
+	b.WriteString(fmt.Sprintf("- **质保规则**：`%s`（%s）\n", pack.WarrantyType, WarrantyDescription(pack.WarrantyType)))
+
+	modeLabel := strings.TrimSpace(pack.FulfillmentMode)
+	if modeLabel == "" {
+		modeLabel = "unknown"
+	}
+	b.WriteString(fmt.Sprintf("- **交付凭证**：模式 `%s`", modeLabel))
+	if strings.TrimSpace(externalOrderID) != "" {
+		b.WriteString(fmt.Sprintf("，上游单号 `%s`", strings.TrimSpace(externalOrderID)))
+	}
+	if len(stockHashes) > 0 {
+		h := stockHashes[0]
+		if len(h) > 16 {
+			h = h[:16]
+		}
+		b.WriteString(fmt.Sprintf("，卡密 SHA-256 前缀 `%s`", h))
+	}
+	b.WriteByte('\n')
+
+	if pack.PaidAt != "" || pack.ShippedAt != "" {
+		b.WriteString(fmt.Sprintf("- **时间轴**：付款 %s / 发货 %s\n", pack.PaidAt, pack.ShippedAt))
+	}
+
+	b.WriteString("\n**近期站内聊天记录**\n")
+	if len(pack.Messages) == 0 {
+		b.WriteString("（暂无同步到的站内聊天记录）\n")
+	} else {
+		start := len(pack.Messages) - 3
+		if start < 0 {
+			start = 0
+		}
+		for _, m := range pack.Messages[start:] {
+			dirLabel := "买家"
+			if m.Direction == "out" {
+				dirLabel = "卖家"
+			} else if m.Direction == "system" {
+				dirLabel = "系统"
+			}
+			cleanContent := db.RedactOrderLogText(strings.ReplaceAll(strings.TrimSpace(m.Content), "\n", " "))
+			if runes := []rune(cleanContent); len(runes) > 120 {
+				cleanContent = string(runes[:120]) + "…"
+			}
+			b.WriteString(fmt.Sprintf("- [%s] **%s**: %s\n", m.CreatedAt, dirLabel, cleanContent))
+		}
+	}
+
+	b.WriteString("\n**小法庭一键申诉话术**\n> 本订单为数字化虚拟商品（")
+	b.WriteString(pack.ItemTitle)
+	b.WriteString("），依据《消费者权益保护法》第二十五条及平台虚拟商品交易规范，一经站内交付即视为已消费，不适用七天无理由退货。卖家已第一时间完成站内交付")
+	if strings.TrimSpace(externalOrderID) != "" {
+		b.WriteString(fmt.Sprintf("（上游单号 %s 可核验）", strings.TrimSpace(externalOrderID)))
+	} else if len(stockHashes) > 0 {
+		h := stockHashes[0]
+		if len(h) > 16 {
+			h = h[:16]
+		}
+		b.WriteString(fmt.Sprintf("（卡密校验前缀 %s）", h))
+	}
+	b.WriteString("，请评审员支持卖家拒绝无理退款。")
+
+	return truncateUTF8MaxBytes(b.String(), 3500)
+}
+
+// PushRefundingEvidencePack builds and pushes a WeCom-safe dispute evidence pack once per order
+// (serialized per orderID in-process and idempotent via order_operation_logs REFUND_ALERT).
+func PushRefundingEvidencePack(
+	ctx context.Context,
+	store *db.Store,
+	notifyFn func(ctx context.Context, event, title, markdown string) error,
+	orderID int64,
+	actor string,
+) (pushed bool, err error) {
+	if store == nil || store.DB == nil || orderID <= 0 {
+		return false, fmt.Errorf("invalid store or orderID")
+	}
+	if err := db.EnsureRefactorMigrations(ctx, store.DB); err != nil {
+		return false, fmt.Errorf("ensure refactor migrations: %w", err)
+	}
+
+	unlock := acquireRefundPushLock(orderID)
+	defer unlock()
+
+	var exists int
+	qErr := store.Reader().QueryRowContext(ctx, `
+		SELECT 1 FROM order_operation_logs
+		WHERE order_id = ? AND event_type = ? AND metadata_json LIKE '%"evidence_pushed":true%'
+		LIMIT 1
+	`, orderID, db.OrderEventRefundAlert).Scan(&exists)
+	if qErr == nil && exists == 1 {
+		return false, nil
+	}
+
+	pack, externalOrderID, stockHashes, err := buildEvidenceDetails(ctx, store, orderID)
+	if err != nil {
+		return false, err
+	}
+
+	md := formatRefundingEvidenceMarkdown(pack, externalOrderID, stockHashes)
+	if notifyFn != nil {
+		title := fmt.Sprintf("买家申请退款 · 举证包已就绪 (%s)", pack.OrderNo)
+		if nErr := notifyFn(ctx, "order_refunding", title, md); nErr != nil {
+			return false, fmt.Errorf("push refunding evidence pack: %w", nErr)
+		}
+	}
+
+	effActor := strings.TrimSpace(actor)
+	if effActor == "" {
+		effActor = "scheduler"
+	}
+	metaBytes, mErr := json.Marshal(map[string]any{
+		"evidence_pushed": true,
+		"order_no":        pack.OrderNo,
+		"amount_cny":      pack.AmountCNY,
+	})
+	metaStr := `{"evidence_pushed":true}`
+	if mErr == nil {
+		metaStr = string(metaBytes)
+	}
+	if lErr := store.AppendOrderLog(ctx, db.OrderOperationLog{
+		OrderID:      orderID,
+		OrderNo:      pack.OrderNo,
+		SKUKey:       "default",
+		EventType:    db.OrderEventRefundAlert,
+		Stage:        "post_sale",
+		Actor:        effActor,
+		Status:       "warn",
+		Summary:      fmt.Sprintf("订单进入退款中，已自动生成并推送小法庭举证包（%s，¥%.2f）", pack.OrderNo, pack.AmountCNY),
+		MetadataJSON: metaStr,
+	}); lErr != nil {
+		return false, lErr
+	}
+	return true, nil
 }

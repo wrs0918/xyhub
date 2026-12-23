@@ -11,6 +11,7 @@ export interface CatalogItem {
   requires_email?: boolean
   delivery_type?: string | null
   image_url?: string | null
+  product_url?: string | null
   description?: string | null
   delivery_instructions?: string | null
   category?: string | null
@@ -105,6 +106,12 @@ export function translateDeliveryType(
     return {
       label: '人工发货 / 异步处理',
       detail: '上游下单后可能需要人工或异步队列处理，建议配合订单回查',
+    }
+  }
+  if (lower.includes('activation')) {
+    return {
+      label: '自动激活 / 邀请开通',
+      detail: '上游接收目标参数后通过自动工作流完成权益激活',
     }
   }
   if (lower.includes('account') || lower.includes('账号')) {

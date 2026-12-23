@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,10 @@ import (
 	"github.com/wrs0918/xyhub/internal/config"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/fulfillment"
+	"github.com/wrs0918/xyhub/internal/notify"
 	"github.com/wrs0918/xyhub/internal/security"
+	"github.com/wrs0918/xyhub/internal/suppliers"
+	"github.com/wrs0918/xyhub/internal/watchdog"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
@@ -25,16 +29,30 @@ var supportedMCPVersions = map[string]bool{
 	"2024-11-05": true,
 }
 
-// Handler implements the Streamable HTTP MCP endpoint (`/mcp`).
-type Handler struct {
-	Cfg        *config.Settings
-	Store      *db.Store
-	FulfillSvc *fulfillment.Service
-	ConnMgr    *xianyu.ConnectionManager
-	RiskGuard  *xianyu.RiskGuard
+// HandlerOptions configures optional dependencies for the MCP Handler.
+type HandlerOptions struct {
+	FulfillSvc   *fulfillment.Service
+	ConnMgr      *xianyu.ConnectionManager
+	RiskGuard    *xianyu.RiskGuard
+	Watchdog     *watchdog.Watchdog
+	NotifySvc    *notify.Service
+	SupplierOpts []suppliers.BuildOption
 }
 
-// NewHandler builds a Bearer-authenticated http.Handler for `/mcp`.
+// Handler implements the Streamable HTTP MCP endpoint (`/mcp`).
+type Handler struct {
+	Cfg          *config.Settings
+	Store        *db.Store
+	FulfillSvc   *fulfillment.Service
+	ConnMgr      *xianyu.ConnectionManager
+	RiskGuard    *xianyu.RiskGuard
+	Watchdog     *watchdog.Watchdog
+	NotifySvc    *notify.Service
+	SupplierOpts []suppliers.BuildOption
+	RateLimiter  *MCPRateLimiter
+}
+
+// NewHandler builds an intranet-only, Bearer-authenticated http.Handler for `/mcp`.
 func NewHandler(
 	cfg *config.Settings,
 	store *db.Store,
@@ -42,14 +60,30 @@ func NewHandler(
 	connMgr *xianyu.ConnectionManager,
 	riskGuard *xianyu.RiskGuard,
 ) http.Handler {
-	h := &Handler{
-		Cfg:        cfg,
-		Store:      store,
+	return NewHandlerWithOptions(cfg, store, &HandlerOptions{
 		FulfillSvc: fulfillSvc,
 		ConnMgr:    connMgr,
 		RiskGuard:  riskGuard,
+	})
+}
+
+// NewHandlerWithOptions builds an intranet-only, Bearer-authenticated http.Handler for `/mcp`
+// with full P1 control-plane dependencies.
+func NewHandlerWithOptions(cfg *config.Settings, store *db.Store, opts *HandlerOptions) http.Handler {
+	h := &Handler{
+		Cfg:         cfg,
+		Store:       store,
+		RateLimiter: NewMCPRateLimiter(DefaultMCPGlobalRateLimit, DefaultMCPHighImpactRateLimit, DefaultMCPRateWindow),
 	}
-	return security.RequireBearer(store, cfg)(h)
+	if opts != nil {
+		h.FulfillSvc = opts.FulfillSvc
+		h.ConnMgr = opts.ConnMgr
+		h.RiskGuard = opts.RiskGuard
+		h.Watchdog = opts.Watchdog
+		h.NotifySvc = opts.NotifySvc
+		h.SupplierOpts = opts.SupplierOpts
+	}
+	return RequireIntranet(cfg)(security.RequireBearer(store, cfg)(h))
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -118,7 +152,9 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var payload any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
 		writeRPCJSON(w, http.StatusBadRequest, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      nil,
@@ -131,6 +167,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
 	if sid := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sid != "" {
 		extraHeaders["Mcp-Session-Id"] = sid
 	}
+	_, clientIP := ResolveClientIP(r, h.Cfg)
 
 	if batch, isBatch := payload.([]any); isBatch {
 		if len(batch) == 0 {
@@ -144,7 +181,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
 		responses := make([]map[string]any, 0, len(batch))
 		for _, item := range batch {
 			if msg, ok := item.(map[string]any); ok {
-				if resp := h.handleRPCMessage(r.Context(), msg, extraHeaders); resp != nil {
+				if resp := h.handleRPCMessage(r.Context(), clientIP, msg, extraHeaders); resp != nil {
 					responses = append(responses, resp)
 				}
 			}
@@ -170,7 +207,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := h.handleRPCMessage(r.Context(), msg, extraHeaders)
+	resp := h.handleRPCMessage(r.Context(), clientIP, msg, extraHeaders)
 	if resp == nil {
 		for k, v := range extraHeaders {
 			w.Header().Set(k, v)
@@ -181,7 +218,7 @@ func (h *Handler) handlePost(w http.ResponseWriter, r *http.Request) {
 	writeRPCJSON(w, http.StatusOK, resp, extraHeaders)
 }
 
-func (h *Handler) handleRPCMessage(ctx context.Context, msg map[string]any, extraHeaders map[string]string) map[string]any {
+func (h *Handler) handleRPCMessage(ctx context.Context, clientIP string, msg map[string]any, extraHeaders map[string]string) map[string]any {
 	method, _ := msg["method"].(string)
 	reqID, hasID := msg["id"]
 	params, _ := msg["params"].(map[string]any)
@@ -210,8 +247,8 @@ func (h *Handler) handleRPCMessage(ctx context.Context, msg map[string]any, extr
 			"result": map[string]any{
 				"protocolVersion": negotiated,
 				"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-				"serverInfo":      map[string]any{"name": "xyhub", "version": "2.0.0"},
-				"instructions":    "xyhub 多渠道虚拟商品与闲鱼个人经营台 MCP 服务。查询、合规扫描、利润分析、草稿和卡密入库可直接执行；发布新品、改价、手动发货和发买家消息请先 dry_run=true 预览确认。",
+				"serverInfo":      map[string]any{"name": "xyhub", "version": "2.1.0"},
+				"instructions":    "xyhub 多渠道虚拟商品与闲鱼个人经营台 MCP 服务。查询、合规扫描、利润分析、会话读取、草稿和卡密入库可直接执行；发布新品、编辑商品、自动扩品/巡检、手动发货和发买家消息默认 dry_run=true 试运行预览。",
 			},
 		}
 
@@ -232,6 +269,13 @@ func (h *Handler) handleRPCMessage(ctx context.Context, msg map[string]any, extr
 		toolArgs, _ := params["arguments"].(map[string]any)
 		if toolArgs == nil {
 			toolArgs = map[string]any{}
+		}
+		if h.RateLimiter != nil && !h.RateLimiter.Allow(clientIP, toolName, toolArgs) {
+			return map[string]any{
+				"jsonrpc": "2.0",
+				"id":      reqID,
+				"error":   map[string]any{"code": MCPRateLimitErrorCode, "message": MCPRateLimitErrorMessage},
+			}
 		}
 		if !isKnownTool(toolName) {
 			return map[string]any{

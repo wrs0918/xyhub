@@ -66,6 +66,7 @@ func RunDecryptSecretsTo(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "  settings:  %d\n", stats.SettingsTransformed)
 	fmt.Fprintf(out, "  suppliers: %d\n", stats.SuppliersTransformed)
 	fmt.Fprintf(out, "  accounts:  %d\n", stats.AccountsTransformed)
+	fmt.Fprintf(out, "  channels:  %d\n", stats.ChannelsTransformed)
 	fmt.Fprintf(out, "  total:     %d (already plaintext: %d)\n", stats.TotalTransformed(), stats.AlreadyInTargetState)
 	return nil
 }

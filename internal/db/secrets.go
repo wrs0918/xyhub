@@ -15,6 +15,8 @@ var sensitiveSettingKeys = map[string]struct{}{
 	"api_token":            {},
 	"ai_api_key":           {},
 	"ai_proxy_url":         {},
+	"image_gen_api_key":    {},
+	"image_gen_proxy_url":  {},
 	"amap_key":             {},
 	"cookiecloud_password": {},
 	"notify_channels_json": {},
@@ -35,12 +37,13 @@ type SecretMigrationStats struct {
 	SettingsTransformed  int
 	SuppliersTransformed int
 	AccountsTransformed  int
+	ChannelsTransformed  int
 	AlreadyInTargetState int
 }
 
 // TotalTransformed returns the total number of rows updated.
 func (st SecretMigrationStats) TotalTransformed() int {
-	return st.SettingsTransformed + st.SuppliersTransformed + st.AccountsTransformed
+	return st.SettingsTransformed + st.SuppliersTransformed + st.AccountsTransformed + st.ChannelsTransformed
 }
 
 // SetSecretBox installs (or clears, if nil) the at-rest encryption box and
@@ -97,6 +100,7 @@ func (s *Store) ConfigureSecrets(ctx context.Context, secretKey string, encryptA
 			"migrated_settings", stats.SettingsTransformed,
 			"migrated_suppliers", stats.SuppliersTransformed,
 			"migrated_accounts", stats.AccountsTransformed,
+			"migrated_channels", stats.ChannelsTransformed,
 			"already_encrypted", stats.AlreadyInTargetState,
 		)
 		return stats, nil
@@ -174,7 +178,8 @@ func (s *Store) OpenSupplierConfig(raw string) (string, error) {
 }
 
 // EncryptExistingSecrets idempotently encrypts all plaintext sensitive rows in
-// `settings`, `suppliers` (`api_key`, `config_json`), and `accounts` (`cookie`).
+// `settings`, `suppliers` (`api_key`, `config_json`), `accounts` (`cookie`), and
+// `channel_configs` (`secret`, `api_key`).
 // Already-encrypted (`enc:v1:`) rows and empty values are skipped without re-encryption.
 func (s *Store) EncryptExistingSecrets(ctx context.Context) (SecretMigrationStats, error) {
 	var stats SecretMigrationStats
@@ -336,6 +341,68 @@ func (s *Store) EncryptExistingSecrets(ctx context.Context) (SecretMigrationStat
 		stats.AccountsTransformed++
 	}
 
+	// 4. Channel configs (secret and api_key)
+	type chRow struct {
+		id     int64
+		secret string
+		apiKey string
+	}
+	var chRows []chRow
+	rows, err = tx.QueryContext(ctx, `SELECT id, COALESCE(secret, ''), COALESCE(api_key, '') FROM channel_configs`)
+	if err != nil {
+		return stats, fmt.Errorf("query channel_configs for encryption: %w", err)
+	}
+	for rows.Next() {
+		var cr chRow
+		if scanErr := rows.Scan(&cr.id, &cr.secret, &cr.apiKey); scanErr != nil {
+			rows.Close()
+			return stats, fmt.Errorf("scan channel_config for encryption: %w", scanErr)
+		}
+		chRows = append(chRows, cr)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return stats, err
+	}
+	rows.Close()
+
+	for _, cr := range chRows {
+		newSecret := cr.secret
+		newKey := cr.apiKey
+		changed := false
+
+		if cr.secret != "" {
+			if secretbox.IsEncrypted(cr.secret) {
+				stats.AlreadyInTargetState++
+			} else {
+				sealed, err := box.Seal(cr.secret)
+				if err != nil {
+					return stats, fmt.Errorf("seal channel_config #%d secret: %w", cr.id, err)
+				}
+				newSecret = sealed
+				changed = true
+			}
+		}
+		if cr.apiKey != "" {
+			if secretbox.IsEncrypted(cr.apiKey) {
+				stats.AlreadyInTargetState++
+			} else {
+				sealed, err := box.Seal(cr.apiKey)
+				if err != nil {
+					return stats, fmt.Errorf("seal channel_config #%d api_key: %w", cr.id, err)
+				}
+				newKey = sealed
+				changed = true
+			}
+		}
+		if changed {
+			if _, err := tx.ExecContext(ctx, `UPDATE channel_configs SET secret = ?, api_key = ? WHERE id = ?`, newSecret, newKey, cr.id); err != nil {
+				return stats, fmt.Errorf("update encrypted channel_config #%d: %w", cr.id, err)
+			}
+			stats.ChannelsTransformed++
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return stats, fmt.Errorf("commit encrypt secrets tx: %w", err)
 	}
@@ -344,8 +411,8 @@ func (s *Store) EncryptExistingSecrets(ctx context.Context) (SecretMigrationStat
 }
 
 // DecryptExistingSecrets decrypts all enc:v1: rows in `settings`, `suppliers`
-// (`api_key`, `config_json`), and `accounts` (`cookie`) back to plaintext.
-// Intended for the `xyhub decrypt-secrets` downgrade CLI command.
+// (`api_key`, `config_json`), `accounts` (`cookie`), and `channel_configs` (`secret`, `api_key`)
+// back to plaintext. Intended for the `xyhub decrypt-secrets` downgrade CLI command.
 func (s *Store) DecryptExistingSecrets(ctx context.Context) (SecretMigrationStats, error) {
 	var stats SecretMigrationStats
 	if s == nil || s.DB == nil {
@@ -499,6 +566,66 @@ func (s *Store) DecryptExistingSecrets(ctx context.Context) (SecretMigrationStat
 			return stats, fmt.Errorf("update decrypted account #%d: %w", ar.id, err)
 		}
 		stats.AccountsTransformed++
+	}
+
+	// 4. Channel configs
+	type chRow struct {
+		id     int64
+		secret string
+		apiKey string
+	}
+	var chRows []chRow
+	rows, err = tx.QueryContext(ctx, `SELECT id, COALESCE(secret, ''), COALESCE(api_key, '') FROM channel_configs`)
+	if err != nil {
+		return stats, fmt.Errorf("query channel_configs for decryption: %w", err)
+	}
+	for rows.Next() {
+		var cr chRow
+		if scanErr := rows.Scan(&cr.id, &cr.secret, &cr.apiKey); scanErr != nil {
+			rows.Close()
+			return stats, fmt.Errorf("scan channel_config for decryption: %w", scanErr)
+		}
+		chRows = append(chRows, cr)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return stats, err
+	}
+	rows.Close()
+
+	for _, cr := range chRows {
+		newSecret := cr.secret
+		newKey := cr.apiKey
+		changed := false
+
+		if secretbox.IsEncrypted(cr.secret) {
+			plain, err := box.Open(cr.secret)
+			if err != nil {
+				return stats, fmt.Errorf("decrypt channel_config #%d secret: %w", cr.id, err)
+			}
+			newSecret = plain
+			changed = true
+		} else if cr.secret != "" {
+			stats.AlreadyInTargetState++
+		}
+
+		if secretbox.IsEncrypted(cr.apiKey) {
+			plain, err := box.Open(cr.apiKey)
+			if err != nil {
+				return stats, fmt.Errorf("decrypt channel_config #%d api_key: %w", cr.id, err)
+			}
+			newKey = plain
+			changed = true
+		} else if cr.apiKey != "" {
+			stats.AlreadyInTargetState++
+		}
+
+		if changed {
+			if _, err := tx.ExecContext(ctx, `UPDATE channel_configs SET secret = ?, api_key = ? WHERE id = ?`, newSecret, newKey, cr.id); err != nil {
+				return stats, fmt.Errorf("update decrypted channel_config #%d: %w", cr.id, err)
+			}
+			stats.ChannelsTransformed++
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

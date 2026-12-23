@@ -57,6 +57,9 @@ export interface DashboardData {
 export interface AppSettings {
   automation_enabled: boolean
   growth_autopilot_enabled?: boolean
+  auto_zombie_relist_enabled?: boolean
+  polish_heatmap_enabled?: boolean
+  growth_daily_edit_cap?: number
   autolist_enabled?: boolean
   autolist_daily_cap?: number
   autolist_online_cap?: number
@@ -79,6 +82,10 @@ export interface AppSettings {
   ai_api_key_set: boolean
   ai_model: string
   ai_proxy_url?: string
+  image_gen_base_url?: string
+  image_gen_api_key_set?: boolean
+  image_gen_model?: string
+  image_gen_proxy_url?: string
   amap_key_set: boolean
   notify_wecom_bot_id: string
   notify_wecom_secret_set: boolean
@@ -106,6 +113,9 @@ export interface AppSettings {
 export interface SettingsPatchPayload {
   automation_enabled?: boolean
   growth_autopilot_enabled?: boolean
+  auto_zombie_relist_enabled?: boolean
+  polish_heatmap_enabled?: boolean
+  growth_daily_edit_cap?: number
   autolist_enabled?: boolean
   autolist_daily_cap?: number
   autolist_online_cap?: number
@@ -126,6 +136,11 @@ export interface SettingsPatchPayload {
   clear_ai_api_key?: boolean
   ai_model?: string
   ai_proxy_url?: string
+  image_gen_base_url?: string
+  image_gen_api_key?: string
+  clear_image_gen_api_key?: boolean
+  image_gen_model?: string
+  image_gen_proxy_url?: string
   amap_key?: string
   notify_wecom_bot_id?: string
   notify_wecom_secret?: string
@@ -369,6 +384,7 @@ export interface ExposureItemInsight {
   last_core_edit_at?: string | null
   cooldown_days_left?: number
   can_polish_now: boolean
+  relist_round?: number
   diagnosis: ExposureDiagnosis
   suggestion: string
   oos_protected?: boolean
@@ -435,6 +451,12 @@ export interface ExposureInsightsResponse {
   playbooks: ExposurePlaybook[]
   hourly_heatmap?: HourlyHeatBucket[]
   recommended_polish_hours?: number[]
+  growth_experiments?: {
+    running: number
+    won: number
+    rolled_back: number
+    playbooks_active: number
+  }
 }
 
 export interface PolishBatchResultItem {

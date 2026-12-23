@@ -130,7 +130,7 @@ func classifyFulfillmentErrorWithMsg(stage string, err error, rawMsg string) *Fu
 				Message:   msg,
 				Err:       err,
 			}
-		case "pending_delivery", "timeout", "upstream_5xx", "network_error":
+		case "pending_delivery", "timeout", "upstream_5xx", "network_error", "rate_limited":
 			return &FulfillmentError{
 				Category:  SUPPLIER_TIMEOUT,
 				Code:      strings.ToUpper(se.Code),
@@ -162,6 +162,20 @@ func classifyFulfillmentErrorWithMsg(stage string, err error, rawMsg string) *Fu
 				Category:  INTERNAL_ERR,
 				Code:      "SUPPLIER_AUTH_FAILED",
 				Retryable: false,
+				Stage:     firstStage(stage, "supplier"),
+				Message:   msg,
+				Err:       err,
+			}
+		}
+		if se.Ambiguous || se.Code == "network" {
+			code := strings.ToUpper(se.Code)
+			if se.Ambiguous && (se.Code == "" || strings.EqualFold(se.Code, "purchase_failed")) {
+				code = "SUPPLIER_AMBIGUOUS"
+			}
+			return &FulfillmentError{
+				Category:  SUPPLIER_TIMEOUT,
+				Code:      code,
+				Retryable: true,
 				Stage:     firstStage(stage, "supplier"),
 				Message:   msg,
 				Err:       err,

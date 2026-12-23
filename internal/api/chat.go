@@ -1632,10 +1632,13 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 	// 2. Auto-reply pipeline (human takeover pause -> loop guard -> keyword rules -> AI Smart CS + guardrails).
 	if inserted && direction == "in" && !ev.IsPaidEvent && autoEnabled && autoReply && s.ConnMgr != nil && ctx.Err() == nil {
 		s.ensureAICSSchema(ctx)
+		var messageDBID int64
+		_ = s.Store.DB.QueryRowContext(ctx, `SELECT id FROM messages WHERE account_id = ? AND external_id = ? LIMIT 1`, accountDBID, extID).Scan(&messageDBID)
 		replyCtx, replyCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer replyCancel()
 		outcome := xianyu.ProcessIncomingAutoReply(replyCtx, s.Store, xianyu.IncomingAutoReplyRequest{
 			AccountDBID:    accountDBID,
+			MessageDBID:    messageDBID,
 			MyUID:          myUID,
 			SellerNickname: nickname,
 			ConversationID: ev.ConversationID,

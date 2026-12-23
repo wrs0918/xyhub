@@ -23,7 +23,9 @@ import { getExposureDiagnosisToneMeta } from '@/lib/status-tokens'
 import { cn, errorMessage, formatPercent, formatPrice } from '@/lib/utils'
 import type { ExposureItemInsight } from '@/types/index'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Switch } from '@/components/ui/switch'
 import {
   Table,
   TableBody,
@@ -120,6 +122,27 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
       void qc.invalidateQueries({ queryKey: ['exposure-insights'] })
     },
     onError: (err) => toast.error(errorMessage(err, '保存自动擦亮时段失败')),
+  })
+
+  const toggleGrowthMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      apiClient.patchSettings({ growth_autopilot_enabled: enabled }),
+    onSuccess: (_, enabled) => {
+      toast.success(enabled ? '已开启数据驱动优化实验' : '已暂停数据驱动优化实验')
+      void qc.invalidateQueries({ queryKey: ['settings'] })
+      void qc.invalidateQueries({ queryKey: ['exposure-insights'] })
+    },
+    onError: (err) => toast.error(errorMessage(err, '切换数据驱动优化实验失败')),
+  })
+
+  const toggleZombieRelistMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      apiClient.patchSettings({ auto_zombie_relist_enabled: enabled }),
+    onSuccess: (_, enabled) => {
+      toast.success(enabled ? '已开启 7 天零曝光自动重发' : '已关闭 7 天零曝光自动重发')
+      void qc.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (err) => toast.error(errorMessage(err, '切换 7 天零曝光自动重发失败')),
   })
 
   const batchPolishMutation = useMutation({
@@ -411,6 +434,78 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
         </div>
       </div>
 
+      {/* Compact P1 Growth & Zombie Relist Automation Toggles */}
+      <div className="flex flex-col gap-3 rounded-lg border bg-card px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5">
+          <div className="flex items-center gap-2.5">
+            <Switch
+              id="exp-growth-toggle"
+              checked={Boolean(settingsQuery.data?.growth_autopilot_enabled)}
+              disabled={toggleGrowthMutation.isPending || isLocked('exposure:growth')}
+              onCheckedChange={(checked) => {
+                if (toggleGrowthMutation.isPending || isLocked('exposure:growth')) return
+                void runLocked('exposure:growth', () =>
+                  toggleGrowthMutation.mutateAsync(checked)
+                )
+              }}
+              aria-label="数据驱动优化实验"
+            />
+            <Label
+              htmlFor="exp-growth-toggle"
+              className="text-xs font-medium text-foreground cursor-pointer"
+            >
+              数据驱动优化实验
+            </Label>
+            <span className="text-[11px] text-muted-foreground">
+              低曝光/低转化自动改稿与 7 天对照回滚
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <Switch
+              id="exp-zombie-relist-toggle"
+              checked={settingsQuery.data?.auto_zombie_relist_enabled ?? true}
+              disabled={
+                toggleZombieRelistMutation.isPending || isLocked('exposure:zombie-relist')
+              }
+              onCheckedChange={(checked) => {
+                if (
+                  toggleZombieRelistMutation.isPending ||
+                  isLocked('exposure:zombie-relist')
+                ) {
+                  return
+                }
+                void runLocked('exposure:zombie-relist', () =>
+                  toggleZombieRelistMutation.mutateAsync(checked)
+                )
+              }}
+              aria-label="7天零曝光自动重发"
+            />
+            <Label
+              htmlFor="exp-zombie-relist-toggle"
+              className="text-xs font-medium text-foreground cursor-pointer"
+            >
+              7天零曝光自动重发
+            </Label>
+            <span className="text-[11px] text-muted-foreground">
+              满 2 轮无起色自动归档
+            </span>
+          </div>
+        </div>
+
+        {data?.growth_experiments && (
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground tabular-nums shrink-0">
+            <span>实验进行中 {data.growth_experiments.running}</span>
+            <span>·</span>
+            <span>胜出 {data.growth_experiments.won}</span>
+            <span>·</span>
+            <span>已回滚 {data.growth_experiments.rolled_back}</span>
+            <span>·</span>
+            <span>生效策略 {data.growth_experiments.playbooks_active}</span>
+          </div>
+        )}
+      </div>
+
       {/* Risk-Pause Disclosure Banner */}
       {summary?.polish_risk_paused && (
         <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200">
@@ -519,6 +614,9 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
                     />
                     {item.oos_protected && (
                       <StatusBadge tone="warning" label="缺货改价保护中" dot />
+                    )}
+                    {(item.relist_round ?? 0) > 0 && (
+                      <StatusBadge tone="neutral" label={`第 ${item.relist_round} 轮重发`} />
                     )}
                     {(item.cooldown_days_left ?? 0) > 0 && (
                       <StatusBadge tone="neutral" label={`改价冷却 ${item.cooldown_days_left}天`} />
@@ -654,6 +752,13 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
                               tone="warning"
                               label="缺货保护中"
                               dot
+                              className="text-[11px]"
+                            />
+                          )}
+                          {(item.relist_round ?? 0) > 0 && (
+                            <StatusBadge
+                              tone="neutral"
+                              label={`第 ${item.relist_round} 轮重发`}
                               className="text-[11px]"
                             />
                           )}

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   FileText,
   Loader2,
   Mail,
@@ -93,6 +94,7 @@ export function CatalogItemDetailPanel({
         live.delivery_instructions || selectedCatalogItem.delivery_instructions,
       delivery_type: live.delivery_type || selectedCatalogItem.delivery_type,
       category: live.category || selectedCatalogItem.category,
+      product_url: live.product_url || selectedCatalogItem.product_url,
       duration: live.duration || selectedCatalogItem.duration,
       region: live.region || selectedCatalogItem.region,
       warranty: live.warranty || selectedCatalogItem.warranty,
@@ -205,6 +207,18 @@ export function CatalogItemDetailPanel({
                   {detailSup.name}
                 </Badge>
               )}
+              {activeDetailItem.product_url &&
+                /^https?:\/\//i.test(activeDetailItem.product_url.trim()) && (
+                  <a
+                    href={activeDetailItem.product_url.trim()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-1.5 py-0.5 text-[10px] font-medium text-primary hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <ExternalLink className="size-3" />
+                    查看官网商品页
+                  </a>
+                )}
               {liveDetailQuery.isFetching ? (
                 <span className="inline-flex items-center gap-1 text-muted-foreground">
                   <Loader2 className="size-3 animate-spin" />
