@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { AiConfigPanel } from '@/components/ai/AiConfigPanel'
+import { ImageModelPicker } from '@/components/ai/ImageModelPicker'
 import { ActionLockButton } from '@/components/common/ActionLockButton'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
 import { SectionSubNav } from '@/components/common/SectionSubNav'
@@ -903,12 +904,19 @@ export function SettingsPage() {
                   <Label htmlFor="settings-imggen-model" className="text-xs font-medium">
                     生图模型 (Model)
                   </Label>
-                  <Input
+                  <ImageModelPicker
                     id="settings-imggen-model"
-                    className="h-9 font-mono text-xs"
-                    placeholder="例如 dall-e-3 或 black-forest-labs/FLUX.1-schnell"
-                    value={imageGenModel}
-                    onChange={(e) => setImageGenModel(e.target.value)}
+                    model={imageGenModel}
+                    onModelChange={setImageGenModel}
+                    baseUrl={imageGenBaseUrl}
+                    apiKey={imageGenApiKey}
+                    proxyUrl={imageGenProxyUrl}
+                    canFetch={Boolean(
+                      (imageGenBaseUrl.trim() || settings?.ai_base_url) &&
+                        (imageGenApiKey.trim() ||
+                          settings?.image_gen_api_key_set ||
+                          settings?.ai_api_key_set)
+                    )}
                   />
                 </div>
 

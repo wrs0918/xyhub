@@ -187,6 +187,7 @@ export interface AiModelInfo {
 }
 
 export interface AiModelsRequest {
+  purpose?: 'image_gen'
   ai_base_url?: string
   ai_api_key?: string
   ai_proxy_url?: string

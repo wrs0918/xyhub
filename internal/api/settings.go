@@ -919,6 +919,7 @@ func (s *Server) handleTestAIConnection(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleListAIModels(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Purpose    *string `json:"purpose"`
 		AIBaseURL  *string `json:"ai_base_url"`
 		AIAPIKey   *string `json:"ai_api_key"`
 		AIProxyURL *string `json:"ai_proxy_url"`
@@ -933,20 +934,53 @@ func (s *Server) handleListAIModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	baseURL := strings.TrimSpace(eff.AIBaseURL)
-	if body.AIBaseURL != nil && strings.TrimSpace(*body.AIBaseURL) != "" {
-		baseURL = strings.TrimSpace(*body.AIBaseURL)
-	}
-	baseURL = xianyu.NormalizeAIBaseURL(baseURL)
-
-	apiKey := strings.TrimSpace(eff.AIAPIKey)
-	if body.AIAPIKey != nil && strings.TrimSpace(*body.AIAPIKey) != "" {
-		apiKey = strings.TrimSpace(*body.AIAPIKey)
+	purpose := ""
+	if body.Purpose != nil {
+		purpose = strings.TrimSpace(*body.Purpose)
 	}
 
-	proxyURL := strings.TrimSpace(eff.AIProxyURL)
-	if body.AIProxyURL != nil {
-		proxyURL = strings.TrimSpace(*body.AIProxyURL)
+	var baseURL, apiKey, proxyURL string
+	if purpose == "image_gen" {
+		rawBase := strings.TrimSpace(eff.ImageGenBaseURL)
+		if body.AIBaseURL != nil && strings.TrimSpace(*body.AIBaseURL) != "" {
+			rawBase = strings.TrimSpace(*body.AIBaseURL)
+		} else if rawBase == "" {
+			rawBase = strings.TrimSpace(eff.AIBaseURL)
+		}
+		baseURL = xianyu.NormalizeAIBaseURL(rawBase)
+
+		normTextBase := xianyu.NormalizeAIBaseURL(strings.TrimSpace(eff.AIBaseURL))
+		if body.AIAPIKey != nil && strings.TrimSpace(*body.AIAPIKey) != "" {
+			apiKey = strings.TrimSpace(*body.AIAPIKey)
+		} else if strings.TrimSpace(eff.ImageGenAPIKey) != "" {
+			apiKey = strings.TrimSpace(eff.ImageGenAPIKey)
+		} else if baseURL != "" && normTextBase != "" && strings.EqualFold(baseURL, normTextBase) {
+			apiKey = strings.TrimSpace(eff.AIAPIKey)
+		}
+
+		if body.AIProxyURL != nil && strings.TrimSpace(*body.AIProxyURL) != "" {
+			proxyURL = strings.TrimSpace(*body.AIProxyURL)
+		} else if strings.TrimSpace(eff.ImageGenProxyURL) != "" {
+			proxyURL = strings.TrimSpace(eff.ImageGenProxyURL)
+		} else {
+			proxyURL = strings.TrimSpace(eff.AIProxyURL)
+		}
+	} else {
+		baseURL = strings.TrimSpace(eff.AIBaseURL)
+		if body.AIBaseURL != nil && strings.TrimSpace(*body.AIBaseURL) != "" {
+			baseURL = strings.TrimSpace(*body.AIBaseURL)
+		}
+		baseURL = xianyu.NormalizeAIBaseURL(baseURL)
+
+		apiKey = strings.TrimSpace(eff.AIAPIKey)
+		if body.AIAPIKey != nil && strings.TrimSpace(*body.AIAPIKey) != "" {
+			apiKey = strings.TrimSpace(*body.AIAPIKey)
+		}
+
+		proxyURL = strings.TrimSpace(eff.AIProxyURL)
+		if body.AIProxyURL != nil {
+			proxyURL = strings.TrimSpace(*body.AIProxyURL)
+		}
 	}
 
 	callCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
@@ -964,6 +998,12 @@ func (s *Server) handleListAIModels(w http.ResponseWriter, r *http.Request) {
 		msg := listErr.Error()
 		if apiKey != "" {
 			msg = strings.ReplaceAll(msg, apiKey, "[REDACTED]")
+		}
+		if savedImgKey := strings.TrimSpace(eff.ImageGenAPIKey); savedImgKey != "" && savedImgKey != apiKey {
+			msg = strings.ReplaceAll(msg, savedImgKey, "[REDACTED]")
+		}
+		if savedTextKey := strings.TrimSpace(eff.AIAPIKey); savedTextKey != "" && savedTextKey != apiKey {
+			msg = strings.ReplaceAll(msg, savedTextKey, "[REDACTED]")
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":         false,
