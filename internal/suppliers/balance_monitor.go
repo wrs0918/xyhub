@@ -50,14 +50,34 @@ func countActiveProductsForSupplier(ctx context.Context, store *db.Store, suppli
 	if store == nil || store.Reader() == nil {
 		return 0
 	}
+	if store.DB != nil {
+		_ = db.EnsureP2Migrations(ctx, store.DB)
+	}
 	var cnt int
 	err := store.Reader().QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM products WHERE supplier_id = ? AND active = 1 AND archived_at IS NULL
-	`, supplierID).Scan(&cnt)
+		SELECT COUNT(DISTINCT p.id)
+		FROM products p
+		WHERE p.active = 1
+		  AND p.archived_at IS NULL
+		  AND (
+		      p.supplier_id = ?
+		      OR EXISTS (
+		          SELECT 1 FROM product_supplier_bindings psb
+		          WHERE psb.product_id = p.id
+		            AND psb.supplier_id = ?
+		            AND psb.enabled = 1
+		      )
+		  )
+	`, supplierID, supplierID).Scan(&cnt)
 	if err != nil {
-		_ = store.Reader().QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM products WHERE supplier_id = ? AND active = 1
+		err = store.Reader().QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM products WHERE supplier_id = ? AND active = 1 AND archived_at IS NULL
 		`, supplierID).Scan(&cnt)
+		if err != nil {
+			_ = store.Reader().QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM products WHERE supplier_id = ? AND active = 1
+			`, supplierID).Scan(&cnt)
+		}
 	}
 	return cnt
 }

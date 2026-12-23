@@ -162,6 +162,9 @@ func PingAndMigrate(ctx context.Context, sqlDB *sql.DB) error {
 	if err := EnsureRefactorMigrations(ctx, sqlDB); err != nil {
 		return fmt.Errorf("migrate refactor schema: %w", err)
 	}
+	if err := EnsureP2Migrations(ctx, sqlDB); err != nil {
+		return fmt.Errorf("migrate p2 schema: %w", err)
+	}
 	if merged, err := DedupFloat64CorruptedOrders(ctx, sqlDB); err != nil {
 		return fmt.Errorf("dedup float64 corrupted orders: %w", err)
 	} else if merged > 0 {

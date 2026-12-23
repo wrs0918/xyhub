@@ -4,6 +4,8 @@ import { useSearchParams } from 'react-router-dom'
 import {
   Ban,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   ExternalLink,
   KeyRound,
@@ -170,6 +172,13 @@ export function ChannelsPage() {
   const [chEnabled, setChEnabled] = React.useState(true)
   const [deleteChTarget, setDeleteChTarget] = React.useState<ChannelConfig | null>(null)
   const [testingCode, setTestingCode] = React.useState<string | null>(null)
+  const [syncLogsChannelId, setSyncLogsChannelId] = React.useState<number | null>(null)
+
+  const syncLogsQuery = useQuery({
+    queryKey: ['channel-sync-logs', syncLogsChannelId],
+    queryFn: () => apiClient.listChannelSyncLogs(Number(syncLogsChannelId), 50),
+    enabled: syncLogsChannelId !== null,
+  })
 
   // Redeem code batch generator state
   const [genProductId, setGenProductId] = React.useState<string>('')
@@ -265,6 +274,22 @@ export function ChannelsPage() {
       apiClient.patchChannel(id, { enabled }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['channels'] }),
     onError: (err) => toast.error(errorMessage(err, '切换渠道状态失败')),
+  })
+
+  const syncChannelMutation = useMutation({
+    mutationFn: (id: number) => apiClient.syncChannel(id),
+    onSuccess: (res, id) => {
+      void qc.invalidateQueries({ queryKey: ['channels'] })
+      void qc.invalidateQueries({ queryKey: ['channel-sync-logs', id] })
+      if (res.failed > 0) {
+        toast.warning(`同步完成：成功 ${res.synced} 条，失败 ${res.failed} 条，跳过 ${res.skipped} 条`)
+      } else if (res.synced > 0) {
+        toast.success(`同步成功：已推送 ${res.synced} 条商品库存与价格`)
+      } else {
+        toast.info('暂无需要同步的商品映射（请在渠道配置中添加 outbound_map 或 product_map）')
+      }
+    },
+    onError: (err) => toast.error(errorMessage(err, '手动同步渠道库存与价格失败')),
   })
 
   const genCodesMutation = useMutation({
@@ -968,6 +993,7 @@ export function ChannelsPage() {
                       <TableHead>协议类型</TableHead>
                       <TableHead>回调地址</TableHead>
                       <TableHead className="text-right">手续费率</TableHead>
+                      <TableHead>出站同步状态</TableHead>
                       <TableHead className="text-center">启用</TableHead>
                       <TableHead className="text-right">操作</TableHead>
                     </TableRow>
@@ -975,6 +1001,8 @@ export function ChannelsPage() {
                   <TableBody>
                     {channels.map((ch) => {
                       const url = resolveWebhookUrl(ch)
+                      const syncStatus = (ch.last_sync_status || '').toLowerCase()
+                      const logsOpen = syncLogsChannelId === ch.id
                       return (
                         <TableRow key={ch.id}>
                           <TableCell className="max-w-[200px]">
@@ -1015,6 +1043,34 @@ export function ChannelsPage() {
                             {formatPercent((ch.fee_rate || 0) * 100)}
                             {ch.fee_cap_cny ? ` (封顶¥${ch.fee_cap_cny})` : ''}
                           </TableCell>
+                          <TableCell className="max-w-[200px]">
+                            <div className="space-y-0.5">
+                              {syncStatus === 'ok' ? (
+                                <StatusBadge tone="success" label="已同步" dot />
+                              ) : syncStatus === 'partial' ? (
+                                <StatusBadge tone="warning" label="部分成功" dot />
+                              ) : syncStatus === 'error' ? (
+                                <StatusBadge tone="danger" label="同步异常" dot />
+                              ) : syncStatus === 'skipped' ? (
+                                <StatusBadge tone="neutral" label="已跳过" />
+                              ) : (
+                                <StatusBadge tone="neutral" label="未同步" />
+                              )}
+                              {ch.last_sync_at && (
+                                <div className="text-[11px] text-muted-foreground tabular-nums">
+                                  {formatDateTime(ch.last_sync_at)}
+                                </div>
+                              )}
+                              {ch.last_sync_error && (
+                                <div
+                                  className="truncate text-[11px] text-destructive"
+                                  title={ch.last_sync_error}
+                                >
+                                  {ch.last_sync_error}
+                                </div>
+                              )}
+                            </div>
+                          </TableCell>
                           <TableCell className="text-center">
                             <Switch
                               checked={Boolean(ch.enabled)}
@@ -1029,30 +1085,64 @@ export function ChannelsPage() {
                             />
                           </TableCell>
                           <TableCell className="text-right whitespace-nowrap">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label={`编辑渠道 ${ch.name}`}
-                              disabled={isLocked(`channel:del:${ch.id}`)}
-                              onClick={() => openChannelModal(ch)}
-                            >
-                              <Pencil className="size-3.5" />
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label={`删除渠道 ${ch.name}`}
-                              className="text-destructive hover:text-destructive"
-                              disabled={
-                                isLocked(`channel:del:${ch.id}`) ||
-                                isLocked(`channel:toggle:${ch.id}`)
-                              }
-                              onClick={() => setDeleteChTarget(ch)}
-                            >
-                              <Trash2 className="size-3.5" />
-                            </Button>
+                            <div className="inline-flex items-center justify-end gap-1">
+                              <ActionLockButton
+                                lockKey={`channel:sync:${ch.id}`}
+                                variant="outline"
+                                size="sm"
+                                className="h-8 px-2.5 text-xs"
+                                loadingText="同步中…"
+                                onAction={() =>
+                                  runLocked(`channel:sync:${ch.id}`, () =>
+                                    syncChannelMutation.mutateAsync(ch.id)
+                                  )
+                                }
+                              >
+                                <RefreshCw className="size-3" />
+                                同步库存/价格
+                              </ActionLockButton>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-8 px-2 text-xs text-muted-foreground"
+                                aria-expanded={logsOpen}
+                                onClick={() =>
+                                  setSyncLogsChannelId((cur) => (cur === ch.id ? null : ch.id))
+                                }
+                              >
+                                {logsOpen ? (
+                                  <ChevronDown className="size-3.5" />
+                                ) : (
+                                  <ChevronRight className="size-3.5" />
+                                )}
+                                日志
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label={`编辑渠道 ${ch.name}`}
+                                disabled={isLocked(`channel:del:${ch.id}`)}
+                                onClick={() => openChannelModal(ch)}
+                              >
+                                <Pencil className="size-3.5" />
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label={`删除渠道 ${ch.name}`}
+                                className="text-destructive hover:text-destructive"
+                                disabled={
+                                  isLocked(`channel:del:${ch.id}`) ||
+                                  isLocked(`channel:toggle:${ch.id}`)
+                                }
+                                onClick={() => setDeleteChTarget(ch)}
+                              >
+                                <Trash2 className="size-3.5" />
+                              </Button>
+                            </div>
                           </TableCell>
                         </TableRow>
                       )
@@ -1060,6 +1150,93 @@ export function ChannelsPage() {
                   </TableBody>
                 </Table>
               </div>
+              {syncLogsChannelId !== null && (
+                <div className="border-t border-border bg-muted/20 p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-foreground">
+                      渠道出站同步日志（
+                      {channels.find((c) => c.id === syncLogsChannelId)?.name ||
+                        `#${syncLogsChannelId}`}
+                      ）
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        disabled={syncLogsQuery.isFetching}
+                        onClick={() => void syncLogsQuery.refetch()}
+                      >
+                        <RefreshCw
+                          className={`size-3 ${syncLogsQuery.isFetching ? 'animate-spin' : ''}`}
+                        />
+                        刷新日志
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => setSyncLogsChannelId(null)}
+                      >
+                        收起
+                      </Button>
+                    </div>
+                  </div>
+                  {syncLogsQuery.isLoading ? (
+                    <Skeleton className="h-24 w-full rounded-md" />
+                  ) : (syncLogsQuery.data ?? []).length === 0 ? (
+                    <div className="rounded-md border border-dashed bg-background px-3 py-4 text-center text-xs text-muted-foreground">
+                      暂无出站同步日志，点击「同步库存/价格」后将在此记录每次推送结果。
+                    </div>
+                  ) : (
+                    <div className="max-h-64 overflow-auto rounded-md border bg-background">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>时间</TableHead>
+                            <TableHead>SKU / 外部商品</TableHead>
+                            <TableHead>触发来源</TableHead>
+                            <TableHead>状态</TableHead>
+                            <TableHead>详情</TableHead>
+                            <TableHead className="text-right">耗时</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {(syncLogsQuery.data ?? []).map((log) => (
+                            <TableRow key={log.id} className="text-xs">
+                              <TableCell className="whitespace-nowrap text-muted-foreground tabular-nums">
+                                {formatDateTime(log.created_at)}
+                              </TableCell>
+                              <TableCell className="font-mono">
+                                {log.sku_code || '—'}
+                                {log.external_item_id ? ` -> ${log.external_item_id}` : ''}
+                              </TableCell>
+                              <TableCell>{log.reason || 'manual'}</TableCell>
+                              <TableCell>
+                                {log.status === 'ok' ? (
+                                  <StatusBadge tone="success" label="成功" />
+                                ) : log.status === 'error' ? (
+                                  <StatusBadge tone="danger" label="失败" />
+                                ) : (
+                                  <StatusBadge tone="neutral" label="跳过" />
+                                )}
+                              </TableCell>
+                              <TableCell className="max-w-[280px] truncate" title={log.detail}>
+                                {log.detail || '—'}
+                              </TableCell>
+                              <TableCell className="text-right tabular-nums text-muted-foreground">
+                                {log.duration_ms} ms
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  )}
+                </div>
+              )}
             </section>
           ) : null}
         </div>

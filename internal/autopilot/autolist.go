@@ -83,6 +83,8 @@ type AutolistTickOptions struct {
 	RiskGuard                *xianyu.RiskGuard
 	NotifySvc                *notify.Service
 	AIConfig                 xianyu.AIConfig
+	ImageOCRConfig           *compliance.ImageOCRConfig
+	ImageGenConfig           *ImageGenConfig
 	StaticRoot               string
 	PublishFn                PublishFunc
 	LoadImageFn              ImageLoaderFunc
@@ -91,6 +93,7 @@ type AutolistTickOptions struct {
 	ComplianceScanFn         ComplianceScanner
 	EnsurePresetFn           func(ctx context.Context, store *db.Store, in PresetTemplateInput) (int64, bool, error)
 	GenerateCopyFn           CopyGeneratorFunc
+	GenerateImageFn          ImageGenerateFunc
 	LinkExtractOpts          LinkExtractOptions
 }
 
@@ -383,6 +386,21 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		}
 	}
 
+	var ocrCfg compliance.ImageOCRConfig
+	if opts.ImageOCRConfig != nil {
+		ocrCfg = *opts.ImageOCRConfig
+	} else {
+		ocrCfg = compliance.LoadImageOCRConfig(ctx, store, toComplianceFallbackAI(opts.AIConfig))
+	}
+	var imgGenCfg ImageGenConfig
+	if opts.ImageGenConfig != nil {
+		imgGenCfg = *opts.ImageGenConfig
+	} else {
+		imgGenCfg = LoadImageGenConfig(ctx, store, opts.AIConfig)
+	}
+	aiImgFallbackEnabled := isAutolistAIImageFallbackEnabled(ctx, store)
+
+candidateLoop:
 	for _, opp := range candidates {
 		if ctx.Err() != nil {
 			break
@@ -532,7 +550,10 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 		// Prepare image(s) with priority:
 		//   1) Existing is_preset=1 template local images (ALL readable local images, up to 9!).
 		//   2) Remote opp.imageURL via imgLoader with exponential backoff (15m -> 1h -> 6h -> 24h, max 4 tries).
+		//   3) Optional AI image-gen fallback when no local preset exists AND (imageURL empty or imgLoader fails)
+		//      AND imgGenCfg is configured AND autolist_ai_image_fallback_enabled is true.
 		var candidateImgs []LocalImageAsset
+		aiGenOCRVerified := false
 		if presetAssets != nil && len(presetAssets.LocalImages) > 0 {
 			candidateImgs = append(candidateImgs, presetAssets.LocalImages...)
 		} else {
@@ -541,21 +562,87 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 					continue
 				}
 			}
+
+			var remoteErrMsg string
 			if strings.TrimSpace(opp.imageURL) == "" {
-				if recordImageFetchFailure(ctx, store, opp, "上游未提供主图链接", nowUTC) {
-					rep.Rejected++
+				remoteErrMsg = "上游未提供主图链接"
+			} else {
+				fetchedImg, fetchedExt, imgErr := imgLoader(ctx, opp.imageURL)
+				if imgErr != nil {
+					slog.Warn("autolist load image failed", "opp_id", opp.id, "fail_count", opp.imageFailCount+1, "error", imgErr)
+					remoteErrMsg = "远程主图下载失败（超时或不可达）"
+				} else {
+					candidateImgs = []LocalImageAsset{{Bytes: fetchedImg, Ext: fetchedExt}}
 				}
-				continue
 			}
-			fetchedImg, fetchedExt, imgErr := imgLoader(ctx, opp.imageURL)
-			if imgErr != nil {
-				slog.Warn("autolist load image failed", "opp_id", opp.id, "fail_count", opp.imageFailCount+1, "error", imgErr)
-				if recordImageFetchFailure(ctx, store, opp, "远程主图下载失败（超时或不可达）", nowUTC) {
-					rep.Rejected++
+
+			if len(candidateImgs) == 0 {
+				if aiImgFallbackEnabled && (imgGenCfg.IsConfigured() || opts.GenerateImageFn != nil) {
+					genPrompt := buildSanitizedImagePrompt(title, opp.categoryKey, "")
+					pScan, pErr := scanFn(ctx, title, genPrompt)
+					if pErr != nil {
+						pScan = compliance.ScanContent(title, genPrompt)
+					}
+					if !pScan.Passed || pScan.Verdict == compliance.VerdictBlock {
+						markOppOCRRejected(ctx, store, opp.id, "AI 生图提示词未通过合规校验", nowUTC)
+						rep.Rejected++
+						continue
+					}
+
+					genFn := opts.GenerateImageFn
+					if genFn == nil {
+						genFn = GenerateListingImage
+					}
+					genRelPath, genBytes, genErr := genFn(ctx, imgGenCfg, title, opp.categoryKey, "", opts.StaticRoot)
+					if genErr != nil {
+						if genRelPath != "" {
+							cleanupStagedImages(opts.StaticRoot, []string{genRelPath})
+						}
+						slog.Warn("autolist AI image fallback generation failed", "opp_id", opp.id, "error", genErr)
+						if recordImageFetchFailure(ctx, store, opp, "AI 主图生成失败："+genErr.Error(), nowUTC) {
+							rep.Rejected++
+						}
+						continue
+					}
+					if len(genBytes) == 0 && strings.TrimSpace(genRelPath) != "" {
+						if full, ok := resolveSafeLocalAsset(opts.StaticRoot, genRelPath); ok {
+							genBytes, _ = os.ReadFile(full)
+						}
+					}
+					if vErr := validateGeneratedImageBytes(genBytes); vErr != nil {
+						cleanupStagedImages(opts.StaticRoot, []string{genRelPath})
+						if recordImageFetchFailure(ctx, store, opp, vErr.Error(), nowUTC) {
+							rep.Rejected++
+						}
+						continue
+					}
+
+					// Rule A / Rule B OCR gate on generated cover image BEFORE accepting.
+					if ocrCfg.Enabled || (ocrCfg.HasExplicitConfig() && ocrCfg.IsConfigured()) {
+						scanCfg := ocrCfg
+						scanCfg.Enabled = true
+						ocrRes, ocrErr := compliance.ScanImageBytesWithOCR(ctx, store, scanCfg, genBytes)
+						if ocrErr != nil || !ocrRes.Passed || ocrRes.Verdict == compliance.VerdictBlock {
+							cleanupStagedImages(opts.StaticRoot, []string{genRelPath})
+							markOppOCRRejected(ctx, store, opp.id, ocrBlockReason(ocrRes, ocrErr), nowUTC)
+							rep.Rejected++
+							continue
+						}
+						aiGenOCRVerified = true
+					}
+
+					genExt := normalizeGrowthImageExt(filepath.Ext(genRelPath), genBytes)
+					if genRelPath != "" {
+						cleanupStagedImages(opts.StaticRoot, []string{genRelPath})
+					}
+					candidateImgs = []LocalImageAsset{{Bytes: genBytes, Ext: genExt}}
+				} else {
+					if recordImageFetchFailure(ctx, store, opp, remoteErrMsg, nowUTC) {
+						rep.Rejected++
+					}
+					continue
 				}
-				continue
 			}
-			candidateImgs = []LocalImageAsset{{Bytes: fetchedImg, Ext: fetchedExt}}
 		}
 
 		// Perceptual dHash dedup check uses the cover (first) image.
@@ -613,9 +700,33 @@ func RunAutolistTick(ctx context.Context, store *db.Store, opts AutolistTickOpti
 			}
 			relPath, stageErr := stageAutolistImage(opts.StaticRoot, opp.id, refBytes, refExt)
 			if stageErr != nil {
+				cleanupStagedImages(opts.StaticRoot, stagedImgPaths)
 				return rep, stageErr
 			}
 			stagedImgPaths = append(stagedImgPaths, relPath)
+		}
+
+		// Rule A Pre-Publish OCR Gate: scan all staged images when image_ocr_enabled == true
+		// BEFORE creating an active product rule or calling PublishItem.
+		if ocrCfg.Enabled {
+			if !ocrCfg.IsConfigured() {
+				cleanupStagedImages(opts.StaticRoot, stagedImgPaths)
+				markOppOCRRejected(ctx, store, opp.id, "已开启主图 OCR 合规扫描，但未配置有效的 Vision/AI 模型接口", nowUTC)
+				rep.Rejected++
+				continue
+			}
+			for idx, relPath := range stagedImgPaths {
+				if aiGenOCRVerified && idx == 0 {
+					continue
+				}
+				ocrRes, ocrErr := compliance.ScanImageFileOrURLWithOCR(ctx, store, ocrCfg, opts.StaticRoot, relPath)
+				if ocrErr != nil || !ocrRes.Passed || ocrRes.Verdict == compliance.VerdictBlock {
+					cleanupStagedImages(opts.StaticRoot, stagedImgPaths)
+					markOppOCRRejected(ctx, store, opp.id, ocrBlockReason(ocrRes, ocrErr), nowUTC)
+					rep.Rejected++
+					continue candidateLoop
+				}
+			}
 		}
 
 		// P0: Atomically ensure an active supplier-mode `products` fulfillment rule exists
@@ -1165,4 +1276,41 @@ func checkCategoryProbationAllowed(ctx context.Context, store *db.Store, categor
 		}
 	}
 	return false, nil
+}
+
+func isAutolistAIImageFallbackEnabled(ctx context.Context, store *db.Store) bool {
+	if store == nil {
+		return true
+	}
+	raw, found, err := store.GetSetting(ctx, "autolist_ai_image_fallback_enabled", "")
+	if err != nil || !found {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+func markOppOCRRejected(ctx context.Context, store *db.Store, oppID int64, reason string, nowUTC time.Time) {
+	if store == nil || store.DB == nil || oppID <= 0 {
+		return
+	}
+	clean := strings.TrimSpace(reason)
+	if clean == "" {
+		clean = "未通过主图 OCR 合规扫描"
+	}
+	msg := clean
+	if !strings.HasPrefix(msg, "主图OCR合规拦截") && !strings.HasPrefix(msg, "主图 OCR 合规拦截") {
+		msg = "主图OCR合规拦截：" + msg
+	}
+	if _, err := store.DB.ExecContext(ctx, `
+		UPDATE opportunity_pool
+		SET status = 'rejected', reject_reason = ?, updated_at = ?
+		WHERE id = ?
+	`, msg, db.FormatUTCTime(nowUTC), oppID); err != nil {
+		slog.Warn("mark opportunity OCR rejected failed", "opp_id", oppID, "error", err)
+	}
 }

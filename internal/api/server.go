@@ -46,9 +46,11 @@ type Server struct {
 	BrowserKeeper *xianyu.BrowserKeeper
 	Watchdog      *watchdog.Watchdog
 	DigisellerCli *channels.DigisellerClient
-	WebFS         fs.FS
-	MCPHandler    http.Handler
-	SupplierOpts  []suppliers.BuildOption
+	WebFS              fs.FS
+	MCPHandler         http.Handler
+	SupplierOpts       []suppliers.BuildOption
+	ImageOCRHTTPClient *http.Client
+	ChannelSyncOpts    []channels.OutboundSyncOptions
 
 	touchMu     sync.Mutex
 	lastTouchAt map[int64]time.Time
@@ -263,8 +265,30 @@ func NewServer(cfg *config.Settings, store *db.Store, opts *Options) *Server {
 		},
 		OnReport: func(report *watchdog.RunReport, duration time.Duration, err error) {
 			s.recordWatchdogReport(report, duration, err)
+			if err == nil && report != nil && !report.ProbeOnly && store != nil {
+				productIDs := make([]int64, 0, len(report.Results))
+				for _, res := range report.Results {
+					if res.ProductID > 0 {
+						productIDs = append(productIDs, res.ProductID)
+					}
+				}
+				if len(productIDs) > 0 {
+					channels.TriggerAsyncProductSync(store, notifySvc, productIDs, "watchdog", s.ChannelSyncOpts...)
+				}
+			}
 		},
 	}
+
+	fulfillment.SetGlobalStockChangeHook(func(_ context.Context, hookStore *db.Store, notifier *notify.Service, productID int64) {
+		if productID <= 0 {
+			return
+		}
+		var syncOpts []channels.OutboundSyncOptions
+		if hookStore == s.Store {
+			syncOpts = s.ChannelSyncOpts
+		}
+		channels.TriggerAsyncProductSync(hookStore, notifier, []int64{productID}, "inventory", syncOpts...)
+	})
 
 	// Seed default compliance rules, repair rounded 19-digit order numbers, and deduplicate chat messages at server startup.
 	if store != nil {
@@ -436,6 +460,11 @@ func (s *Server) Router() http.Handler {
 			priv.Delete("/products/{id}", s.handleDeleteProduct)
 			priv.Post("/products/{id}/test-webhook", s.handleTestProductWebhook)
 			priv.Post("/products/{id}/test-delivery", s.handleTestProductDelivery)
+			priv.Get("/products/{id}/bindings", s.handleListProductBindings)
+			priv.Post("/products/{id}/bindings", s.handleCreateProductBinding)
+			priv.Patch("/products/{id}/bindings/{binding_id}", s.handlePatchProductBinding)
+			priv.Delete("/products/{id}/bindings/{binding_id}", s.handleDeleteProductBinding)
+			priv.Post("/products/{id}/bindings/{binding_id}/verify", s.handleVerifyProductBinding)
 			priv.Post("/products/{id}/listings", s.handleCreateProductListing)
 			priv.Post("/products/{id}/sync-price", s.handleSyncProductPrice)
 			priv.Get("/products/{id}/stock", s.handleListStock)
@@ -562,6 +591,7 @@ func (s *Server) Router() http.Handler {
 			// v2 Multi-Channel Hub, Analytics, Compliance & Watchdog
 			priv.Get("/analytics/profit", s.handleProfitAnalytics)
 			priv.Post("/compliance/scan", s.handleComplianceScan)
+			priv.Post("/compliance/scan-image", s.handleComplianceScanImage)
 			priv.Get("/compliance/rules", s.handleListComplianceRules)
 			priv.Post("/compliance/rules", s.handleUpsertComplianceRule)
 			priv.Patch("/compliance/rules/{id}", s.handlePatchComplianceRule)
@@ -577,6 +607,8 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/channels", s.handleCreateChannel)
 			priv.Patch("/channels/{id}", s.handlePatchChannel)
 			priv.Delete("/channels/{id}", s.handleDeleteChannel)
+			priv.Post("/channels/{id}/sync", s.handleSyncChannel)
+			priv.Get("/channels/{id}/sync-logs", s.handleListChannelSyncLogs)
 			priv.Get("/redeem-codes", s.handleListRedeemCodes)
 			priv.Post("/redeem-codes", s.handleCreateRedeemCodes)
 			priv.Delete("/redeem-codes/{id}", s.handleDeleteRedeemCode)

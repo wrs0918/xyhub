@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/wrs0918/xyhub/internal/compliance"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/suppliers"
 	"github.com/wrs0918/xyhub/internal/xianyu"
@@ -428,6 +429,40 @@ func (s *Server) handlePublishListing(w http.ResponseWriter, r *http.Request) {
 			"message":            dryMsg,
 		})
 		return
+	}
+
+	ocrCfg := compliance.LoadImageOCRConfig(ctx, s.Store, s.loadComplianceFallbackAI(ctx))
+	if ocrCfg.Enabled {
+		failOCR := func(reason string) {
+			cleanReason := strings.TrimSpace(reason)
+			if cleanReason == "" {
+				cleanReason = "未通过主图 OCR 合规扫描"
+			}
+			errMsg := "主图 OCR 合规拦截：" + cleanReason
+			if !isPresetTemplate {
+				_, _ = s.Store.DB.ExecContext(ctx, `UPDATE listings SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`, errMsg, db.FormatUTCTime(db.NowUTC()), id)
+			}
+			writeError(w, http.StatusBadRequest, errMsg)
+		}
+		if !ocrCfg.IsConfigured() {
+			failOCR("已开启主图 OCR 合规扫描，但未配置有效的 Vision/AI 模型接口")
+			return
+		}
+		staticRoot := "data"
+		if s.Cfg != nil && strings.TrimSpace(s.Cfg.DataDir) != "" {
+			staticRoot = s.Cfg.DataDir
+		}
+		for _, imgPath := range l.ImagePaths {
+			ocrRes, ocrErr := compliance.ScanImageFileOrURLWithOCR(ctx, s.Store, ocrCfg, staticRoot, imgPath)
+			if ocrErr != nil || !ocrRes.Passed || ocrRes.Verdict == compliance.VerdictBlock {
+				reason := strings.TrimSpace(ocrRes.Reason)
+				if reason == "" && ocrErr != nil {
+					reason = ocrErr.Error()
+				}
+				failOCR(reason)
+				return
+			}
+		}
 	}
 
 	cookie, err := s.getAccountCookie(ctx, targetAccID)

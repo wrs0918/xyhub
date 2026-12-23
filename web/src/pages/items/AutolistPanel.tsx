@@ -1,7 +1,21 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Ban, CheckCircle2, Clock, Info, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
+import {
+  AlertTriangle,
+  Ban,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Info,
+  Loader2,
+  RefreshCw,
+  ShieldAlert,
+} from 'lucide-react'
 import { toast } from 'sonner'
+import { ActionLockButton } from '@/components/common/ActionLockButton'
+import { StatusBadge } from '@/components/common/StatusBadge'
+import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
 import { cn, errorMessage, formatPrice } from '@/lib/utils'
 import type { AutopilotOpportunity } from '@/types/index'
@@ -126,11 +140,16 @@ function formatLocalTime(iso?: string | null): string {
 
 export function AutolistPanel() {
   const queryClient = useQueryClient()
+  const { isLocked, runLocked } = useActionLock()
   const [statusFilter, setStatusFilter] = useState<string>('all')
   const [dailyCap, setDailyCap] = useState('2')
   const [onlineCap, setOnlineCap] = useState('25')
   const [minProfit, setMinProfit] = useState('5')
   const [minMargin, setMinMargin] = useState('30')
+  const [ocrConfigOpen, setOcrConfigOpen] = useState(false)
+  const [ocrBaseUrl, setOcrBaseUrl] = useState('')
+  const [ocrModel, setOcrModel] = useState('')
+  const [ocrApiKey, setOcrApiKey] = useState('')
 
   const oppsQuery = useQuery({
     queryKey: ['autopilot-opportunities', statusFilter],
@@ -140,6 +159,18 @@ export function AutolistPanel() {
         limit: 100,
       }),
   })
+
+  const settingsQuery = useQuery({
+    queryKey: ['settings'],
+    queryFn: apiClient.getSettings,
+  })
+
+  const settingsData = settingsQuery.data
+  useEffect(() => {
+    if (!settingsData) return
+    setOcrBaseUrl(settingsData.image_ocr_base_url || '')
+    setOcrModel(settingsData.image_ocr_model || '')
+  }, [settingsData])
 
   const summary = oppsQuery.data?.summary
   const items = oppsQuery.data?.items ?? []
@@ -205,6 +236,46 @@ export function AutolistPanel() {
       void queryClient.invalidateQueries({ queryKey: ['settings'] })
     },
     onError: (err) => toast.error(errorMessage(err, '更新规则自动化开关失败')),
+  })
+
+  const toggleImageGuardMutation = useMutation({
+    mutationFn: (patch: {
+      image_ocr_enabled?: boolean
+      autolist_ai_image_fallback_enabled?: boolean
+    }) => apiClient.patchSettings(patch),
+    onSuccess: (_updated, vars) => {
+      if (vars.image_ocr_enabled !== undefined) {
+        toast.success(
+          vars.image_ocr_enabled
+            ? '已开启发布/重发前主图 OCR 合规扫描'
+            : '已关闭主图 OCR 合规扫描'
+        )
+      }
+      if (vars.autolist_ai_image_fallback_enabled !== undefined) {
+        toast.success(
+          vars.autolist_ai_image_fallback_enabled
+            ? '已开启无本地图时的 AI 生图兜底'
+            : '已关闭 AI 生图兜底'
+        )
+      }
+      void queryClient.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (err) => toast.error(errorMessage(err, '更新主图保护设置失败')),
+  })
+
+  const saveOcrConfigMutation = useMutation({
+    mutationFn: () =>
+      apiClient.patchSettings({
+        image_ocr_base_url: ocrBaseUrl.trim(),
+        image_ocr_model: ocrModel.trim(),
+        ...(ocrApiKey.trim() ? { image_ocr_api_key: ocrApiKey.trim() } : {}),
+      }),
+    onSuccess: () => {
+      setOcrApiKey('')
+      toast.success('主图 OCR 模型配置已保存')
+      void queryClient.invalidateQueries({ queryKey: ['settings'] })
+    },
+    onError: (err) => toast.error(errorMessage(err, '保存主图 OCR 配置失败')),
   })
 
   const scanMutation = useMutation({
@@ -403,6 +474,195 @@ export function AutolistPanel() {
             </div>
           </div>
         </div>
+
+        {/* Image OCR Gate & AI Image Fallback Controls */}
+        {(() => {
+          const normBase = (raw?: string) =>
+            (raw || '')
+              .trim()
+              .replace(/\/+$/, '')
+              .replace(/\/(?:chat\/completions|models)$/i, '')
+              .toLowerCase()
+          const aiBaseNorm = normBase(settingsData?.ai_base_url)
+
+          const ocrEnabled = Boolean(settingsData?.image_ocr_enabled)
+          const ocrRawBase = (settingsData?.image_ocr_base_url || '').trim()
+          const ocrEffBase = ocrRawBase || (settingsData?.ai_base_url || '').trim()
+          const ocrEffModel = (settingsData?.image_ocr_model || settingsData?.ai_model || '').trim()
+          const ocrCanInheritKey =
+            !ocrRawBase || (aiBaseNorm !== '' && normBase(ocrRawBase) === aiBaseNorm)
+          const ocrHasKey = Boolean(
+            settingsData?.image_ocr_api_key_set || (ocrCanInheritKey && settingsData?.ai_api_key_set)
+          )
+          const ocrConfigured = Boolean(ocrEffBase && ocrEffModel && ocrHasKey)
+
+          const imgFallbackEnabled =
+            settingsData?.autolist_ai_image_fallback_enabled ?? true
+          const imgGenRawBase = (settingsData?.image_gen_base_url || '').trim()
+          const imgGenEffBase = imgGenRawBase || (settingsData?.ai_base_url || '').trim()
+          const imgGenModel = (settingsData?.image_gen_model || '').trim()
+          const imgGenCanInheritKey =
+            !imgGenRawBase || (aiBaseNorm !== '' && normBase(imgGenRawBase) === aiBaseNorm)
+          const imgGenHasKey = Boolean(
+            settingsData?.image_gen_api_key_set ||
+              (imgGenCanInheritKey && settingsData?.ai_api_key_set)
+          )
+          const imgGenConfigured = Boolean(imgGenEffBase && imgGenModel && imgGenHasKey)
+          return (
+            <div className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5 text-xs">
+              <div className="grid gap-3 md:grid-cols-2">
+                <div className="flex items-start justify-between gap-3 rounded-md border border-border/60 bg-background px-3 py-2.5">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Label
+                        htmlFor="autolist-image-ocr-switch"
+                        className="text-xs font-medium cursor-pointer"
+                      >
+                        发布/重发前主图 OCR 合规扫描
+                      </Label>
+                      {ocrEnabled ? (
+                        ocrConfigured ? (
+                          <StatusBadge tone="success" label="已启用" dot />
+                        ) : (
+                          <StatusBadge tone="warning" label="待配视觉模型" dot />
+                        )
+                      ) : (
+                        <StatusBadge tone="neutral" label="未开启" />
+                      )}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground leading-relaxed">
+                      上架与重发前识别图片二维码、微信/QQ 联系方式与红线文字，拦截后自动阻止发布。
+                    </p>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline cursor-pointer"
+                      aria-expanded={ocrConfigOpen}
+                      onClick={() => setOcrConfigOpen((v) => !v)}
+                    >
+                      {ocrConfigOpen ? (
+                        <ChevronDown className="size-3" />
+                      ) : (
+                        <ChevronRight className="size-3" />
+                      )}
+                      {ocrConfigOpen ? '收起 OCR 模型接口设置' : '配置独立视觉 OCR 模型（可选）'}
+                    </button>
+                  </div>
+                  <Switch
+                    id="autolist-image-ocr-switch"
+                    checked={ocrEnabled}
+                    disabled={isLocked('settings:image-ocr')}
+                    aria-label="主图 OCR 合规扫描开关"
+                    onCheckedChange={(checked) => {
+                      void runLocked('settings:image-ocr', () =>
+                        toggleImageGuardMutation.mutateAsync({ image_ocr_enabled: checked })
+                      )
+                    }}
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-3 rounded-md border border-border/60 bg-background px-3 py-2.5">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Label
+                        htmlFor="autolist-ai-image-fallback-switch"
+                        className="text-xs font-medium cursor-pointer"
+                      >
+                        无本地图时启用 AI 生图兜底
+                      </Label>
+                      {!imgFallbackEnabled ? (
+                        <StatusBadge tone="neutral" label="已关闭" />
+                      ) : imgGenConfigured ? (
+                        <StatusBadge tone="success" label="生图模型就绪" dot />
+                      ) : (
+                        <StatusBadge tone="warning" label="未配生图模型" />
+                      )}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground leading-relaxed">
+                      仅当商品无本地预设图且上游抓图失败时自动生成合规主图，生成后仍会经过合规校验。
+                    </p>
+                  </div>
+                  <Switch
+                    id="autolist-ai-image-fallback-switch"
+                    checked={imgFallbackEnabled}
+                    disabled={isLocked('settings:ai-img-fallback')}
+                    aria-label="AI 生图兜底开关"
+                    onCheckedChange={(checked) => {
+                      void runLocked('settings:ai-img-fallback', () =>
+                        toggleImageGuardMutation.mutateAsync({
+                          autolist_ai_image_fallback_enabled: checked,
+                        })
+                      )
+                    }}
+                  />
+                </div>
+              </div>
+
+              {ocrConfigOpen && (
+                <div className="grid gap-3 rounded-md border border-border/60 bg-background p-3 sm:grid-cols-3">
+                  <div className="min-w-0 space-y-1">
+                    <Label htmlFor="ocr-base-url" className="text-[11px]">
+                      视觉接口地址 (留空继承 AI 接口)
+                    </Label>
+                    <Input
+                      id="ocr-base-url"
+                      spellCheck={false}
+                      autoComplete="off"
+                      className="h-8 text-xs font-mono"
+                      placeholder="https://api.openai.com/v1"
+                      value={ocrBaseUrl}
+                      onChange={(e) => setOcrBaseUrl(e.target.value)}
+                    />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <Label htmlFor="ocr-model" className="text-[11px]">
+                      视觉模型名称 (留空继承 AI 模型)
+                    </Label>
+                    <Input
+                      id="ocr-model"
+                      spellCheck={false}
+                      autoComplete="off"
+                      className="h-8 text-xs font-mono"
+                      placeholder="如：gpt-4o-mini / gemini-2.5-flash"
+                      value={ocrModel}
+                      onChange={(e) => setOcrModel(e.target.value)}
+                    />
+                  </div>
+                  <div className="min-w-0 space-y-1">
+                    <Label htmlFor="ocr-api-key" className="text-[11px]">
+                      视觉 API Key {settingsData?.image_ocr_api_key_set ? '(已配置，留空不变)' : '(可选)'}
+                    </Label>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id="ocr-api-key"
+                        type="password"
+                        spellCheck={false}
+                        autoComplete="off"
+                        className="h-8 text-xs"
+                        placeholder={settingsData?.image_ocr_api_key_set ? '••••••••' : '留空继承主 AI Key'}
+                        value={ocrApiKey}
+                        onChange={(e) => setOcrApiKey(e.target.value)}
+                      />
+                      <ActionLockButton
+                        lockKey="settings:save-ocr-cfg"
+                        size="sm"
+                        className="h-8 shrink-0 px-3 text-xs"
+                        externalLoading={saveOcrConfigMutation.isPending}
+                        loadingText="保存中…"
+                        onAction={() =>
+                          runLocked('settings:save-ocr-cfg', () =>
+                            saveOcrConfigMutation.mutateAsync()
+                          )
+                        }
+                      >
+                        保存
+                      </ActionLockButton>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )
+        })()}
 
         {/* Inline Threshold Controls */}
         <div className="flex flex-wrap items-end gap-3 border-t border-border/60 pt-3">

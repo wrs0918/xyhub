@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,23 +12,64 @@ import (
 
 	"github.com/wrs0918/xyhub/internal/channels"
 	"github.com/wrs0918/xyhub/internal/db"
+	"github.com/wrs0918/xyhub/internal/security"
 	"github.com/wrs0918/xyhub/internal/suppliers"
 )
 
 type channelDTO struct {
-	ID         int64          `json:"id"`
-	Code       string         `json:"code"`
-	Name       string         `json:"name"`
-	Kind       string         `json:"kind"`
-	Enabled    bool           `json:"enabled"`
-	HasSecret  bool           `json:"has_secret"`
-	HasAPIKey  bool           `json:"has_api_key"`
-	Config     map[string]any `json:"config"`
-	FeeRate    float64        `json:"fee_rate"`
-	FeeCapCNY  *float64       `json:"fee_cap_cny"`
-	WebhookURL string         `json:"webhook_url"`
-	CreatedAt  string         `json:"created_at"`
-	UpdatedAt  string         `json:"updated_at"`
+	ID             int64          `json:"id"`
+	Code           string         `json:"code"`
+	Name           string         `json:"name"`
+	Kind           string         `json:"kind"`
+	Enabled        bool           `json:"enabled"`
+	HasSecret      bool           `json:"has_secret"`
+	HasAPIKey      bool           `json:"has_api_key"`
+	Config         map[string]any `json:"config"`
+	FeeRate        float64        `json:"fee_rate"`
+	FeeCapCNY      *float64       `json:"fee_cap_cny"`
+	WebhookURL     string         `json:"webhook_url"`
+	LastSyncAt     *string        `json:"last_sync_at"`
+	LastSyncStatus string         `json:"last_sync_status"`
+	LastSyncError  string         `json:"last_sync_error"`
+	CreatedAt      string         `json:"created_at"`
+	UpdatedAt      string         `json:"updated_at"`
+}
+
+func validateChannelOutboundURLs(ctx context.Context, cfgMap map[string]any) error {
+	if len(cfgMap) == 0 {
+		return nil
+	}
+	checkKey := func(m map[string]any, key string) error {
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			return nil
+		}
+		s, okStr := raw.(string)
+		if !okStr {
+			return nil
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return nil
+		}
+		if _, err := security.AssertURLAllowed(ctx, trimmed, false); err != nil {
+			return fmt.Errorf("%s 地址未通过安全校验: %w", key, err)
+		}
+		return nil
+	}
+	for _, k := range []string{"outbound_webhook_url", "outbound_url", "outbound_api_base", "api_base", "base_url"} {
+		if err := checkKey(cfgMap, k); err != nil {
+			return err
+		}
+	}
+	if ob, ok := cfgMap["outbound"].(map[string]any); ok {
+		for _, k := range []string{"url", "outbound_url", "outbound_api_base", "api_base", "base_url"} {
+			if err := checkKey(ob, k); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func channelWebhookURL(kind, code string) string {
@@ -55,6 +97,9 @@ func (s *Server) hasChannelSecret(raw string) bool {
 }
 
 func (s *Server) queryChannels(ctx context.Context, singleID *int64) ([]channelDTO, error) {
+	if err := db.EnsureP2Migrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
 	where := ""
 	args := []any{}
 	if singleID != nil {
@@ -62,7 +107,9 @@ func (s *Server) queryChannels(ctx context.Context, singleID *int64) ([]channelD
 		args = append(args, *singleID)
 	}
 	rows, err := s.Store.DB.QueryContext(ctx, `
-		SELECT id, code, name, kind, enabled, secret, api_key, config_json, fee_rate, fee_cap_cny, created_at, updated_at
+		SELECT id, code, name, kind, enabled, secret, api_key, config_json, fee_rate, fee_cap_cny,
+		       last_sync_at, COALESCE(last_sync_status, ''), COALESCE(last_sync_error, ''),
+		       created_at, updated_at
 		FROM channel_configs
 		`+where+`
 		ORDER BY id ASC
@@ -75,27 +122,36 @@ func (s *Server) queryChannels(ctx context.Context, singleID *int64) ([]channelD
 	out := []channelDTO{}
 	for rows.Next() {
 		var (
-			d       channelDTO
-			secret  string
-			apiKey  string
-			cfgJSON string
-			feeCap  sql.NullFloat64
+			d          channelDTO
+			secret     string
+			apiKey     string
+			cfgJSON    string
+			feeCap     sql.NullFloat64
+			lastSyncAt sql.NullString
 		)
 		if err := rows.Scan(
 			&d.ID, &d.Code, &d.Name, &d.Kind, &d.Enabled, &secret, &apiKey, &cfgJSON,
-			&d.FeeRate, &feeCap, &d.CreatedAt, &d.UpdatedAt,
+			&d.FeeRate, &feeCap, &lastSyncAt, &d.LastSyncStatus, &d.LastSyncError,
+			&d.CreatedAt, &d.UpdatedAt,
 		); err != nil {
 			continue
 		}
 		d.HasSecret = s.hasChannelSecret(secret)
 		d.HasAPIKey = s.hasChannelSecret(apiKey)
-		d.Config = suppliers.ParseJSONMap(cfgJSON)
+		d.Config = security.RedactConfig(suppliers.ParseJSONMap(cfgJSON))
 		if feeCap.Valid {
 			v := feeCap.Float64
 			d.FeeCapCNY = &v
 		}
+		if lastSyncAt.Valid && strings.TrimSpace(lastSyncAt.String) != "" {
+			v := lastSyncAt.String
+			d.LastSyncAt = &v
+		}
 		d.WebhookURL = channelWebhookURL(d.Kind, d.Code)
 		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -110,6 +166,10 @@ func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
+	if err := db.EnsureP2Migrations(r.Context(), s.Store.DB); err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
 	var body struct {
 		Code      string         `json:"code"`
 		Name      string         `json:"name"`
@@ -130,6 +190,10 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "code 和 name 不能为空")
 		return
 	}
+	if err := validateChannelOutboundURLs(r.Context(), body.Config); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	kind := strings.ToLower(strings.TrimSpace(body.Kind))
 	if kind == "" {
 		kind = "inbound"
@@ -143,12 +207,20 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		cfgJSON = []byte("{}")
 	}
 
-	sealedSecret, err := s.Store.SealSecret(strings.TrimSpace(body.Secret))
+	rawSecret := strings.TrimSpace(body.Secret)
+	if isRedactedPlaceholder(rawSecret) {
+		rawSecret = ""
+	}
+	sealedSecret, err := s.Store.SealSecret(rawSecret)
 	if err != nil {
 		writeInternalError(w, r, "api", err)
 		return
 	}
-	sealedAPIKey, err := s.Store.SealSecret(strings.TrimSpace(body.APIKey))
+	rawAPIKey := strings.TrimSpace(body.APIKey)
+	if isRedactedPlaceholder(rawAPIKey) {
+		rawAPIKey = ""
+	}
+	sealedAPIKey, err := s.Store.SealSecret(rawAPIKey)
 	if err != nil {
 		writeInternalError(w, r, "api", err)
 		return
@@ -172,6 +244,10 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePatchChannel(w http.ResponseWriter, r *http.Request) {
+	if err := db.EnsureP2Migrations(r.Context(), s.Store.DB); err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "无效的渠道 ID")
@@ -197,26 +273,55 @@ func (s *Server) handlePatchChannel(w http.ResponseWriter, r *http.Request) {
 			args = append(args, boolToInt(b))
 		}
 	}
-	if v, ok := raw["secret"]; ok && v != nil && strings.TrimSpace(fmt.Sprint(v)) != "" {
-		sealedSecret, err := s.Store.SealSecret(strings.TrimSpace(fmt.Sprint(v)))
-		if err != nil {
-			writeInternalError(w, r, "api", err)
-			return
+	if v, ok := raw["secret"]; ok && v != nil {
+		trimmed := strings.TrimSpace(fmt.Sprint(v))
+		if trimmed != "" && !isRedactedPlaceholder(trimmed) {
+			sealedSecret, err := s.Store.SealSecret(trimmed)
+			if err != nil {
+				writeInternalError(w, r, "api", err)
+				return
+			}
+			sets = append(sets, "secret = ?")
+			args = append(args, sealedSecret)
 		}
-		sets = append(sets, "secret = ?")
-		args = append(args, sealedSecret)
 	}
-	if v, ok := raw["api_key"]; ok && v != nil && strings.TrimSpace(fmt.Sprint(v)) != "" {
-		sealedAPIKey, err := s.Store.SealSecret(strings.TrimSpace(fmt.Sprint(v)))
-		if err != nil {
-			writeInternalError(w, r, "api", err)
-			return
+	if v, ok := raw["api_key"]; ok && v != nil {
+		trimmed := strings.TrimSpace(fmt.Sprint(v))
+		if trimmed != "" && !isRedactedPlaceholder(trimmed) {
+			sealedAPIKey, err := s.Store.SealSecret(trimmed)
+			if err != nil {
+				writeInternalError(w, r, "api", err)
+				return
+			}
+			sets = append(sets, "api_key = ?")
+			args = append(args, sealedAPIKey)
 		}
-		sets = append(sets, "api_key = ?")
-		args = append(args, sealedAPIKey)
 	}
 	if v, ok := raw["config"]; ok && v != nil {
-		b, _ := json.Marshal(v)
+		newCfg, okMap := v.(map[string]any)
+		if !okMap {
+			writeError(w, http.StatusBadRequest, "config 必须为 JSON 对象")
+			return
+		}
+		var oldCfgJSON string
+		if qErr := s.Store.Reader().QueryRowContext(r.Context(), `SELECT COALESCE(config_json, '{}') FROM channel_configs WHERE id = ?`, id).Scan(&oldCfgJSON); qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "渠道不存在")
+				return
+			}
+			writeInternalError(w, r, "api", qErr)
+			return
+		}
+		mergedCfg := security.MergeConfig(suppliers.ParseJSONMap(oldCfgJSON), newCfg)
+		if err := validateChannelOutboundURLs(r.Context(), mergedCfg); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		b, mErr := json.Marshal(mergedCfg)
+		if mErr != nil {
+			writeError(w, http.StatusBadRequest, "config 序列化失败")
+			return
+		}
 		sets = append(sets, "config_json = ?")
 		args = append(args, string(b))
 	}
@@ -265,6 +370,81 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSyncChannel(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := db.EnsureP2Migrations(ctx, s.Store.DB); err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的渠道 ID")
+		return
+	}
+	var exists int
+	if qErr := s.Store.Reader().QueryRowContext(ctx, `SELECT 1 FROM channel_configs WHERE id = ?`, id).Scan(&exists); qErr != nil {
+		if errors.Is(qErr, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "渠道不存在")
+			return
+		}
+		writeInternalError(w, r, "api", qErr)
+		return
+	}
+
+	var body struct {
+		ProductIDs []int64 `json:"product_ids"`
+	}
+	_ = decodeJSON(r, &body)
+
+	opts := make([]channels.OutboundSyncOptions, 0, len(s.ChannelSyncOpts)+1)
+	opts = append(opts, s.ChannelSyncOpts...)
+	opts = append(opts, channels.OutboundSyncOptions{ChannelIDs: []int64{id}})
+
+	report, err := channels.SyncProductsToChannels(ctx, s.Store, s.NotifySvc, body.ProductIDs, "manual", opts...)
+	if err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
+	_ = s.Store.LogAudit(ctx, actorFromRequest(r), "channel.sync", fmt.Sprintf("手动同步渠道 #%d (synced=%d failed=%d skipped=%d)", id, report.Synced, report.Failed, report.Skipped))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       report.Failed == 0,
+		"reason":   report.Reason,
+		"channels": report.Channels,
+		"synced":   report.Synced,
+		"failed":   report.Failed,
+		"skipped":  report.Skipped,
+	})
+}
+
+func (s *Server) handleListChannelSyncLogs(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := db.EnsureP2Migrations(ctx, s.Store.DB); err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
+	id, err := parsePathInt64(r, "id")
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "无效的渠道 ID")
+		return
+	}
+	var exists int
+	if qErr := s.Store.Reader().QueryRowContext(ctx, `SELECT 1 FROM channel_configs WHERE id = ?`, id).Scan(&exists); qErr != nil {
+		if errors.Is(qErr, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "渠道不存在")
+			return
+		}
+		writeInternalError(w, r, "api", qErr)
+		return
+	}
+	limit := parseQueryInt(r, "limit", 50)
+	logs, err := channels.ListChannelSyncLogs(ctx, s.Store, id, limit)
+	if err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, logs)
 }
 
 // --------------------------------------------------------------------------- Redeem Codes

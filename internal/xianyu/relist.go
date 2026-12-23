@@ -59,15 +59,17 @@ type ZombieRelistPreview struct {
 
 // ZombieRelistExecuteReq executes a zombie-item relist immediately or schedules it for peak hours.
 type ZombieRelistExecuteReq struct {
-	ItemID       string  `json:"item_id"`
-	Title        string  `json:"title"`
-	Description  string  `json:"description"`
-	PriceCNY     float64 `json:"price_cny"`
-	RefreshImage bool    `json:"refresh_image"`
-	Mode         string  `json:"mode"`          // "now" | "schedule_peak"
-	PeakHourCST  int     `json:"peak_hour_cst"` // default 20
-	StaticRoot   string  `json:"-"`
-	nowFn        func() time.Time
+	ItemID         string                     `json:"item_id"`
+	Title          string                     `json:"title"`
+	Description    string                     `json:"description"`
+	PriceCNY       float64                    `json:"price_cny"`
+	RefreshImage   bool                       `json:"refresh_image"`
+	Mode           string                     `json:"mode"`          // "now" | "schedule_peak"
+	PeakHourCST    int                        `json:"peak_hour_cst"` // default 20
+	StaticRoot     string                     `json:"-"`
+	AIConfig       AIConfig                   `json:"-"`
+	ImageOCRConfig *compliance.ImageOCRConfig `json:"-"`
+	nowFn          func() time.Time
 }
 
 // ZombieRelistExecuteResult summarizes the outcome of ExecuteZombieRelist.
@@ -610,6 +612,8 @@ func executeZombieRelist(
 
 	finalImagePaths := make([]string, 0, len(sourceImages))
 	var originalHashes, refreshedHashes []string
+	var createdTempFiles []string
+	var refreshedBytesList [][]byte
 	imagesRefreshed := 0
 
 	if req.RefreshImage {
@@ -624,18 +628,29 @@ func executeZombieRelist(
 		for idx, srcImg := range sourceImages {
 			rawBytes, name, _, readErr := readImageBytes(ctx, srcImg, req.StaticRoot, opts)
 			if readErr != nil {
+				for _, f := range createdTempFiles {
+					_ = os.Remove(f)
+				}
 				return nil, fmt.Errorf("读取第 %d 张图片失败: %w", idx+1, readErr)
 			}
 			refBytes, newExt, oldHash, newHash, refErr := RefreshImageBytesForRelist(rawBytes, filepath.Ext(name))
 			if refErr != nil {
+				for _, f := range createdTempFiles {
+					_ = os.Remove(f)
+				}
 				return nil, fmt.Errorf("刷新第 %d 张图片哈希失败: %w", idx+1, refErr)
 			}
 			shortUID := strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
 			fileName := fmt.Sprintf("relist_%s_%d_%s%s", sanitizeFileToken(row.ItemID), idx+1, shortUID, newExt)
 			fullPath := filepath.Join(uploadsDir, fileName)
 			if wErr := os.WriteFile(fullPath, refBytes, 0o644); wErr != nil {
+				for _, f := range createdTempFiles {
+					_ = os.Remove(f)
+				}
 				return nil, fmt.Errorf("保存刷新图片失败: %w", wErr)
 			}
+			createdTempFiles = append(createdTempFiles, fullPath)
+			refreshedBytesList = append(refreshedBytesList, refBytes)
 			finalImagePaths = append(finalImagePaths, "/uploads/relist/"+fileName)
 			originalHashes = append(originalHashes, oldHash)
 			refreshedHashes = append(refreshedHashes, newHash)
@@ -643,6 +658,53 @@ func executeZombieRelist(
 		}
 	} else {
 		finalImagePaths = append(finalImagePaths, sourceImages...)
+	}
+
+	// Pre-publish / pre-schedule main-image OCR compliance gate (fail-closed when enabled).
+	var ocrCfg compliance.ImageOCRConfig
+	if req.ImageOCRConfig != nil {
+		ocrCfg = *req.ImageOCRConfig
+	} else {
+		ocrCfg = compliance.LoadImageOCRConfig(ctx, store, compliance.ImageOCRFallbackAI{
+			BaseURL:    req.AIConfig.BaseURL,
+			APIKey:     req.AIConfig.APIKey,
+			Model:      req.AIConfig.Model,
+			ProxyURL:   req.AIConfig.ProxyURL,
+			HTTPClient: req.AIConfig.HTTPClient,
+		})
+	}
+	if ocrCfg.Enabled {
+		cleanupRelistTemp := func() {
+			for _, f := range createdTempFiles {
+				_ = os.Remove(f)
+			}
+		}
+		if !ocrCfg.IsConfigured() {
+			cleanupRelistTemp()
+			return nil, errors.New("主图 OCR 合规拦截（已阻止重发）：已开启主图 OCR 合规扫描，但未配置有效的 Vision/AI 模型接口")
+		}
+		for idx, imgPath := range finalImagePaths {
+			var (
+				ocrRes compliance.ImageOCRResult
+				ocrErr error
+			)
+			if req.RefreshImage && idx < len(refreshedBytesList) {
+				ocrRes, ocrErr = compliance.ScanImageBytesWithOCR(ctx, store, ocrCfg, refreshedBytesList[idx])
+			} else {
+				ocrRes, ocrErr = compliance.ScanImageFileOrURLWithOCR(ctx, store, ocrCfg, req.StaticRoot, imgPath)
+			}
+			if ocrErr != nil || !ocrRes.Passed || ocrRes.Verdict == compliance.VerdictBlock {
+				cleanupRelistTemp()
+				reason := strings.TrimSpace(ocrRes.Reason)
+				if reason == "" && ocrErr != nil {
+					reason = ocrErr.Error()
+				}
+				if reason == "" {
+					reason = "未通过主图 OCR 合规扫描"
+				}
+				return nil, fmt.Errorf("主图 OCR 合规拦截（第 %d 张图片，已阻止重发）：%s", idx+1, reason)
+			}
+		}
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))

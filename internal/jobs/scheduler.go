@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wrs0918/xyhub/internal/autopilot"
+	"github.com/wrs0918/xyhub/internal/channels"
 	"github.com/wrs0918/xyhub/internal/config"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/fulfillment"
@@ -88,6 +89,7 @@ func NewScheduler(
 	notifySvc *notify.Service,
 	connMgr *xianyu.ConnectionManager,
 ) *Scheduler {
+	registerGlobalOutboundStockHook()
 	return &Scheduler{
 		Cfg:        cfg,
 		Store:      store,
@@ -97,6 +99,15 @@ func NewScheduler(
 		NotifySvc:  notifySvc,
 		ConnMgr:    connMgr,
 	}
+}
+
+func registerGlobalOutboundStockHook() {
+	fulfillment.SetGlobalStockChangeHook(func(_ context.Context, store *db.Store, notifier *notify.Service, productID int64) {
+		if productID <= 0 {
+			return
+		}
+		channels.TriggerAsyncProductSync(store, notifier, []int64{productID}, "inventory")
+	})
 }
 
 // SweepCandidateInfo summarizes a candidate returned by querySweepCandidates.
@@ -142,6 +153,7 @@ func (s *Scheduler) SetPolishHooks(nowFn func() time.Time, itemFn func(ctx conte
 
 // Start launches all background loops until Stop is called or ctx is cancelled.
 func (s *Scheduler) Start(ctx context.Context) {
+	registerGlobalOutboundStockHook()
 	s.mu.Lock()
 	if s.cancel != nil {
 		s.mu.Unlock()
@@ -1081,14 +1093,29 @@ func (s *Scheduler) watchdogTick(ctx context.Context) {
 	s.mu.Unlock()
 
 	wdStart := time.Now()
-	var err error
+	var (
+		report *watchdog.RunReport
+		err    error
+	)
 	if !autoEnabled {
-		_, err = s.Watchdog.RunOnceWithOptions(ctx, watchdog.RunOptions{ProbeOnly: true})
+		report, err = s.Watchdog.RunOnceWithOptions(ctx, watchdog.RunOptions{ProbeOnly: true})
 	} else {
-		_, err = s.Watchdog.RunOnce(ctx)
+		report, err = s.Watchdog.RunOnce(ctx)
 	}
 	if err != nil {
 		slog.Warn("scheduler watchdog run failed", "duration_ms", time.Since(wdStart).Milliseconds(), "probe_only", !autoEnabled, "error", err)
+		return
+	}
+	if autoEnabled && report != nil && s.Watchdog.OnReport == nil {
+		productIDs := make([]int64, 0, len(report.Results))
+		for _, r := range report.Results {
+			if r.ProductID > 0 {
+				productIDs = append(productIDs, r.ProductID)
+			}
+		}
+		if len(productIDs) > 0 {
+			channels.TriggerAsyncProductSync(s.Store, s.NotifySvc, productIDs, "watchdog")
+		}
 	}
 }
 

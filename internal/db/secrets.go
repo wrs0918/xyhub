@@ -17,6 +17,8 @@ var sensitiveSettingKeys = map[string]struct{}{
 	"ai_proxy_url":         {},
 	"image_gen_api_key":    {},
 	"image_gen_proxy_url":  {},
+	"image_ocr_api_key":    {},
+	"image_ocr_proxy_url":  {},
 	"amap_key":             {},
 	"cookiecloud_password": {},
 	"notify_channels_json": {},

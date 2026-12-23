@@ -25,10 +25,13 @@ import type {
   BrowserSessionActionPayload,
   ChannelConfig,
   ChannelConfigInput,
+  ChannelSyncLog,
+  ChannelSyncResponse,
   ChatMessageRecord,
   ComplianceRule,
   ComplianceRuleUpsertInput,
   ComplianceScanResult,
+  ImageOCRScanResponse,
   ConversationAiPauseResponse,
   CookieCloudCredentialsResponse,
   CookieCloudPullRequest,
@@ -72,6 +75,9 @@ import type {
   PresetPublishResponse,
   ProductDeliveryTestResponse,
   ProductPriceSyncResponse,
+  ProductSupplierBinding,
+  ProductSupplierBindingInput,
+  ProductSupplierBindingVerifyResponse,
   ProfitAnalytics,
   PublicReloginInfo,
   QrPollResponse,
@@ -714,6 +720,31 @@ export const apiClient = {
       body: { price_cny },
       timeoutMs: LONG_API_TIMEOUT_MS,
     }),
+  listProductBindings: (productId: number) =>
+    api<ProductSupplierBinding[]>(`/products/${productId}/bindings`),
+  createProductBinding: (productId: number, body: ProductSupplierBindingInput) =>
+    api<ProductSupplierBinding>(`/products/${productId}/bindings`, {
+      method: 'POST',
+      body,
+    }),
+  patchProductBinding: (
+    productId: number,
+    bindingId: number,
+    body: Partial<ProductSupplierBindingInput>
+  ) =>
+    api<ProductSupplierBinding>(`/products/${productId}/bindings/${bindingId}`, {
+      method: 'PATCH',
+      body,
+    }),
+  deleteProductBinding: (productId: number, bindingId: number) =>
+    api<{ ok: boolean; id: number }>(`/products/${productId}/bindings/${bindingId}`, {
+      method: 'DELETE',
+    }),
+  verifyProductBinding: (productId: number, bindingId: number) =>
+    api<ProductSupplierBindingVerifyResponse>(
+      `/products/${productId}/bindings/${bindingId}/verify`,
+      { method: 'POST', body: {} }
+    ),
   listInventory: (
     filters: { product_id?: number; consumed?: boolean; status?: string } = {}
   ) => api<InventoryListResponse>(`/inventory${buildQuery(filters)}`),
@@ -1039,6 +1070,8 @@ export const apiClient = {
 
   scanCompliance: (body: { title?: string; description?: string; text?: string }) =>
     api<ComplianceScanResult>('/compliance/scan', { method: 'POST', body }),
+  scanComplianceImage: (body: { image_path?: string; image_url?: string }) =>
+    api<ImageOCRScanResponse>('/compliance/scan-image', { method: 'POST', body }),
   listComplianceRules: (mode: 'all' | 'rule' | 'whitelist' = 'all') =>
     api<ComplianceRule[]>(`/compliance/rules${buildQuery({ mode })}`),
   upsertComplianceRule: (body: ComplianceRuleUpsertInput) =>
@@ -1069,6 +1102,16 @@ export const apiClient = {
     api<ChannelConfig>(`/channels/${id}`, { method: 'PATCH', body }),
   deleteChannel: (id: number) =>
     api<{ ok: boolean }>(`/channels/${id}`, { method: 'DELETE' }),
+  syncChannel: (id: number, body: { product_ids?: number[] } = {}) =>
+    api<ChannelSyncResponse>(`/channels/${id}/sync`, {
+      method: 'POST',
+      body,
+      timeoutMs: LONG_API_TIMEOUT_MS,
+    }),
+  listChannelSyncLogs: (id: number, limit = 50) =>
+    api<ChannelSyncLog[] | { logs?: ChannelSyncLog[]; items?: ChannelSyncLog[] }>(
+      `/channels/${id}/sync-logs${buildQuery({ limit })}`
+    ).then((res) => (Array.isArray(res) ? res : (res?.logs ?? res?.items ?? []))),
 
   listRedeemCodes: (filters: {
     product_id?: number

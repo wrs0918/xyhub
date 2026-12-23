@@ -6,8 +6,11 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -124,6 +127,7 @@ var toolDefs = []ToolDef{
 				"default_price_cny":      map[string]any{"type": "number"},
 				"min_price_cny":          map[string]any{"type": "number"},
 				"delivery_mode":          map[string]any{"type": "string", "enum": []string{"stock", "text", "supplier", "webhook"}},
+				"delivery_method":        map[string]any{"type": "string"},
 				"delivery_template":      map[string]any{"type": "string"},
 				"faq_guide":              map[string]any{"type": "string"},
 				"title_keywords":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -144,6 +148,27 @@ var toolDefs = []ToolDef{
 				"webhook_body_template":  map[string]any{"type": "string"},
 				"webhook_response_field": map[string]any{"type": "string"},
 				"webhook_timeout_sec":    map[string]any{"type": "integer"},
+			},
+		},
+	},
+	{
+		Name:        "manage_product_bindings",
+		Description: "管理商品的多供货商货源绑定（list / create / update / delete / verify），支持同质保与同发货方式校验及实测验证。",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"action", "product_id"},
+			"properties": map[string]any{
+				"action":          map[string]any{"type": "string", "enum": []string{"list", "create", "update", "delete", "verify"}},
+				"product_id":      map[string]any{"type": "integer"},
+				"binding_id":      map[string]any{"type": "integer"},
+				"supplier_id":     map[string]any{"type": "integer"},
+				"upstream_sku":    map[string]any{"type": "string"},
+				"priority":        map[string]any{"type": "integer"},
+				"warranty_tier":   map[string]any{"type": "string"},
+				"delivery_method": map[string]any{"type": "string"},
+				"enabled":         map[string]any{"type": "boolean"},
+				"verified":        map[string]any{"type": "boolean"},
+				"supplier_params": map[string]any{"type": "object"},
 			},
 		},
 	},
@@ -834,6 +859,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 	case "manage_product":
 		return h.handleMCPManageProduct(ctx, args)
 
+	case "manage_product_bindings":
+		return h.handleMCPManageProductBindings(ctx, rdb, args)
+
 	case "manage_supplier":
 		return h.handleMCPManageSupplier(ctx, rdb, args)
 
@@ -1000,6 +1028,9 @@ func (h *Handler) dispatchTool(ctx context.Context, name string, args map[string
 					return nil, err
 				}
 				added++
+			}
+			if added > 0 {
+				channels.TriggerAsyncProductSync(h.Store, h.NotifySvc, []int64{pid}, "inventory", mcpChannelSyncOpts...)
 			}
 			return map[string]any{"ok": true, "added": added, "skipped_duplicates": skipped}, nil
 		}
@@ -1394,6 +1425,39 @@ func (h *Handler) handleMCPManageItem(ctx context.Context, rdb *sql.DB, args map
 			}, nil
 		}
 
+		if hasImages {
+			aiCfg := h.loadAIConfig(ctx)
+			ocrFallback := compliance.ImageOCRFallbackAI{
+				BaseURL:    aiCfg.BaseURL,
+				APIKey:     aiCfg.APIKey,
+				Model:      aiCfg.Model,
+				ProxyURL:   aiCfg.ProxyURL,
+				HTTPClient: mcpOCRHTTPClient,
+			}
+			if ocrFallback.HTTPClient == nil {
+				ocrFallback.HTTPClient = aiCfg.HTTPClient
+			}
+			ocrCfg := compliance.LoadImageOCRConfig(ctx, h.Store, ocrFallback)
+			if ocrCfg.Enabled {
+				if !ocrCfg.IsConfigured() {
+					return nil, fmt.Errorf("主图 OCR 合规拦截：已开启主图 OCR 合规扫描，但未配置有效的 Vision/AI 模型接口")
+				}
+				for _, imgPath := range validatedImages {
+					ocrRes, ocrErr := mcpScanImageFileOrURLWithOCRFn(ctx, h.Store, ocrCfg, h.staticRoot(), imgPath)
+					if ocrErr != nil || !ocrRes.Passed || ocrRes.Verdict == compliance.VerdictBlock {
+						reason := strings.TrimSpace(ocrRes.Reason)
+						if reason == "" && ocrErr != nil {
+							reason = ocrErr.Error()
+						}
+						if reason == "" {
+							reason = "未通过主图 OCR 合规扫描"
+						}
+						return nil, fmt.Errorf("主图 OCR 合规拦截：%s", reason)
+					}
+				}
+			}
+		}
+
 		var cookie string
 		if err := rdb.QueryRowContext(ctx, `SELECT COALESCE(cookie, '') FROM accounts WHERE id = ?`, accID).Scan(&cookie); err != nil || strings.TrimSpace(cookie) == "" {
 			return nil, fmt.Errorf("账号 #%d 缺少可用 Cookie，无法执行 edit", accID)
@@ -1652,6 +1716,37 @@ func (h *Handler) handleMCPManageListing(ctx context.Context, rdb *sql.DB, args 
 			}, nil
 		}
 
+		aiCfg := h.loadAIConfig(ctx)
+		ocrFallback := compliance.ImageOCRFallbackAI{
+			BaseURL:    aiCfg.BaseURL,
+			APIKey:     aiCfg.APIKey,
+			Model:      aiCfg.Model,
+			ProxyURL:   aiCfg.ProxyURL,
+			HTTPClient: mcpOCRHTTPClient,
+		}
+		if ocrFallback.HTTPClient == nil {
+			ocrFallback.HTTPClient = aiCfg.HTTPClient
+		}
+		ocrCfg := compliance.LoadImageOCRConfig(ctx, h.Store, ocrFallback)
+		if ocrCfg.Enabled {
+			if !ocrCfg.IsConfigured() {
+				return nil, fmt.Errorf("主图 OCR 合规拦截：已开启主图 OCR 合规扫描，但未配置有效的 Vision/AI 模型接口")
+			}
+			for _, imgPath := range imagePaths {
+				ocrRes, ocrErr := mcpScanImageFileOrURLWithOCRFn(ctx, h.Store, ocrCfg, h.staticRoot(), imgPath)
+				if ocrErr != nil || !ocrRes.Passed || ocrRes.Verdict == compliance.VerdictBlock {
+					reason := strings.TrimSpace(ocrRes.Reason)
+					if reason == "" && ocrErr != nil {
+						reason = ocrErr.Error()
+					}
+					if reason == "" {
+						reason = "未通过主图 OCR 合规扫描"
+					}
+					return nil, fmt.Errorf("主图 OCR 合规拦截：%s", reason)
+				}
+			}
+		}
+
 		if strings.TrimSpace(rawCookie) == "" {
 			return nil, fmt.Errorf("账号 #%d 缺少可用 Cookie", targetAccID)
 		}
@@ -1870,6 +1965,9 @@ func (h *Handler) handleMCPManageProduct(ctx context.Context, args map[string]an
 	if err := db.EnsureAutopilotMigrations(ctx, h.Store.DB); err != nil {
 		return nil, err
 	}
+	if err := db.EnsureP2Migrations(ctx, h.Store.DB); err != nil {
+		return nil, err
+	}
 
 	act := strings.ToLower(strings.TrimSpace(argStr(args, "action")))
 	switch act {
@@ -1923,6 +2021,10 @@ func (h *Handler) handleMCPManageProduct(ctx context.Context, args map[string]an
 				sets = append(sets, col+" = ?")
 				qArgs = append(qArgs, fmt.Sprint(v))
 			}
+		}
+		if v, ok := args["delivery_method"]; ok && v != nil {
+			sets = append(sets, "delivery_method = ?")
+			qArgs = append(qArgs, db.NormalizeDeliveryMethod(fmt.Sprint(v)))
 		}
 		if v, ok := args["oos_strategy"]; ok && v != nil {
 			sets = append(sets, "oos_strategy = ?")
@@ -2002,6 +2104,22 @@ func (h *Handler) handleMCPManageProduct(ctx context.Context, args map[string]an
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil, fmt.Errorf("商品 #%d 不存在", id)
+		}
+		_, hasSupID := args["supplier_id"]
+		_, hasUpSKU := args["upstream_sku"]
+		_, hasSupParams := args["supplier_params"]
+		_, hasWarranty := args["warranty_type"]
+		_, hasDelivMethod := args["delivery_method"]
+		if hasSupID || hasUpSKU || hasSupParams || hasWarranty || hasDelivMethod {
+			if bErr := h.Store.EnsurePrimaryBindingFromProduct(ctx, id); bErr != nil {
+				slog.Warn("mcp manage_product ensure primary binding failed", "product_id", id, "error", bErr)
+			}
+		}
+		_, hasPrice := args["default_price_cny"]
+		_, hasActive := args["active"]
+		_, hasDelivMode := args["delivery_mode"]
+		if hasPrice || hasActive || hasDelivMode {
+			channels.TriggerAsyncProductSync(h.Store, h.NotifySvc, []int64{id}, "product_update", mcpChannelSyncOpts...)
 		}
 		return map[string]any{"ok": true, "id": id}, nil
 
@@ -2091,16 +2209,17 @@ func (h *Handler) handleMCPManageProduct(ctx context.Context, args map[string]an
 		}
 
 		nowStr := db.FormatUTCTime(db.NowUTC())
+		deliveryMethod := db.NormalizeDeliveryMethod(argStr(args, "delivery_method"))
 		res, err := h.Store.DB.ExecContext(ctx, `
 			INSERT INTO products (
-				sku_code, name, description, default_price_cny, min_price_cny, delivery_mode, delivery_template,
+				sku_code, name, description, default_price_cny, min_price_cny, delivery_mode, delivery_method, delivery_template,
 				faq_guide, title_keywords_json, image_paths, webhook_url, webhook_method, webhook_headers_json,
 				webhook_body_template, webhook_response_field, webhook_timeout_sec,
 				supplier_id, upstream_sku, supplier_params_json, margin_guard, min_profit_cny, max_cost_cny,
 				warranty_type, auto_downshelf_on_oos, oos_strategy, oos_hike_price_cny, active, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, sku, pname, argStr(args, "description"), argFloat(args, "default_price_cny", 0), minPrice,
-			mode, argStr(args, "delivery_template"), argStr(args, "faq_guide"), kwJSON,
+			mode, deliveryMethod, argStr(args, "delivery_template"), argStr(args, "faq_guide"), kwJSON,
 			webhookURL, webhookMethod, whHeadersJSON, argStr(args, "webhook_body_template"), webhookRespField, webhookTimeout,
 			supIDVal, argStr(args, "upstream_sku"), supParamsJSON, boolInt("margin_guard", true), argFloat(args, "min_profit_cny", 0), maxCostVal,
 			warrantyType, boolInt("auto_downshelf_on_oos", true), oosStrategy, oosHike, boolInt("active", true), nowStr, nowStr,
@@ -2109,7 +2228,339 @@ func (h *Handler) handleMCPManageProduct(ctx context.Context, args map[string]an
 			return nil, err
 		}
 		id, _ := res.LastInsertId()
+		if sid := argInt64(args, "supplier_id", 0); sid > 0 && strings.TrimSpace(argStr(args, "upstream_sku")) != "" {
+			if bErr := h.Store.EnsurePrimaryBindingFromProduct(ctx, id); bErr != nil {
+				slog.Warn("mcp manage_product create ensure primary binding failed", "product_id", id, "error", bErr)
+			}
+		}
 		return map[string]any{"ok": true, "id": id, "sku_code": sku}, nil
+	}
+}
+
+var (
+	mcpOCRHTTPClient               *http.Client
+	mcpScanImageFileOrURLWithOCRFn = compliance.ScanImageFileOrURLWithOCR
+	mcpChannelSyncOpts             []channels.OutboundSyncOptions
+)
+
+func (h *Handler) handleMCPManageProductBindings(ctx context.Context, rdb *sql.DB, args map[string]any) (any, error) {
+	if err := db.EnsureP2Migrations(ctx, h.Store.DB); err != nil {
+		return nil, err
+	}
+	act := strings.ToLower(strings.TrimSpace(argStr(args, "action")))
+	productID := argInt64(args, "product_id", 0)
+	if productID <= 0 {
+		return nil, fmt.Errorf("product_id 不能为空")
+	}
+	var prodExists int
+	if err := rdb.QueryRowContext(ctx, `SELECT 1 FROM products WHERE id = ?`, productID).Scan(&prodExists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("商品 #%d 不存在", productID)
+		}
+		return nil, err
+	}
+
+	switch act {
+	case "list":
+		bindings, err := h.Store.ListProductSupplierBindings(ctx, productID)
+		if err != nil {
+			return nil, err
+		}
+		supNames := make(map[int64]map[string]any)
+		if len(bindings) > 0 {
+			rows, qErr := rdb.QueryContext(ctx, `SELECT id, name, adapter, enabled FROM suppliers`)
+			if qErr == nil {
+				for rows.Next() {
+					var id int64
+					var sname, adp string
+					var en bool
+					if rows.Scan(&id, &sname, &adp, &en) == nil {
+						supNames[id] = map[string]any{"name": sname, "adapter": adp, "enabled": en}
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+		out := make([]map[string]any, 0, len(bindings))
+		for _, b := range bindings {
+			entry := map[string]any{
+				"id":              b.ID,
+				"product_id":      b.ProductID,
+				"supplier_id":     b.SupplierID,
+				"upstream_sku":    b.UpstreamSKU,
+				"supplier_params": parseJSONPreserveMap(b.SupplierParamsJSON),
+				"priority":        b.Priority,
+				"warranty_tier":   b.WarrantyTier,
+				"delivery_method": b.DeliveryMethod,
+				"enabled":         b.Enabled,
+				"verified":        b.Verified,
+				"last_cost_cny":   b.LastCostCNY,
+				"last_stock":      b.LastStock,
+				"last_error":      b.LastError,
+			}
+			if info, ok := supNames[b.SupplierID]; ok {
+				entry["supplier_name"] = info["name"]
+				entry["supplier_adapter"] = info["adapter"]
+				entry["supplier_enabled"] = info["enabled"]
+			}
+			out = append(out, entry)
+		}
+		return map[string]any{"ok": true, "product_id": productID, "bindings": out, "count": len(out)}, nil
+
+	case "create":
+		supplierID := argInt64(args, "supplier_id", 0)
+		if supplierID <= 0 {
+			return nil, fmt.Errorf("supplier_id 不能为空")
+		}
+		var supExists int
+		if err := rdb.QueryRowContext(ctx, `SELECT 1 FROM suppliers WHERE id = ?`, supplierID).Scan(&supExists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("供货商 #%d 不存在", supplierID)
+			}
+			return nil, err
+		}
+		upstreamSKU := argStr(args, "upstream_sku")
+		if upstreamSKU == "" {
+			return nil, fmt.Errorf("upstream_sku 不能为空")
+		}
+		var warrantyTier string
+		if v, exists := args["warranty_tier"]; exists && v != nil {
+			wt, ok := db.NormalizeWarrantyTier(fmt.Sprint(v))
+			if !ok {
+				return nil, fmt.Errorf("无效的 warranty_tier: %q", fmt.Sprint(v))
+			}
+			warrantyTier = wt
+		}
+		var deliveryMethod string
+		if v, exists := args["delivery_method"]; exists && v != nil {
+			dm := db.NormalizeDeliveryMethod(fmt.Sprint(v))
+			if dm == "" {
+				return nil, fmt.Errorf("delivery_method 不能为空")
+			}
+			deliveryMethod = dm
+		}
+		priority := int(argInt64(args, "priority", 100))
+		if priority <= 0 {
+			priority = 100
+		}
+		paramsJSON := "{}"
+		if v, exists := args["supplier_params"]; exists && v != nil {
+			b, err := json.Marshal(v)
+			if err != nil {
+				return nil, fmt.Errorf("supplier_params 格式无效: %w", err)
+			}
+			paramsJSON = string(b)
+		}
+		created, err := h.Store.CreateProductSupplierBinding(ctx, db.ProductSupplierBinding{
+			ProductID:          productID,
+			SupplierID:         supplierID,
+			UpstreamSKU:        upstreamSKU,
+			SupplierParamsJSON: paramsJSON,
+			Priority:           priority,
+			WarrantyTier:       warrantyTier,
+			DeliveryMethod:     deliveryMethod,
+			Enabled:            argBool(args, "enabled", true),
+			Verified:           argBool(args, "verified", false),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if syncErr := h.Store.SyncPrimaryBindingToProduct(ctx, productID); syncErr != nil {
+			return nil, syncErr
+		}
+		return map[string]any{"ok": true, "binding": created}, nil
+
+	case "update":
+		bindingID := argInt64(args, "binding_id", 0)
+		if bindingID <= 0 {
+			return nil, fmt.Errorf("binding_id 不能为空")
+		}
+		existing, err := h.Store.GetProductSupplierBinding(ctx, bindingID)
+		if err != nil || existing.ProductID != productID {
+			return nil, fmt.Errorf("货源绑定 #%d 不存在", bindingID)
+		}
+		var patch db.ProductSupplierBindingPatch
+		if v, ok := args["supplier_id"]; ok && v != nil {
+			sid := argInt64(args, "supplier_id", 0)
+			if sid <= 0 {
+				return nil, fmt.Errorf("supplier_id 必须为正整数")
+			}
+			patch.SupplierID = &sid
+		}
+		if v, ok := args["upstream_sku"]; ok && v != nil {
+			sku := strings.TrimSpace(fmt.Sprint(v))
+			if sku == "" {
+				return nil, fmt.Errorf("upstream_sku 不能为空")
+			}
+			patch.UpstreamSKU = &sku
+		}
+		if v, ok := args["priority"]; ok && v != nil {
+			p := int(argInt64(args, "priority", 0))
+			if p <= 0 {
+				return nil, fmt.Errorf("priority 必须大于 0")
+			}
+			patch.Priority = &p
+		}
+		if v, ok := args["warranty_tier"]; ok && v != nil {
+			wt, okWT := db.NormalizeWarrantyTier(fmt.Sprint(v))
+			if !okWT {
+				return nil, fmt.Errorf("无效的 warranty_tier: %q", fmt.Sprint(v))
+			}
+			patch.WarrantyTier = &wt
+		}
+		if v, ok := args["delivery_method"]; ok && v != nil {
+			dm := db.NormalizeDeliveryMethod(fmt.Sprint(v))
+			if dm == "" {
+				return nil, fmt.Errorf("delivery_method 不能为空")
+			}
+			patch.DeliveryMethod = &dm
+		}
+		if v, ok := args["enabled"]; ok && v != nil {
+			if b, okB := v.(bool); okB {
+				patch.Enabled = &b
+			}
+		}
+		if v, ok := args["verified"]; ok && v != nil {
+			if b, okB := v.(bool); okB {
+				patch.Verified = &b
+			}
+		}
+		if v, ok := args["supplier_params"]; ok {
+			if v == nil {
+				empty := "{}"
+				patch.SupplierParamsJSON = &empty
+			} else {
+				b, mErr := json.Marshal(v)
+				if mErr != nil {
+					return nil, fmt.Errorf("supplier_params 格式无效: %w", mErr)
+				}
+				s := string(b)
+				patch.SupplierParamsJSON = &s
+			}
+		}
+		updated, err := h.Store.UpdateProductSupplierBinding(ctx, bindingID, patch)
+		if err != nil {
+			return nil, err
+		}
+		if syncErr := h.Store.SyncPrimaryBindingToProduct(ctx, productID); syncErr != nil {
+			return nil, syncErr
+		}
+		return map[string]any{"ok": true, "binding": updated}, nil
+
+	case "delete":
+		bindingID := argInt64(args, "binding_id", 0)
+		if bindingID <= 0 {
+			return nil, fmt.Errorf("binding_id 不能为空")
+		}
+		existing, err := h.Store.GetProductSupplierBinding(ctx, bindingID)
+		if err != nil || existing.ProductID != productID {
+			return nil, fmt.Errorf("货源绑定 #%d 不存在", bindingID)
+		}
+		if err := h.Store.DeleteProductSupplierBinding(ctx, bindingID); err != nil {
+			return nil, err
+		}
+		if syncErr := h.Store.SyncPrimaryBindingToProduct(ctx, productID); syncErr != nil {
+			return nil, syncErr
+		}
+		return map[string]any{"ok": true, "deleted_id": bindingID}, nil
+
+	case "verify":
+		bindingID := argInt64(args, "binding_id", 0)
+		if bindingID <= 0 {
+			return nil, fmt.Errorf("binding_id 不能为空")
+		}
+		binding, err := h.Store.GetProductSupplierBinding(ctx, bindingID)
+		if err != nil || binding.ProductID != productID {
+			return nil, fmt.Errorf("货源绑定 #%d 不存在", bindingID)
+		}
+		warnings := []string{}
+		sup, supErr := suppliers.LoadDecryptedSupplier(ctx, h.Store, binding.SupplierID)
+		if supErr != nil {
+			falseVal := false
+			msg := fmt.Sprintf("加载供货商失败: %v", supErr)
+			_ = h.Store.UpdateProductSupplierBindingProbe(ctx, binding.ID, nil, nil, db.NowUTC(), msg, &falseVal)
+			reloaded, _ := h.Store.GetProductSupplierBinding(ctx, binding.ID)
+			return map[string]any{"ok": false, "binding": reloaded, "upstream": nil, "compatibility_warnings": warnings, "error": msg}, nil
+		}
+		adp, adpErr := suppliers.BuildAdapter(sup, h.SupplierOpts...)
+		if adpErr != nil {
+			falseVal := false
+			msg := adpErr.Error()
+			_ = h.Store.UpdateProductSupplierBindingProbe(ctx, binding.ID, nil, nil, db.NowUTC(), msg, &falseVal)
+			reloaded, _ := h.Store.GetProductSupplierBinding(ctx, binding.ID)
+			return map[string]any{"ok": false, "binding": reloaded, "upstream": nil, "compatibility_warnings": warnings, "error": msg}, nil
+		}
+		up, getErr := adp.GetProduct(ctx, binding.UpstreamSKU)
+		nowUTC := db.NowUTC()
+		if getErr != nil {
+			falseVal := false
+			msg := getErr.Error()
+			_ = h.Store.UpdateProductSupplierBindingProbe(ctx, binding.ID, nil, nil, nowUTC, msg, &falseVal)
+			_ = h.Store.SyncPrimaryBindingToProduct(ctx, productID)
+			reloaded, _ := h.Store.GetProductSupplierBinding(ctx, binding.ID)
+			return map[string]any{"ok": false, "binding": reloaded, "upstream": nil, "compatibility_warnings": warnings, "error": msg}, nil
+		}
+
+		var unitCostPtr *float64
+		if up != nil && up.PriceCNY != nil {
+			uc := suppliers.Round2(*up.PriceCNY)
+			unitCostPtr = &uc
+		}
+		var stockPtr *int
+		if up != nil {
+			if up.Stock != nil {
+				sv := *up.Stock
+				stockPtr = &sv
+			} else if up.InStock != nil && !*up.InStock {
+				zero := 0
+				stockPtr = &zero
+			}
+		}
+		if up == nil {
+			falseVal := false
+			msg := "上游商品不存在或已下架"
+			_ = h.Store.UpdateProductSupplierBindingProbe(ctx, binding.ID, unitCostPtr, stockPtr, nowUTC, msg, &falseVal)
+			_ = h.Store.SyncPrimaryBindingToProduct(ctx, productID)
+			reloaded, _ := h.Store.GetProductSupplierBinding(ctx, binding.ID)
+			return map[string]any{"ok": false, "binding": reloaded, "upstream": nil, "compatibility_warnings": warnings, "error": msg}, nil
+		}
+
+		params := suppliers.ParseJSONMap(binding.SupplierParamsJSON)
+		hasEmail := strings.TrimSpace(suppliers.ContentToText(params["email"])) != ""
+		if !hasEmail {
+			if emails, okEmails := params["emails"].([]any); okEmails && len(emails) > 0 {
+				hasEmail = true
+			}
+		}
+		dm := db.NormalizeDeliveryMethod(binding.DeliveryMethod)
+		if up != nil && up.RequiresEmail && dm != "email" && dm != "email_activation" && !hasEmail {
+			falseVal := false
+			msg := fmt.Sprintf("上游商品需要买家邮箱开通，与绑定发货方式(%s)冲突且未配置默认邮箱参数", binding.DeliveryMethod)
+			warnings = append(warnings, msg)
+			_ = h.Store.UpdateProductSupplierBindingProbe(ctx, binding.ID, unitCostPtr, stockPtr, nowUTC, msg, &falseVal)
+			_ = h.Store.SyncPrimaryBindingToProduct(ctx, productID)
+			reloaded, _ := h.Store.GetProductSupplierBinding(ctx, binding.ID)
+			return map[string]any{"ok": false, "binding": reloaded, "upstream": up, "compatibility_warnings": warnings, "error": msg}, nil
+		}
+
+		if up != nil && up.InStock != nil && !*up.InStock {
+			warnings = append(warnings, "上游当前缺货（仍允许作为备选绑定）")
+		}
+		trueVal := true
+		if uErr := h.Store.UpdateProductSupplierBindingProbe(ctx, binding.ID, unitCostPtr, stockPtr, nowUTC, "", &trueVal); uErr != nil {
+			return nil, uErr
+		}
+		if syncErr := h.Store.SyncPrimaryBindingToProduct(ctx, productID); syncErr != nil {
+			return nil, syncErr
+		}
+		reloaded, rErr := h.Store.GetProductSupplierBinding(ctx, binding.ID)
+		if rErr != nil {
+			return nil, rErr
+		}
+		return map[string]any{"ok": true, "binding": reloaded, "upstream": up, "compatibility_warnings": warnings}, nil
+
+	default:
+		return nil, fmt.Errorf("不支持的 manage_product_bindings 操作: %q", act)
 	}
 }
 
@@ -2713,6 +3164,9 @@ func (h *Handler) handleMCPListMessages(ctx context.Context, rdb *sql.DB, args m
 
 func (h *Handler) handleMCPRunAutopilot(ctx context.Context, rdb *sql.DB, args map[string]any) (any, error) {
 	if err := db.EnsureAutopilotMigrations(ctx, h.Store.DB); err != nil {
+		return nil, err
+	}
+	if err := db.EnsureP2Migrations(ctx, h.Store.DB); err != nil {
 		return nil, err
 	}
 	act := strings.ToLower(strings.TrimSpace(argStr(args, "action")))

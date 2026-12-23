@@ -56,7 +56,18 @@ var (
 	stockAlertDirty   = make(map[stockAlertKey]bool)
 	stockAlertSem     = make(chan struct{}, 16)
 	stockAlertWg      sync.WaitGroup
+
+	stockChangeHookMu     sync.RWMutex
+	globalStockChangeHook func(ctx context.Context, store *db.Store, notifier *notify.Service, productID int64)
 )
+
+// SetGlobalStockChangeHook registers a cycle-free process-wide callback invoked asynchronously
+// inside NotifyStockChange after stock mutations (e.g. to trigger multi-channel outbound sync).
+func SetGlobalStockChangeHook(fn func(ctx context.Context, store *db.Store, notifier *notify.Service, productID int64)) {
+	stockChangeHookMu.Lock()
+	globalStockChangeHook = fn
+	stockChangeHookMu.Unlock()
+}
 
 func lockStockAlertProduct(sqlDB *sql.DB, productID int64) func() {
 	k := stockAlertKey{db: sqlDB, productID: productID}
@@ -157,6 +168,15 @@ func NotifyStockChange(ctx context.Context, store *db.Store, notifier *notify.Se
 				slog.Warn("evaluate stock alert failed", "product_id", productID, "error", err)
 			}
 			cancel()
+
+			stockChangeHookMu.RLock()
+			hookFn := globalStockChangeHook
+			stockChangeHookMu.RUnlock()
+			if hookFn != nil {
+				hookCtx, hookCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				hookFn(hookCtx, store, nSvc, productID)
+				hookCancel()
+			}
 
 			stockAlertAsyncMu.Lock()
 			if stockAlertDirty[key] {

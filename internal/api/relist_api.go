@@ -72,6 +72,10 @@ func (s *Server) handleExposureRelistExecute(w http.ResponseWriter, r *http.Requ
 	}
 
 	ctx := r.Context()
+	req.AIConfig = xianyu.LoadAICSConfig(ctx, s.Store, s.fallbackAIConfig()).ToAIConfig()
+	if s.ImageOCRHTTPClient != nil {
+		req.AIConfig.HTTPClient = s.ImageOCRHTTPClient
+	}
 	var mtopOpts *xianyu.MTOPOptions
 	var accID int64
 	if qErr := s.Store.Reader().QueryRowContext(ctx, `SELECT account_id FROM platform_items WHERE item_id = ? LIMIT 1`, req.ItemID).Scan(&accID); qErr == nil && accID > 0 {

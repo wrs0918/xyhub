@@ -68,6 +68,9 @@ func (s *Server) loadSupplierRow(ctx context.Context, id int64) (*db.Supplier, e
 }
 
 func (s *Server) querySuppliers(ctx context.Context, singleID *int64) ([]supplierDTO, error) {
+	if err := db.EnsureP2Migrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
 	where := ""
 	args := []any{}
 	if singleID != nil {
@@ -77,11 +80,16 @@ func (s *Server) querySuppliers(ctx context.Context, singleID *int64) ([]supplie
 	rows, err := s.Store.DB.QueryContext(ctx, `
 		SELECT s.id, s.name, s.adapter, s.base_url, s.api_key, s.config_json, s.enabled,
 		       s.last_status, s.last_error, s.last_balance, s.balance_currency, s.last_checked_at,
-		       s.created_at, s.updated_at, COUNT(p.id) AS prod_cnt
+		       s.created_at, s.updated_at,
+		       (
+		           SELECT COUNT(DISTINCT pid) FROM (
+		               SELECT p.id AS pid FROM products p WHERE p.supplier_id = s.id
+		               UNION
+		               SELECT psb.product_id AS pid FROM product_supplier_bindings psb WHERE psb.supplier_id = s.id
+		           )
+		       ) AS prod_cnt
 		FROM suppliers s
-		LEFT JOIN products p ON p.supplier_id = s.id
 		`+where+`
-		GROUP BY s.id
 		ORDER BY s.id ASC
 	`, args...)
 	if err != nil {
@@ -318,23 +326,61 @@ func (s *Server) handlePatchSupplier(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSupplier(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := db.EnsureP2Migrations(ctx, s.Store.DB); err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "无效的供货商 ID")
 		return
 	}
 	force := parseQueryBoolPtr(r, "force")
+	var affectedProductIDs []int64
 	if force == nil || !*force {
 		var cnt int
-		_ = s.Store.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM products WHERE supplier_id = ?`, id).Scan(&cnt)
+		if qErr := s.Store.DB.QueryRowContext(ctx, `
+			SELECT COUNT(DISTINCT pid) FROM (
+				SELECT id AS pid FROM products WHERE supplier_id = ?
+				UNION
+				SELECT product_id AS pid FROM product_supplier_bindings WHERE supplier_id = ?
+			)
+		`, id, id).Scan(&cnt); qErr != nil {
+			writeInternalError(w, r, "api", qErr)
+			return
+		}
 		if cnt > 0 {
 			writeError(w, http.StatusConflict, fmt.Sprintf("仍有 %d 个商品绑定了此供货商，请先解绑或传 force=true", cnt))
 			return
 		}
 	} else {
-		_, _ = s.Store.DB.ExecContext(r.Context(), `UPDATE products SET supplier_id = NULL WHERE supplier_id = ?`, id)
+		pRows, qErr := s.Store.Reader().QueryContext(ctx, `
+			SELECT DISTINCT pid FROM (
+				SELECT id AS pid FROM products WHERE supplier_id = ?
+				UNION
+				SELECT product_id AS pid FROM product_supplier_bindings WHERE supplier_id = ?
+			)
+		`, id, id)
+		if qErr == nil {
+			for pRows.Next() {
+				var pid int64
+				if pRows.Scan(&pid) == nil && pid > 0 {
+					affectedProductIDs = append(affectedProductIDs, pid)
+				}
+			}
+			_ = pRows.Close()
+		}
+		if _, uErr := s.Store.DB.ExecContext(ctx, `UPDATE products SET supplier_id = NULL, upstream_sku = '' WHERE supplier_id = ?`, id); uErr != nil {
+			writeInternalError(w, r, "api", uErr)
+			return
+		}
+		if _, dErr := s.Store.DB.ExecContext(ctx, `DELETE FROM product_supplier_bindings WHERE supplier_id = ?`, id); dErr != nil {
+			writeInternalError(w, r, "api", dErr)
+			return
+		}
 	}
-	res, err := s.Store.DB.ExecContext(r.Context(), `DELETE FROM suppliers WHERE id = ?`, id)
+	res, err := s.Store.DB.ExecContext(ctx, `DELETE FROM suppliers WHERE id = ?`, id)
 	if err != nil {
 		writeInternalError(w, r, "api", err)
 		return
@@ -342,6 +388,11 @@ func (s *Server) handleDeleteSupplier(w http.ResponseWriter, r *http.Request) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		writeError(w, http.StatusNotFound, "供货商不存在")
 		return
+	}
+	for _, pid := range affectedProductIDs {
+		if syncErr := s.Store.SyncPrimaryBindingToProduct(ctx, pid); syncErr != nil {
+			slog.Warn("sync primary binding after force supplier delete failed", "product_id", pid, "supplier_id", id, "error", syncErr)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

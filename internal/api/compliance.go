@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -144,6 +145,62 @@ func (s *Server) handleComplianceScan(w http.ResponseWriter, r *http.Request) {
 		"sanitized_title":       res.SanitizedTitle,
 		"sanitized_description": res.SanitizedDescription,
 	})
+}
+
+func (s *Server) loadComplianceFallbackAI(ctx context.Context) compliance.ImageOCRFallbackAI {
+	aiCfg := xianyu.LoadAICSConfig(ctx, s.Store, s.fallbackAIConfig()).ToAIConfig()
+	return compliance.ImageOCRFallbackAI{
+		BaseURL:    aiCfg.BaseURL,
+		APIKey:     aiCfg.APIKey,
+		Model:      aiCfg.Model,
+		ProxyURL:   aiCfg.ProxyURL,
+		HTTPClient: s.ImageOCRHTTPClient,
+	}
+}
+
+func (s *Server) handleComplianceScanImage(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ImagePath string `json:"image_path"`
+		ImageURL  string `json:"image_url"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	target := strings.TrimSpace(body.ImagePath)
+	if target == "" {
+		target = strings.TrimSpace(body.ImageURL)
+	}
+	if target == "" {
+		writeError(w, http.StatusBadRequest, "image_path 或 image_url 不能为空")
+		return
+	}
+
+	ctx := r.Context()
+	ocrCfg := compliance.LoadImageOCRConfig(ctx, s.Store, s.loadComplianceFallbackAI(ctx))
+	// Explicit manual scan endpoint runs OCR when configured, or returns ConfigMissing (HTTP 400).
+	ocrCfg.Enabled = true
+	if !ocrCfg.IsConfigured() {
+		res := compliance.ImageOCRResult{
+			Passed:        false,
+			ConfigMissing: true,
+			Verdict:       compliance.VerdictBlock,
+			Reason:        "已开启主图 OCR 合规扫描，但未配置有效的 Vision/AI 模型接口",
+		}
+		writeJSON(w, http.StatusBadRequest, res)
+		return
+	}
+
+	staticRoot := "data"
+	if s.Cfg != nil && strings.TrimSpace(s.Cfg.DataDir) != "" {
+		staticRoot = s.Cfg.DataDir
+	}
+	res, err := compliance.ScanImageFileOrURLWithOCR(ctx, s.Store, ocrCfg, staticRoot, target)
+	if err != nil && (res.ConfigMissing || strings.Contains(res.Reason, "未通过安全校验") || strings.Contains(res.Reason, "受限路径")) {
+		writeJSON(w, http.StatusBadRequest, res)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListComplianceRules(w http.ResponseWriter, r *http.Request) {

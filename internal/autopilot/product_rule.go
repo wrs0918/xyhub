@@ -133,6 +133,9 @@ func EnsureProductRuleForOpportunity(
 			if err := tx.Commit(); err != nil {
 				return nil, fmt.Errorf("commit existing product rule tx: %w", err)
 			}
+			if bErr := store.EnsurePrimaryBindingFromProduct(ctx, pid); bErr != nil {
+				return nil, fmt.Errorf("ensure primary binding for product %d: %w", pid, bErr)
+			}
 			return &ProductRuleResult{ProductID: pid, SKUCode: skuCode, CreatedNew: false, DeactivateOnFail: false}, nil
 		}
 		if !errors.Is(qErr, sql.ErrNoRows) {
@@ -185,6 +188,9 @@ func EnsureProductRuleForOpportunity(
 		}
 		if err := tx.Commit(); err != nil {
 			return nil, fmt.Errorf("commit reused product rule tx: %w", err)
+		}
+		if bErr := store.EnsurePrimaryBindingFromProduct(ctx, existingID); bErr != nil {
+			return nil, fmt.Errorf("ensure primary binding for product %d: %w", existingID, bErr)
 		}
 		return &ProductRuleResult{
 			ProductID:        existingID,
@@ -258,6 +264,9 @@ func EnsureProductRuleForOpportunity(
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit new product rule tx: %w", err)
+	}
+	if bErr := store.EnsurePrimaryBindingFromProduct(ctx, newPID); bErr != nil {
+		return nil, fmt.Errorf("ensure primary binding for product %d: %w", newPID, bErr)
 	}
 
 	return &ProductRuleResult{

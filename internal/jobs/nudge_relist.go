@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wrs0918/xyhub/internal/compliance"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
@@ -43,6 +44,7 @@ var (
 	pullCookieCloudFn = func(ctx context.Context, store *db.Store, connMgr *xianyu.ConnectionManager, guard *xianyu.RiskGuard, serverURL, uuidStr, password string) (*xianyu.CookieCloudSyncResult, error) {
 		return xianyu.PullFromCookieCloudServer(ctx, store, connMgr, guard, serverURL, uuidStr, password, nil)
 	}
+	scanImageFileOrURLWithOCRFn = compliance.ScanImageFileOrURLWithOCR
 )
 
 // SendOrderConfirmNudge validates an order and sends (or previews when dryRun=true) a polite confirm-receipt reminder via Xianyu IM.
@@ -395,11 +397,20 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 	}
 
 	staticRoot := ""
+	var fallbackAI compliance.ImageOCRFallbackAI
 	if s.Cfg != nil {
 		staticRoot = s.Cfg.DataDir
+		fallbackAI = compliance.ImageOCRFallbackAI{
+			BaseURL:  s.Cfg.AIBaseURL,
+			APIKey:   s.Cfg.AIAPIKey,
+			Model:    s.Cfg.AIModel,
+			ProxyURL: s.Cfg.AIProxyURL,
+		}
 	}
+	ocrCfg := compliance.LoadImageOCRConfig(ctx, s.Store, fallbackAI)
 
 	published := 0
+scheduledLoop:
 	for idx, l := range due {
 		if ctx.Err() != nil {
 			break
@@ -430,6 +441,41 @@ func (s *Scheduler) runScheduledRelists(ctx context.Context) int {
 		qty := l.quantity
 		if qty <= 0 {
 			qty = 1
+		}
+
+		// Pre-publish OCR compliance gate (fail-closed when image_ocr_enabled == true)
+		// BEFORE claiming the listing or calling publishItemFn.
+		if ocrCfg.Enabled {
+			failOCR := func(reason string) {
+				cleanReason := strings.TrimSpace(reason)
+				if cleanReason == "" {
+					cleanReason = "未通过主图 OCR 合规扫描"
+				}
+				errMsg := "主图 OCR 合规拦截：" + cleanReason
+				nowStr := db.FormatUTCTime(db.NowUTC())
+				if _, uErr := s.Store.DB.ExecContext(ctx, `
+					UPDATE listings SET status = 'failed', last_error = ?, updated_at = ?
+					WHERE id = ? AND LOWER(status) = 'scheduled'
+				`, errMsg, nowStr, l.id); uErr != nil {
+					slog.Warn("scheduler mark OCR-blocked listing failed write error", "listing_id", l.id, "account_id", l.accountID, "error", uErr)
+				}
+				slog.Warn("scheduler scheduled relist blocked by image OCR", "listing_id", l.id, "account_id", l.accountID, "reason", cleanReason)
+			}
+			if !ocrCfg.IsConfigured() {
+				failOCR("已开启主图 OCR 合规扫描，但未配置有效的 Vision/AI 模型接口")
+				continue scheduledLoop
+			}
+			for _, imgPath := range imgPaths {
+				ocrRes, ocrErr := scanImageFileOrURLWithOCRFn(ctx, s.Store, ocrCfg, staticRoot, imgPath)
+				if ocrErr != nil || !ocrRes.Passed || ocrRes.Verdict == compliance.VerdictBlock {
+					reason := strings.TrimSpace(ocrRes.Reason)
+					if reason == "" && ocrErr != nil {
+						reason = ocrErr.Error()
+					}
+					failOCR(reason)
+					continue scheduledLoop
+				}
+			}
 		}
 
 		// Atomically claim the scheduled listing (scheduled -> publishing) before calling

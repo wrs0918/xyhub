@@ -48,6 +48,7 @@ import {
   appendContentPlaceholder,
   BEGINNER_TEMPLATES,
   DEFAULT_TEMPLATE_SET,
+  DELIVERY_METHOD_OPTIONS,
   generateAutoSkuCode,
   MODE_LABELS,
   PRIMARY_MODES,
@@ -55,6 +56,7 @@ import {
   WARRANTY_OPTIONS,
   type RuleFormState,
 } from './ruleHelpers'
+import { ProductBindingsSection } from './ProductBindingsSection'
 
 export interface RuleFormDialogProps {
   open: boolean
@@ -193,6 +195,7 @@ export function RuleFormDialog({
         sku_code: resolvedSkuCode,
         name: form.name.trim(),
         delivery_mode: form.delivery_mode,
+        delivery_method: form.delivery_method || 'auto',
         delivery_template: resolvedTemplate,
         title_keywords: keywords,
         low_stock_alert: lowStockThreshold,
@@ -592,7 +595,59 @@ export function RuleFormDialog({
                     </p>
                   </div>
                 </div>
+
+                <div className="grid gap-3 border-t pt-3 sm:grid-cols-2">
+                  <div className="min-w-0 space-y-1.5">
+                    <Label htmlFor="rule-delivery-method-sup" className="text-xs">
+                      交付方式（多货源比价对齐）
+                    </Label>
+                    <Select
+                      value={form.delivery_method || 'auto'}
+                      onValueChange={(v) => setForm((f) => ({ ...f, delivery_method: v }))}
+                    >
+                      <SelectTrigger id="rule-delivery-method-sup" className="h-9 bg-background text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {DELIVERY_METHOD_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="min-w-0 space-y-1.5">
+                    <Label htmlFor="rule-warranty-sup" className="text-xs">
+                      质保等级（多货源比价对齐）
+                    </Label>
+                    <Select
+                      value={form.warranty_type}
+                      onValueChange={(v) => setForm((f) => ({ ...f, warranty_type: v }))}
+                    >
+                      <SelectTrigger id="rule-warranty-sup" className="h-9 bg-background text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {WARRANTY_OPTIONS.map((w) => (
+                          <SelectItem key={w.value} value={w.value}>
+                            {w.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
               </div>
+            )}
+
+            {editing && form.delivery_mode === 'supplier' && (
+              <ProductBindingsSection
+                productId={editing.id}
+                productWarrantyType={form.warranty_type}
+                productDeliveryMethod={form.delivery_method}
+                suppliers={suppliers}
+              />
             )}
 
             {/* Webhook Extra Parameters when webhook mode chosen */}

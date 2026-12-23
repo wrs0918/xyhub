@@ -54,6 +54,7 @@ type Product struct {
 	Description          string     `json:"description"`
 	DefaultPriceCNY      float64    `json:"default_price_cny"`
 	DeliveryMode         string     `json:"delivery_mode"` // text | stock | webhook | supplier
+	DeliveryMethod       string     `db:"delivery_method" json:"delivery_method"`
 	DeliveryTemplate     string     `json:"delivery_template"`
 	TitleKeywordsJSON    string     `json:"title_keywords_json"`
 	ImagePaths           string     `json:"image_paths"`
@@ -342,6 +343,8 @@ type FulfillmentSlot struct {
 	SlotIndex           int       `json:"slot_index"`
 	State               string    `json:"state"` // claimed | locked | delivered | rolled_back
 	InventoryItemID     *int64    `json:"inventory_item_id"`
+	SupplierID          *int64    `db:"supplier_id" json:"supplier_id"`
+	UpstreamSKU         string    `db:"upstream_sku" json:"upstream_sku"`
 	UpstreamOrderID     string    `json:"upstream_order_id"`
 	ContentCipherOrText string    `json:"content_cipher_or_text"`
 	CostCNY             *float64  `json:"cost_cny"`
@@ -383,18 +386,56 @@ type QrLoginSession struct {
 
 // ChannelConfig mirrors the new `channel_configs` table for multi-channel sales hubs.
 type ChannelConfig struct {
-	ID         int64     `json:"id"`
-	Code       string    `json:"code"`
-	Name       string    `json:"name"`
-	Kind       string    `json:"kind"` // sellauth | digiseller | inbound
-	Enabled    bool      `json:"enabled"`
-	Secret     string    `json:"-"`
-	APIKey     string    `json:"-"`
-	ConfigJSON string    `json:"config_json"`
-	FeeRate    float64   `json:"fee_rate"`
-	FeeCapCNY  *float64  `json:"fee_cap_cny"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID             int64      `json:"id"`
+	Code           string     `json:"code"`
+	Name           string     `json:"name"`
+	Kind           string     `json:"kind"` // sellauth | digiseller | inbound
+	Enabled        bool       `json:"enabled"`
+	Secret         string     `json:"-"`
+	APIKey         string     `json:"-"`
+	ConfigJSON     string     `json:"config_json"`
+	FeeRate        float64    `json:"fee_rate"`
+	FeeCapCNY      *float64   `json:"fee_cap_cny"`
+	LastSyncAt     *time.Time `db:"last_sync_at" json:"last_sync_at"`
+	LastSyncStatus string     `db:"last_sync_status" json:"last_sync_status"`
+	LastSyncError  string     `db:"last_sync_error" json:"last_sync_error"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// ProductSupplierBinding mirrors the `product_supplier_bindings` table for 1:N supplier/SKU bindings.
+type ProductSupplierBinding struct {
+	ID                 int64      `db:"id" json:"id"`
+	ProductID          int64      `db:"product_id" json:"product_id"`
+	SupplierID         int64      `db:"supplier_id" json:"supplier_id"`
+	UpstreamSKU        string     `db:"upstream_sku" json:"upstream_sku"`
+	SupplierParamsJSON string     `db:"supplier_params_json" json:"supplier_params_json"`
+	Priority           int        `db:"priority" json:"priority"`
+	WarrantyTier       string     `db:"warranty_tier" json:"warranty_tier"`
+	DeliveryMethod     string     `db:"delivery_method" json:"delivery_method"`
+	Enabled            bool       `db:"enabled" json:"enabled"`
+	Verified           bool       `db:"verified" json:"verified"`
+	LastCostCNY        *float64   `db:"last_cost_cny" json:"last_cost_cny"`
+	LastStock          *int       `db:"last_stock" json:"last_stock"`
+	LastCheckedAt      *time.Time `db:"last_checked_at" json:"last_checked_at"`
+	LastError          string     `db:"last_error" json:"last_error"`
+	CreatedAt          time.Time  `db:"created_at" json:"created_at"`
+	UpdatedAt          time.Time  `db:"updated_at" json:"updated_at"`
+}
+
+// ChannelSyncLog mirrors the `channel_sync_logs` table for outbound multi-channel sync telemetry.
+type ChannelSyncLog struct {
+	ID             int64     `db:"id" json:"id"`
+	ChannelID      int64     `db:"channel_id" json:"channel_id"`
+	ChannelCode    string    `db:"channel_code" json:"channel_code"`
+	ProductID      *int64    `db:"product_id" json:"product_id"`
+	SKUCode        string    `db:"sku_code" json:"sku_code"`
+	ExternalItemID string    `db:"external_item_id" json:"external_item_id"`
+	Reason         string    `db:"reason" json:"reason"`
+	Status         string    `db:"status" json:"status"`
+	Detail         string    `db:"detail" json:"detail"`
+	DurationMs     int64     `db:"duration_ms" json:"duration_ms"`
+	CreatedAt      time.Time `db:"created_at" json:"created_at"`
 }
 
 // RedeemCode mirrors the new `redeem_codes` table for self-service redemption.

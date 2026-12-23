@@ -187,13 +187,16 @@ func (s *Service) upsertFulfillmentSlot(ctx context.Context, slot db.Fulfillment
 	}
 
 	return execCriticalCheckpoint(ctx, "upsert_fulfillment_slot", func(cpCtx context.Context) error {
+		if err := db.EnsureP2Migrations(cpCtx, s.Store.DB); err != nil {
+			return fmt.Errorf("ensure p2 migrations: %w", err)
+		}
 		nowStr := db.FormatUTCTime(db.NowUTC())
 		_, err := s.Store.DB.ExecContext(cpCtx, `
 			INSERT INTO fulfillment_slots (
 				fulfillment_id, order_no, sku_key, slot_index, state,
-				inventory_item_id, upstream_order_id, content_cipher_or_text, cost_cny,
+				inventory_item_id, supplier_id, upstream_sku, upstream_order_id, content_cipher_or_text, cost_cny,
 				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(order_no, sku_key, slot_index) DO UPDATE SET
 				fulfillment_id = excluded.fulfillment_id,
 				state = CASE
@@ -201,6 +204,11 @@ func (s *Service) upsertFulfillmentSlot(ctx context.Context, slot db.Fulfillment
 					ELSE excluded.state
 				END,
 				inventory_item_id = COALESCE(excluded.inventory_item_id, fulfillment_slots.inventory_item_id),
+				supplier_id = COALESCE(excluded.supplier_id, fulfillment_slots.supplier_id),
+				upstream_sku = CASE
+					WHEN TRIM(excluded.upstream_sku) != '' THEN excluded.upstream_sku
+					ELSE fulfillment_slots.upstream_sku
+				END,
 				upstream_order_id = CASE
 					WHEN TRIM(excluded.upstream_order_id) != '' THEN excluded.upstream_order_id
 					ELSE fulfillment_slots.upstream_order_id
@@ -219,6 +227,8 @@ func (s *Service) upsertFulfillmentSlot(ctx context.Context, slot db.Fulfillment
 			slotIdx,
 			state,
 			slot.InventoryItemID,
+			slot.SupplierID,
+			strings.TrimSpace(slot.UpstreamSKU),
 			strings.TrimSpace(slot.UpstreamOrderID),
 			slot.ContentCipherOrText,
 			slot.CostCNY,
@@ -234,13 +244,19 @@ func (s *Service) loadFulfillmentSlots(ctx context.Context, q *sql.DB, orderNo, 
 	if q == nil || strings.TrimSpace(orderNo) == "" {
 		return out, nil
 	}
+	if s != nil && s.Store != nil && s.Store.DB != nil {
+		if err := db.EnsureP2Migrations(ctx, s.Store.DB); err != nil {
+			return nil, fmt.Errorf("ensure p2 migrations: %w", err)
+		}
+	}
 	cleanSKU := strings.TrimSpace(skuKey)
 	if cleanSKU == "" {
 		cleanSKU = "default"
 	}
 	rows, err := q.QueryContext(ctx, `
 		SELECT id, fulfillment_id, order_no, sku_key, slot_index, state,
-		       inventory_item_id, upstream_order_id, content_cipher_or_text, cost_cny
+		       inventory_item_id, supplier_id, COALESCE(upstream_sku, ''),
+		       upstream_order_id, content_cipher_or_text, cost_cny
 		FROM fulfillment_slots
 		WHERE order_no = ? AND sku_key = ?
 		ORDER BY slot_index ASC
@@ -254,17 +270,23 @@ func (s *Service) loadFulfillmentSlots(ctx context.Context, q *sql.DB, orderNo, 
 		var (
 			sl    db.FulfillmentSlot
 			invID sql.NullInt64
+			supID sql.NullInt64
 			cost  sql.NullFloat64
 		)
 		if err := rows.Scan(
 			&sl.ID, &sl.FulfillmentID, &sl.OrderNo, &sl.SKUKey, &sl.SlotIndex, &sl.State,
-			&invID, &sl.UpstreamOrderID, &sl.ContentCipherOrText, &cost,
+			&invID, &supID, &sl.UpstreamSKU,
+			&sl.UpstreamOrderID, &sl.ContentCipherOrText, &cost,
 		); err != nil {
 			return nil, fmt.Errorf("scan fulfillment_slots: %w", err)
 		}
 		if invID.Valid {
 			v := invID.Int64
 			sl.InventoryItemID = &v
+		}
+		if supID.Valid {
+			v := supID.Int64
+			sl.SupplierID = &v
 		}
 		if cost.Valid {
 			v := cost.Float64

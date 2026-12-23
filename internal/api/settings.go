@@ -53,12 +53,19 @@ type effectiveSettings struct {
 	AIAPIKeySet             bool     `json:"ai_api_key_set"`
 	AIModel                 string   `json:"ai_model"`
 	AIProxyURL              string   `json:"ai_proxy_url"`
-	ImageGenBaseURL         string   `json:"image_gen_base_url"`
-	ImageGenAPIKey          string   `json:"-"`
-	ImageGenAPIKeySet       bool     `json:"image_gen_api_key_set"`
-	ImageGenModel           string   `json:"image_gen_model"`
-	ImageGenProxyURL        string   `json:"image_gen_proxy_url"`
-	AmapKey                 string   `json:"-"`
+	ImageGenBaseURL                string   `json:"image_gen_base_url"`
+	ImageGenAPIKey                 string   `json:"-"`
+	ImageGenAPIKeySet              bool     `json:"image_gen_api_key_set"`
+	ImageGenModel                  string   `json:"image_gen_model"`
+	ImageGenProxyURL               string   `json:"image_gen_proxy_url"`
+	ImageOCREnabled                bool     `json:"image_ocr_enabled"`
+	ImageOCRBaseURL                string   `json:"image_ocr_base_url"`
+	ImageOCRAPIKey                 string   `json:"-"`
+	ImageOCRAPIKeySet              bool     `json:"image_ocr_api_key_set"`
+	ImageOCRModel                  string   `json:"image_ocr_model"`
+	ImageOCRProxyURL               string   `json:"image_ocr_proxy_url"`
+	AutolistAIImageFallbackEnabled bool     `json:"autolist_ai_image_fallback_enabled"`
+	AmapKey                        string   `json:"-"`
 	AmapKeySet           bool     `json:"amap_key_set"`
 	NotifyWeComBotID     string   `json:"notify_wecom_bot_id"`
 	NotifyWeComSecret    string   `json:"-"`
@@ -114,6 +121,28 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	imageGenAPIKey := strings.TrimSpace(getOr("image_gen_api_key", ""))
 	imageGenModel := strings.TrimSpace(getOr("image_gen_model", ""))
 	imageGenProxyURL := strings.TrimSpace(getOr("image_gen_proxy_url", ""))
+	imageOCREnabled := false
+	if raw, found, _ := s.Store.GetSetting(ctx, "image_ocr_enabled", ""); found {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "1", "true", "yes", "on":
+			imageOCREnabled = true
+		case "0", "false", "no", "off":
+			imageOCREnabled = false
+		}
+	}
+	imageOCRBaseURL := strings.TrimSpace(getOr("image_ocr_base_url", ""))
+	imageOCRAPIKey := strings.TrimSpace(getOr("image_ocr_api_key", ""))
+	imageOCRModel := strings.TrimSpace(getOr("image_ocr_model", ""))
+	imageOCRProxyURL := strings.TrimSpace(getOr("image_ocr_proxy_url", ""))
+	autolistAIImageFallbackEnabled := true
+	if raw, found, _ := s.Store.GetSetting(ctx, "autolist_ai_image_fallback_enabled", ""); found {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "false", "no", "off":
+			autolistAIImageFallbackEnabled = false
+		case "1", "true", "yes", "on":
+			autolistAIImageFallbackEnabled = true
+		}
+	}
 	amapKey := getOr("amap_key", s.Cfg.AmapKey)
 	botID := getOr("notify_wecom_bot_id", s.Cfg.NotifyWeComBotID)
 	botSecret := getOr("notify_wecom_secret", s.Cfg.NotifyWeComSecret)
@@ -277,12 +306,19 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		AIAPIKeySet:             strings.TrimSpace(aiAPIKey) != "",
 		AIModel:                 aiModel,
 		AIProxyURL:              aiProxyURL,
-		ImageGenBaseURL:         imageGenBaseURL,
-		ImageGenAPIKey:          imageGenAPIKey,
-		ImageGenAPIKeySet:       strings.TrimSpace(imageGenAPIKey) != "",
-		ImageGenModel:           imageGenModel,
-		ImageGenProxyURL:        imageGenProxyURL,
-		AmapKey:                 amapKey,
+		ImageGenBaseURL:                imageGenBaseURL,
+		ImageGenAPIKey:                 imageGenAPIKey,
+		ImageGenAPIKeySet:              strings.TrimSpace(imageGenAPIKey) != "",
+		ImageGenModel:                  imageGenModel,
+		ImageGenProxyURL:               imageGenProxyURL,
+		ImageOCREnabled:                imageOCREnabled,
+		ImageOCRBaseURL:                imageOCRBaseURL,
+		ImageOCRAPIKey:                 imageOCRAPIKey,
+		ImageOCRAPIKeySet:              strings.TrimSpace(imageOCRAPIKey) != "",
+		ImageOCRModel:                  imageOCRModel,
+		ImageOCRProxyURL:               imageOCRProxyURL,
+		AutolistAIImageFallbackEnabled: autolistAIImageFallbackEnabled,
+		AmapKey:                        amapKey,
 		AmapKeySet:             strings.TrimSpace(amapKey) != "",
 		NotifyWeComBotID:       botID,
 		NotifyWeComSecret:      botSecret,
@@ -421,6 +457,7 @@ func (e *effectiveSettings) redactedForAPI(revealAPIToken bool) *effectiveSettin
 	cp.NotifyWebhookURL = redactURLSecrets(cp.NotifyWebhookURL)
 	cp.AIProxyURL = redactURLSecrets(cp.AIProxyURL)
 	cp.ImageGenProxyURL = redactURLSecrets(cp.ImageGenProxyURL)
+	cp.ImageOCRProxyURL = redactURLSecrets(cp.ImageOCRProxyURL)
 	return &cp
 }
 
@@ -459,12 +496,19 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		ClearAIAPIKey           bool      `json:"clear_ai_api_key"`
 		AIModel                 *string   `json:"ai_model"`
 		AIProxyURL              *string   `json:"ai_proxy_url"`
-		ImageGenBaseURL         *string   `json:"image_gen_base_url"`
-		ImageGenAPIKey          *string   `json:"image_gen_api_key"`
-		ClearImageGenAPIKey     bool      `json:"clear_image_gen_api_key"`
-		ImageGenModel           *string   `json:"image_gen_model"`
-		ImageGenProxyURL        *string   `json:"image_gen_proxy_url"`
-		AmapKey                 *string   `json:"amap_key"`
+		ImageGenBaseURL                *string   `json:"image_gen_base_url"`
+		ImageGenAPIKey                 *string   `json:"image_gen_api_key"`
+		ClearImageGenAPIKey            bool      `json:"clear_image_gen_api_key"`
+		ImageGenModel                  *string   `json:"image_gen_model"`
+		ImageGenProxyURL               *string   `json:"image_gen_proxy_url"`
+		ImageOCREnabled                *bool     `json:"image_ocr_enabled"`
+		ImageOCRBaseURL                *string   `json:"image_ocr_base_url"`
+		ImageOCRAPIKey                 *string   `json:"image_ocr_api_key"`
+		ClearImageOCRAPIKey            bool      `json:"clear_image_ocr_api_key"`
+		ImageOCRModel                  *string   `json:"image_ocr_model"`
+		ImageOCRProxyURL               *string   `json:"image_ocr_proxy_url"`
+		AutolistAIImageFallbackEnabled *bool     `json:"autolist_ai_image_fallback_enabled"`
+		AmapKey                        *string   `json:"amap_key"`
 		NotifyWeComBotID     *string   `json:"notify_wecom_bot_id"`
 		NotifyWeComSecret    *string   `json:"notify_wecom_secret"`
 		NotifyWeComChatIDs   *[]string `json:"notify_wecom_chat_ids"`
@@ -707,6 +751,34 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ImageGenProxyURL != nil && !isRedactedPlaceholder(*body.ImageGenProxyURL) {
 		_ = s.Store.SetSetting(ctx, "image_gen_proxy_url", strings.TrimSpace(*body.ImageGenProxyURL))
+	}
+	if body.ImageOCREnabled != nil {
+		val := "false"
+		if *body.ImageOCREnabled {
+			val = "true"
+		}
+		_ = s.Store.SetSetting(ctx, "image_ocr_enabled", val)
+	}
+	if body.ImageOCRBaseURL != nil {
+		_ = s.Store.SetSetting(ctx, "image_ocr_base_url", strings.TrimSpace(*body.ImageOCRBaseURL))
+	}
+	if body.ClearImageOCRAPIKey {
+		_ = s.Store.SetSetting(ctx, "image_ocr_api_key", "")
+	} else if body.ImageOCRAPIKey != nil && strings.TrimSpace(*body.ImageOCRAPIKey) != "" && !isRedactedPlaceholder(*body.ImageOCRAPIKey) {
+		_ = s.Store.SetSetting(ctx, "image_ocr_api_key", strings.TrimSpace(*body.ImageOCRAPIKey))
+	}
+	if body.ImageOCRModel != nil {
+		_ = s.Store.SetSetting(ctx, "image_ocr_model", strings.TrimSpace(*body.ImageOCRModel))
+	}
+	if body.ImageOCRProxyURL != nil && !isRedactedPlaceholder(*body.ImageOCRProxyURL) {
+		_ = s.Store.SetSetting(ctx, "image_ocr_proxy_url", strings.TrimSpace(*body.ImageOCRProxyURL))
+	}
+	if body.AutolistAIImageFallbackEnabled != nil {
+		val := "false"
+		if *body.AutolistAIImageFallbackEnabled {
+			val = "true"
+		}
+		_ = s.Store.SetSetting(ctx, "autolist_ai_image_fallback_enabled", val)
 	}
 	if body.AmapKey != nil && !isRedactedPlaceholder(*body.AmapKey) {
 		_ = s.Store.SetSetting(ctx, "amap_key", strings.TrimSpace(*body.AmapKey))

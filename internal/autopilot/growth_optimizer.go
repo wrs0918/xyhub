@@ -45,6 +45,7 @@ type GrowthOptimizerOptions struct {
 	NotifySvc                *notify.Service
 	AIConfig                 xianyu.AIConfig
 	ImageGenConfig           ImageGenConfig
+	ImageOCRConfig           *compliance.ImageOCRConfig
 	StaticRoot               string
 	GetDetailFn              GetItemDetailFunc
 	EditItemFn               EditOnlineItemFunc
@@ -1076,9 +1077,16 @@ func proposeAndStartExperiments(
 			prodPtr = &v
 		}
 
-		mergedImgPaths, imgSource, _ := SelectCandidateImagesForItem(
+		var ocrCfg compliance.ImageOCRConfig
+		if opts.ImageOCRConfig != nil {
+			ocrCfg = *opts.ImageOCRConfig
+		} else {
+			ocrCfg = compliance.LoadImageOCRConfig(ctx, store, toComplianceFallbackAI(opts.AIConfig))
+		}
+
+		mergedImgPaths, imgSource, _ := selectCandidateImagesForItemWithOCR(
 			ctx, store, prodPtr, cand.itemID, liveGallery, newTitle,
-			opts.StaticRoot, opts.ImageGenConfig, opts.LoadImageFn, opts.GenerateImageFn,
+			opts.StaticRoot, opts.ImageGenConfig, opts.LoadImageFn, opts.GenerateImageFn, &ocrCfg,
 		)
 
 		snap := growthBeforeSnapshot{

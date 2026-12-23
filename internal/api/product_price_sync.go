@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/wrs0918/xyhub/internal/channels"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
@@ -185,6 +186,7 @@ func (s *Server) handleSyncProductPrice(w http.ResponseWriter, r *http.Request) 
 	}
 
 	s.invalidateReadCache()
+	channels.TriggerAsyncProductSync(s.Store, s.NotifySvc, []int64{id}, "product_update", s.ChannelSyncOpts...)
 	_ = s.Store.LogAudit(
 		ctx,
 		actorFromRequest(r),

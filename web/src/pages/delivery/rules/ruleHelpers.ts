@@ -1,4 +1,9 @@
-import type { DeliveryMode, DeliveryProduct, SupplierRecord } from '@/types/index'
+import type {
+  DeliveryMode,
+  DeliveryProduct,
+  ProductSupplierBinding,
+  SupplierRecord,
+} from '@/types/index'
 import type { CatalogItem } from '../SuppliersTab'
 
 export interface RulePrefill {
@@ -37,12 +42,33 @@ export interface DryRunResult {
   preview?: string | null
   warnings?: string[]
   error?: string | null
+  canonical_warranty_tier?: string
+  canonical_delivery_method?: string
+  selected_binding?: {
+    binding: ProductSupplierBinding
+    supplier_name?: string
+    supplier_adapter?: string
+    cost_cny?: number | null
+    margin_cny?: number | null
+  } | null
+  binding_evaluations?: Array<{
+    binding: ProductSupplierBinding
+    supplier_name?: string
+    supplier_adapter?: string
+    eligible: boolean
+    passed: boolean
+    blocked_reason?: string
+    error?: string
+    cost_cny?: number | null
+    margin_cny?: number | null
+  }>
 }
 
 export interface RuleFormState {
   sku_code: string
   name: string
   delivery_mode: DeliveryMode
+  delivery_method: string
   delivery_template: string
   title_keywords: string
   low_stock_alert: string
@@ -131,8 +157,18 @@ export const DEFAULT_TEMPLATE_SET = new Set<string>([
 
 export const WARRANTY_OPTIONS = [
   { value: 'first_login', label: '账号类仅保首次登录' },
+  { value: 'full_period', label: '全程质保 / 到期包赔' },
   { value: 'redeem_code', label: '激活码 / 兑换码保成功激活' },
   { value: 'custom', label: '按发货话术约定质保' },
+  { value: 'none', label: '无额外质保承诺' },
+]
+
+export const DELIVERY_METHOD_OPTIONS = [
+  { value: 'auto', label: '自动直发 / 通用' },
+  { value: 'card', label: '卡密 / 激活码' },
+  { value: 'account', label: '成品账号' },
+  { value: 'email', label: '邮箱激活 / 代充' },
+  { value: 'manual', label: '人工处理' },
 ]
 
 export const PRODUCT_OOS_STRATEGY_OPTIONS = [
@@ -157,6 +193,7 @@ export const EMPTY_FORM: RuleFormState = {
   sku_code: '',
   name: '',
   delivery_mode: 'text',
+  delivery_method: 'auto',
   delivery_template: BEGINNER_TEMPLATES.text,
   title_keywords: '',
   low_stock_alert: '5',
@@ -224,6 +261,7 @@ export function buildPrefillForm(prefill: RulePrefill): RuleFormState {
     sku_code: `SUP-${prefill.item.sku.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`,
     name: prefill.item.name.slice(0, 60),
     delivery_mode: 'supplier',
+    delivery_method: detectedWarranty === 'redeem_code' ? 'card' : 'auto',
     delivery_template: baseTemplate,
     supplier_id: String(prefill.supplier.id),
     upstream_sku: prefill.item.sku,
@@ -240,6 +278,7 @@ export function buildEditForm(p: DeliveryProduct): RuleFormState {
     sku_code: p.sku_code || '',
     name: p.name || '',
     delivery_mode: p.delivery_mode || 'stock',
+    delivery_method: p.delivery_method || 'auto',
     delivery_template: p.delivery_template || '',
     title_keywords: (p.title_keywords || []).join(', '),
     low_stock_alert: String(p.low_stock_threshold ?? p.low_stock_alert ?? 5),

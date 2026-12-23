@@ -86,6 +86,12 @@ export interface AppSettings {
   image_gen_api_key_set?: boolean
   image_gen_model?: string
   image_gen_proxy_url?: string
+  image_ocr_enabled?: boolean
+  image_ocr_base_url?: string
+  image_ocr_api_key_set?: boolean
+  image_ocr_model?: string
+  image_ocr_proxy_url?: string
+  autolist_ai_image_fallback_enabled?: boolean
   amap_key_set: boolean
   notify_wecom_bot_id: string
   notify_wecom_secret_set: boolean
@@ -141,6 +147,13 @@ export interface SettingsPatchPayload {
   clear_image_gen_api_key?: boolean
   image_gen_model?: string
   image_gen_proxy_url?: string
+  image_ocr_enabled?: boolean
+  image_ocr_base_url?: string
+  image_ocr_api_key?: string
+  clear_image_ocr_api_key?: boolean
+  image_ocr_model?: string
+  image_ocr_proxy_url?: string
+  autolist_ai_image_fallback_enabled?: boolean
   amap_key?: string
   notify_wecom_bot_id?: string
   notify_wecom_secret?: string
@@ -751,6 +764,7 @@ export interface DeliveryProduct {
   name: string
   default_price_cny: number
   delivery_mode: DeliveryMode
+  delivery_method?: string
   delivery_template: string
   title_keywords: string[]
   webhook_url: string
@@ -814,6 +828,7 @@ export interface DeliveryProductInput {
   name: string
   default_price_cny?: number
   delivery_mode: DeliveryMode
+  delivery_method?: string
   delivery_template?: string
   title_keywords?: string[]
   webhook_url?: string
@@ -836,6 +851,49 @@ export interface DeliveryProductInput {
   auto_downshelf_on_oos?: boolean
   oos_strategy?: string
   oos_hike_price_cny?: number
+}
+
+export interface ProductSupplierBinding {
+  id: number
+  product_id: number
+  supplier_id: number
+  upstream_sku: string
+  supplier_params?: Record<string, unknown>
+  priority: number
+  warranty_tier: string
+  delivery_method: string
+  enabled: boolean
+  verified: boolean
+  last_cost_cny?: number | null
+  last_stock?: number | null
+  last_checked_at?: string | null
+  last_error?: string
+  supplier_name?: string
+  supplier_adapter?: string
+  supplier_enabled?: boolean
+  last_balance?: number | null
+  balance_currency?: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface ProductSupplierBindingInput {
+  supplier_id: number
+  upstream_sku: string
+  priority?: number
+  warranty_tier?: string
+  delivery_method?: string
+  enabled?: boolean
+  verified?: boolean
+  supplier_params?: Record<string, unknown>
+}
+
+export interface ProductSupplierBindingVerifyResponse {
+  ok: boolean
+  binding?: ProductSupplierBinding | null
+  upstream?: Record<string, unknown> | null
+  compatibility_warnings?: string[]
+  error?: string
 }
 
 export interface InventoryItemRecord {
@@ -1273,8 +1331,46 @@ export interface ChannelConfig {
   fee_rate: number
   fee_cap_cny: number | null
   webhook_url?: string
+  last_sync_at?: string | null
+  last_sync_status?: 'ok' | 'partial' | 'error' | 'skipped' | string
+  last_sync_error?: string
   created_at?: string
   updated_at?: string
+}
+
+export interface ChannelSyncLog {
+  id: number
+  channel_id: number
+  channel_code: string
+  product_id?: number | null
+  sku_code: string
+  external_item_id: string
+  reason: string
+  status: 'ok' | 'error' | 'skipped' | string
+  detail: string
+  duration_ms: number
+  created_at: string
+}
+
+export interface ChannelSyncSummary {
+  channel_id: number
+  channel_code: string
+  kind: string
+  status: 'ok' | 'partial' | 'error' | 'skipped' | string
+  synced_count: number
+  failed_count: number
+  skipped_count: number
+  last_error?: string
+  duration_ms: number
+}
+
+export interface ChannelSyncResponse {
+  ok: boolean
+  reason?: string
+  channels?: ChannelSyncSummary[]
+  synced: number
+  failed: number
+  skipped: number
 }
 
 export interface ChannelConfigInput {
@@ -1426,6 +1522,22 @@ export interface AuditInsightsResult {
   offline_count: number
   diagnosed_items: AuditingItemDiagnosis[]
   candidate_terms: AuditCandidateTerm[]
+}
+
+export interface ImageOCRScanResponse {
+  passed: boolean
+  skipped?: boolean
+  config_missing?: boolean
+  verdict: 'pass' | 'block' | string
+  reason?: string
+  extracted_text?: string
+  has_qr_code: boolean
+  has_contact_info: boolean
+  has_external_url: boolean
+  has_watermark: boolean
+  risk_notes?: string
+  compliance_hits?: ComplianceHit[]
+  warnings?: string[]
 }
 
 export interface EvidencePack {

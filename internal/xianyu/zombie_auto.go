@@ -24,6 +24,7 @@ type AutoZombieRelistOptions struct {
 	RiskGuard                *RiskGuard
 	NotifyFn                 func(ctx context.Context, event, title, markdown string)
 	AIConfig                 AIConfig
+	ImageOCRConfig           *compliance.ImageOCRConfig
 	StaticRoot               string
 	DailyCap                 int // default 2
 	MaxPerTick               int // default 1
@@ -266,14 +267,16 @@ func RunAutoZombieRelistTick(ctx context.Context, store *db.Store, opts AutoZomb
 		}
 
 		execRes, eErr := executeZombieRelist(ctx, store, opts.RiskGuard, ZombieRelistExecuteReq{
-			ItemID:       cand.itemID,
-			Title:        prev.NewTitle,
-			Description:  prev.NewDescription,
-			PriceCNY:     prev.NewPriceCNY,
-			RefreshImage: true,
-			Mode:         "now",
-			StaticRoot:   opts.StaticRoot,
-			nowFn:        nowFn,
+			ItemID:         cand.itemID,
+			Title:          prev.NewTitle,
+			Description:    prev.NewDescription,
+			PriceCNY:       prev.NewPriceCNY,
+			RefreshImage:   true,
+			Mode:           "now",
+			StaticRoot:     opts.StaticRoot,
+			AIConfig:       opts.AIConfig,
+			ImageOCRConfig: opts.ImageOCRConfig,
+			nowFn:          nowFn,
 		}, opts.MTOPOpts, pubFn, unshFn)
 		if eErr != nil {
 			slog.Warn("zombie_auto execute relist failed", "account_id", cand.accountID, "item_id", cand.itemID, "error", eErr)

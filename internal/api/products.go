@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/wrs0918/xyhub/internal/channels"
 	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/fulfillment"
 	"github.com/wrs0918/xyhub/internal/suppliers"
@@ -22,6 +23,7 @@ type productDTO struct {
 	DefaultPriceCNY      float64           `json:"default_price_cny"`
 	MinPriceCNY          float64           `json:"min_price_cny"`
 	DeliveryMode         string            `json:"delivery_mode"`
+	DeliveryMethod       string            `json:"delivery_method"`
 	DeliveryTemplate     string            `json:"delivery_template"`
 	TitleKeywords        []string          `json:"title_keywords"`
 	WebhookURL           string            `json:"webhook_url"`
@@ -81,6 +83,9 @@ func (s *Server) queryProductsFiltered(ctx context.Context, singleID *int64, inc
 	if err := db.EnsureAutopilotMigrations(ctx, s.Store.DB); err != nil {
 		return nil, err
 	}
+	if err := db.EnsureP2Migrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
 
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	where := ""
@@ -93,7 +98,7 @@ func (s *Server) queryProductsFiltered(ctx context.Context, singleID *int64, inc
 	}
 	rows, err := s.Store.Reader().QueryContext(ctx, `
 		SELECT p.id, p.sku_code, p.name, p.default_price_cny, COALESCE(p.min_price_cny, 0),
-		       p.delivery_mode, p.delivery_template,
+		       p.delivery_mode, COALESCE(p.delivery_method, ''), p.delivery_template,
 		       p.title_keywords_json, p.webhook_url, p.webhook_method, p.webhook_headers_json,
 		       p.webhook_body_template, p.webhook_response_field, p.webhook_timeout_sec,
 		       p.low_stock_alert, COALESCE(p.low_stock_threshold, p.low_stock_alert, 5),
@@ -147,7 +152,7 @@ func (s *Server) queryProductsFiltered(ctx context.Context, singleID *int64, inc
 		)
 		if err := rows.Scan(
 			&d.ID, &d.SKUCode, &d.Name, &d.DefaultPriceCNY, &d.MinPriceCNY,
-			&d.DeliveryMode, &d.DeliveryTemplate,
+			&d.DeliveryMode, &d.DeliveryMethod, &d.DeliveryTemplate,
 			&kwJSON, &d.WebhookURL, &d.WebhookMethod, &whHeadersJSON,
 			&d.WebhookBodyTemplate, &d.WebhookResponseField, &d.WebhookTimeoutSec,
 			&d.LowStockAlert, &d.LowStockThreshold,
@@ -237,6 +242,10 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, r, "api", err)
 		return
 	}
+	if err := db.EnsureP2Migrations(r.Context(), s.Store.DB); err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
 
 	var body struct {
 		SKUCode              string            `json:"sku_code"`
@@ -245,6 +254,7 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 		DefaultPriceCNY      float64           `json:"default_price_cny"`
 		MinPriceCNY          float64           `json:"min_price_cny"`
 		DeliveryMode         string            `json:"delivery_mode"`
+		DeliveryMethod       string            `json:"delivery_method"`
 		DeliveryTemplate     string            `json:"delivery_template"`
 		TitleKeywords        []string          `json:"title_keywords"`
 		WebhookURL           string            `json:"webhook_url"`
@@ -342,17 +352,18 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowStr := db.FormatUTCTime(db.NowUTC())
+	deliveryMethod := db.NormalizeDeliveryMethod(body.DeliveryMethod)
 	res, err := s.Store.DB.ExecContext(r.Context(), `
 		INSERT INTO products (
-			sku_code, name, description, default_price_cny, min_price_cny, delivery_mode, delivery_template,
+			sku_code, name, description, default_price_cny, min_price_cny, delivery_mode, delivery_method, delivery_template,
 			title_keywords_json, image_paths, webhook_url, webhook_method, webhook_headers_json,
 			webhook_body_template, webhook_response_field, webhook_timeout_sec,
 			supplier_id, upstream_sku, supplier_params_json, margin_guard, min_profit_cny, max_cost_cny,
 			low_stock_alert, low_stock_threshold, auto_relist, active, warranty_type, auto_downshelf_on_oos,
 			oos_strategy, oos_hike_price_cny, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, strings.TrimSpace(body.SKUCode), strings.TrimSpace(body.Name), body.Description, body.DefaultPriceCNY, minPrice,
-		body.DeliveryMode, body.DeliveryTemplate, string(kwJSON), body.WebhookURL, body.WebhookMethod, string(whHeadersJSON),
+		body.DeliveryMode, deliveryMethod, body.DeliveryTemplate, string(kwJSON), body.WebhookURL, body.WebhookMethod, string(whHeadersJSON),
 		body.WebhookBodyTemplate, body.WebhookResponseField, body.WebhookTimeoutSec,
 		body.SupplierID, body.UpstreamSKU, string(supParamsJSON), boolToInt(marginGuard), body.MinProfitCNY, body.MaxCostCNY,
 		threshold, threshold, boolToInt(body.AutoRelist), boolToInt(active), body.WarrantyType, boolToInt(autoDownshelf),
@@ -363,6 +374,11 @@ func (s *Server) handleCreateProduct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := res.LastInsertId()
+	if body.SupplierID != nil && *body.SupplierID > 0 && strings.TrimSpace(body.UpstreamSKU) != "" {
+		if bErr := s.Store.EnsurePrimaryBindingFromProduct(r.Context(), id); bErr != nil {
+			slog.Warn("ensure primary binding after product create failed", "product_id", id, "error", bErr)
+		}
+	}
 	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "product.create", fmt.Sprintf("创建商品 %s", body.SKUCode))
 	list, _ := s.queryProducts(r.Context(), &id)
 	if len(list) == 0 {
@@ -382,6 +398,10 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := db.EnsureAutopilotMigrations(r.Context(), s.Store.DB); err != nil {
+		writeInternalError(w, r, "api", err)
+		return
+	}
+	if err := db.EnsureP2Migrations(r.Context(), s.Store.DB); err != nil {
 		writeInternalError(w, r, "api", err)
 		return
 	}
@@ -418,6 +438,10 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 			sets = append(sets, col+" = ?")
 			args = append(args, fmt.Sprint(v))
 		}
+	}
+	if v, ok := raw["delivery_method"]; ok && v != nil {
+		sets = append(sets, "delivery_method = ?")
+		args = append(args, db.NormalizeDeliveryMethod(fmt.Sprint(v)))
 	}
 	for _, k := range []string{"default_price_cny", "min_profit_cny", "min_price_cny", "oos_hike_price_cny"} {
 		if v, ok := raw[k]; ok && v != nil {
@@ -523,6 +547,22 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "商品不存在")
 		return
 	}
+	_, hasSupID := raw["supplier_id"]
+	_, hasUpSKU := raw["upstream_sku"]
+	_, hasSupParams := raw["supplier_params"]
+	_, hasWarranty := raw["warranty_type"]
+	_, hasDelivMethod := raw["delivery_method"]
+	if hasSupID || hasUpSKU || hasSupParams || hasWarranty || hasDelivMethod {
+		if bErr := s.Store.EnsurePrimaryBindingFromProduct(r.Context(), id); bErr != nil {
+			slog.Warn("ensure primary binding after product patch failed", "product_id", id, "error", bErr)
+		}
+	}
+	_, hasPrice := raw["default_price_cny"]
+	_, hasActive := raw["active"]
+	_, hasDelivMode := raw["delivery_mode"]
+	if hasPrice || hasActive || hasDelivMode {
+		channels.TriggerAsyncProductSync(s.Store, s.NotifySvc, []int64{id}, "product_update", s.ChannelSyncOpts...)
+	}
 	if thresholdChanged {
 		fulfillment.NotifyStockChange(r.Context(), s.Store, s.NotifySvc, id)
 	}
@@ -553,22 +593,36 @@ func (s *Server) handleDeleteProduct(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) loadProductRow(ctx context.Context, id int64) (*db.Product, error) {
+	if err := db.EnsurePhase2Migrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
+	if err := db.EnsureAutopilotMigrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
+	if err := db.EnsureP2Migrations(ctx, s.Store.DB); err != nil {
+		return nil, err
+	}
 	var (
-		p          db.Product
-		supplierID sql.NullInt64
-		maxCost    sql.NullFloat64
+		p            db.Product
+		supplierID   sql.NullInt64
+		maxCost      sql.NullFloat64
+		priceRefCost sql.NullFloat64
 	)
 	err := s.Store.Reader().QueryRowContext(ctx, `
-		SELECT id, sku_code, name, description, default_price_cny, delivery_mode, delivery_template,
+		SELECT id, sku_code, name, description, default_price_cny, delivery_mode, COALESCE(delivery_method, ''), delivery_template,
 		       webhook_url, webhook_method, webhook_headers_json, webhook_body_template,
 		       webhook_response_field, webhook_timeout_sec, supplier_id, upstream_sku,
-		       supplier_params_json, margin_guard, min_profit_cny, max_cost_cny, active, warranty_type
+		       supplier_params_json, margin_guard, min_profit_cny, max_cost_cny,
+		       price_ref_cost_cny, COALESCE(cost_drop_guard_pct, 40),
+		       active, warranty_type
 		FROM products WHERE id = ?
 	`, id).Scan(
-		&p.ID, &p.SKUCode, &p.Name, &p.Description, &p.DefaultPriceCNY, &p.DeliveryMode, &p.DeliveryTemplate,
+		&p.ID, &p.SKUCode, &p.Name, &p.Description, &p.DefaultPriceCNY, &p.DeliveryMode, &p.DeliveryMethod, &p.DeliveryTemplate,
 		&p.WebhookURL, &p.WebhookMethod, &p.WebhookHeadersJSON, &p.WebhookBodyTemplate,
 		&p.WebhookResponseField, &p.WebhookTimeoutSec, &supplierID, &p.UpstreamSKU,
-		&p.SupplierParamsJSON, &p.MarginGuard, &p.MinProfitCNY, &maxCost, &p.Active, &p.WarrantyType,
+		&p.SupplierParamsJSON, &p.MarginGuard, &p.MinProfitCNY, &maxCost,
+		&priceRefCost, &p.CostDropGuardPct,
+		&p.Active, &p.WarrantyType,
 	)
 	if err != nil {
 		return nil, err
@@ -580,6 +634,10 @@ func (s *Server) loadProductRow(ctx context.Context, id int64) (*db.Product, err
 	if maxCost.Valid {
 		v := maxCost.Float64
 		p.MaxCostCNY = &v
+	}
+	if priceRefCost.Valid {
+		v := priceRefCost.Float64
+		p.PriceRefCostCNY = &v
 	}
 	return &p, nil
 }
@@ -658,6 +716,7 @@ func (s *Server) handleTestProductWebhook(w http.ResponseWriter, r *http.Request
 func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Request) {
 	_ = db.EnsureStockOpsMigrations(r.Context(), s.Store.DB)
 	_ = db.EnsurePhase2Migrations(r.Context(), s.Store.DB)
+	_ = db.EnsureP2Migrations(r.Context(), s.Store.DB)
 	id, err := parsePathInt64(r, "id")
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "无效的商品 ID")
@@ -701,15 +760,88 @@ func (s *Server) handleTestProductDelivery(w http.ResponseWriter, r *http.Reques
 			s.writeStockDryRun(w, r, prod, amount, true)
 			return
 		}
-		var sup *db.Supplier
-		if prod.SupplierID != nil {
-			sup, _ = s.loadSupplierRow(r.Context(), *prod.SupplierID)
+		bindings, bErr := s.Store.ListProductSupplierBindings(r.Context(), prod.ID)
+		if bErr == nil && len(bindings) == 0 && (prod.SupplierID == nil || *prod.SupplierID <= 0) {
+			res := suppliers.DryRunDelivery(r.Context(), nil, prod, amount, s.SupplierOpts...)
+			writeJSON(w, http.StatusOK, res)
+			return
 		}
-		res := suppliers.DryRunDelivery(r.Context(), sup, prod, amount, s.SupplierOpts...)
-		if res != nil && res.OK {
-			res.SampleContent = renderProductDryRunPreview(prod, "[模拟上游返回的卡密/账号凭证]", amount)
+
+		evalRes, evalErr := suppliers.EvaluateBindings(r.Context(), s.Store, prod, amount, 1, s.SupplierOpts...)
+		if evalErr != nil {
+			var sup *db.Supplier
+			if prod.SupplierID != nil {
+				sup, _ = s.loadSupplierRow(r.Context(), *prod.SupplierID)
+			}
+			res := suppliers.DryRunDelivery(r.Context(), sup, prod, amount, s.SupplierOpts...)
+			if res != nil && res.OK {
+				res.SampleContent = renderProductDryRunPreview(prod, "[模拟上游返回的卡密/账号凭证]", amount)
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
 		}
-		writeJSON(w, http.StatusOK, res)
+
+		type supplierDryRunResponse struct {
+			*suppliers.DryRunResult
+			CanonicalWarrantyTier   string                                 `json:"canonical_warranty_tier,omitempty"`
+			CanonicalDeliveryMethod string                                 `json:"canonical_delivery_method,omitempty"`
+			SelectedBinding         *suppliers.BindingCandidateEvaluation  `json:"selected_binding,omitempty"`
+			BindingEvaluations      []suppliers.BindingCandidateEvaluation `json:"binding_evaluations,omitempty"`
+		}
+
+		baseRes := &suppliers.DryRunResult{
+			OK:           false,
+			Mode:         "supplier",
+			DryRun:       true,
+			Spent:        false,
+			UpstreamSKU:  strings.TrimSpace(prod.UpstreamSKU),
+			AmountCNY:    suppliers.Round2(amount),
+			MinProfitCNY: prod.MinProfitCNY,
+			Blocked:      true,
+		}
+		if evalRes.Selected != nil {
+			sel := evalRes.Selected
+			baseRes.OK = true
+			baseRes.Blocked = false
+			baseRes.UpstreamSKU = sel.Binding.UpstreamSKU
+			baseRes.Upstream = sel.Upstream
+			baseRes.CostCNY = sel.CostCNY
+			baseRes.MarginCNY = sel.MarginCNY
+			baseRes.Balance = sel.Balance
+			baseRes.Warnings = sel.Warnings
+			baseRes.SampleContent = renderProductDryRunPreview(prod, "[模拟上游返回的卡密/账号凭证]", amount)
+			if len(evalRes.Evaluations) > 1 && sel.SupplierName != "" {
+				baseRes.Message = fmt.Sprintf("试运行通过：已优选「%s」(SKU %s)，价格/库存正常，毛利达标（本次未下单、未扣款）", sel.SupplierName, sel.Binding.UpstreamSKU)
+			} else {
+				baseRes.Message = "试运行通过：上游价格/库存正常，毛利达标（本次未下单、未扣款）"
+			}
+		} else {
+			baseRes.BlockedReason = evalRes.BlockedReason
+			baseRes.Error = evalRes.Error
+			baseRes.Message = fmt.Sprintf("试运行未通过：%s（未扣款）", evalRes.Error)
+			for i := range evalRes.Evaluations {
+				ev := &evalRes.Evaluations[i]
+				if ev.Eligible || len(evalRes.Evaluations) == 1 {
+					if baseRes.UpstreamSKU == "" {
+						baseRes.UpstreamSKU = ev.Binding.UpstreamSKU
+					}
+					baseRes.Upstream = ev.Upstream
+					baseRes.CostCNY = ev.CostCNY
+					baseRes.MarginCNY = ev.MarginCNY
+					baseRes.Balance = ev.Balance
+					baseRes.Warnings = ev.Warnings
+					break
+				}
+			}
+		}
+
+		writeJSON(w, http.StatusOK, supplierDryRunResponse{
+			DryRunResult:            baseRes,
+			CanonicalWarrantyTier:   evalRes.CanonicalWarrantyTier,
+			CanonicalDeliveryMethod: evalRes.CanonicalDeliveryMethod,
+			SelectedBinding:         evalRes.Selected,
+			BindingEvaluations:      evalRes.Evaluations,
+		})
 	case "webhook":
 		s.runTestProductWebhook(w, r, prod, amount)
 	case "stock":

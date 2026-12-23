@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -75,6 +77,7 @@ type ProductProbeResult struct {
 
 // RunReport summarizes a single watchdog sweep.
 type RunReport struct {
+	ProbeOnly       bool                 `json:"probe_only,omitempty"`
 	Checked         int                  `json:"checked"`
 	Alerted         int                  `json:"alerted"`
 	Downshelved     int                  `json:"downshelved"`
@@ -157,8 +160,15 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 	if w == nil || w.Store == nil || w.Store.DB == nil {
 		return nil, fmt.Errorf("watchdog store is nil")
 	}
-	_ = db.EnsurePhase2Migrations(ctx, w.Store.DB)
-	_ = db.EnsureAutopilotMigrations(ctx, w.Store.DB)
+	if err := db.EnsurePhase2Migrations(ctx, w.Store.DB); err != nil {
+		return nil, fmt.Errorf("ensure phase2 migrations: %w", err)
+	}
+	if err := db.EnsureAutopilotMigrations(ctx, w.Store.DB); err != nil {
+		return nil, fmt.Errorf("ensure autopilot migrations: %w", err)
+	}
+	if err := db.EnsureP2Migrations(ctx, w.Store.DB); err != nil {
+		return nil, fmt.Errorf("ensure p2 migrations: %w", err)
+	}
 
 	globalStrategy := ""
 	if raw, found, _ := w.Store.GetSetting(ctx, "watchdog_oos_strategy", ""); found {
@@ -196,19 +206,23 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 	}
 
 	rows, err := w.Store.Reader().QueryContext(ctx, `
-		SELECT id, sku_code, name, default_price_cny, supplier_id, upstream_sku,
-		       margin_guard, min_profit_cny, max_cost_cny, auto_downshelf_on_oos,
-		       COALESCE(oos_strategy, ''), COALESCE(oos_hike_price_cny, 0),
-		       price_ref_cost_cny, COALESCE(oos_streak, 0),
-		       COALESCE(cost_drop_guard_pct, 40), COALESCE(refund_breaker_rate, 0.20),
-		       COALESCE(upstream_gone_streak, 0), upstream_gone_since
-		FROM products
-		WHERE active = 1
-		  AND archived_at IS NULL
-		  AND LOWER(delivery_mode) = 'supplier'
-		  AND supplier_id IS NOT NULL
-		  AND TRIM(upstream_sku) != ''
-		ORDER BY id ASC
+		SELECT p.id, p.sku_code, p.name, p.default_price_cny, p.supplier_id, p.upstream_sku,
+		       COALESCE(p.delivery_method, ''),
+		       p.margin_guard, p.min_profit_cny, p.max_cost_cny, p.auto_downshelf_on_oos,
+		       COALESCE(p.oos_strategy, ''), COALESCE(p.oos_hike_price_cny, 0),
+		       p.price_ref_cost_cny, COALESCE(p.oos_streak, 0),
+		       COALESCE(p.cost_drop_guard_pct, 40), COALESCE(p.refund_breaker_rate, 0.20),
+		       COALESCE(p.upstream_gone_streak, 0), p.upstream_gone_since,
+		       COALESCE(p.warranty_type, ''), COALESCE(p.supplier_params_json, '{}')
+		FROM products p
+		WHERE p.active = 1
+		  AND p.archived_at IS NULL
+		  AND LOWER(p.delivery_mode) = 'supplier'
+		  AND (
+		      EXISTS (SELECT 1 FROM product_supplier_bindings psb WHERE psb.product_id = p.id)
+		      OR (p.supplier_id IS NOT NULL AND TRIM(COALESCE(p.upstream_sku, '')) != '')
+		  )
+		ORDER BY p.id ASC
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("query supplier products: %w", err)
@@ -216,6 +230,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 	defer rows.Close()
 
 	var products []db.Product
+	var prodIDs []int64
 	for rows.Next() {
 		var (
 			p          db.Product
@@ -226,10 +241,12 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 		)
 		if err := rows.Scan(
 			&p.ID, &p.SKUCode, &p.Name, &p.DefaultPriceCNY, &supplierID, &p.UpstreamSKU,
+			&p.DeliveryMethod,
 			&p.MarginGuard, &p.MinProfitCNY, &maxCost, &p.AutoDownshelfOnOOS,
 			&p.OOSStrategy, &p.OOSHikePriceCNY, &priceRef, &p.OOSStreak,
 			&p.CostDropGuardPct, &p.RefundBreakerRate,
 			&p.UpstreamGoneStreak, &goneSince,
+			&p.WarrantyType, &p.SupplierParamsJSON,
 		); err != nil {
 			return nil, fmt.Errorf("scan product: %w", err)
 		}
@@ -251,24 +268,64 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			p.PriceRefCostCNY = &v
 		}
 		products = append(products, p)
+		prodIDs = append(prodIDs, p.ID)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
-	report := &RunReport{Results: make([]ProductProbeResult, 0, len(products))}
+	bindingsByProduct, err := w.Store.ListProductSupplierBindingsBatch(ctx, prodIDs)
+	if err != nil {
+		return nil, fmt.Errorf("load product_supplier_bindings: %w", err)
+	}
+
+	report := &RunReport{ProbeOnly: runOpts.ProbeOnly, Results: make([]ProductProbeResult, 0, len(products))}
 	supCache := make(map[int64]*db.Supplier, 4)
+	adapterCache := make(map[int64]types.SupplierAdapter, 4)
+	supBalCache := make(map[int64]watchdogBalanceCheck, 4)
 
 	for _, prod := range products {
-		if prod.SupplierID == nil {
+		allBindings := bindingsByProduct[prod.ID]
+		if len(allBindings) > 1 {
+			probe, ok := w.probeMultiSourceProduct(
+				ctx, prod, allBindings, runOpts,
+				globalStrategy, globalHikePrice, followMaxRatio, oosConfirmCount, cooldownDays,
+				supCache, adapterCache, supBalCache, report,
+			)
+			if ok {
+				report.Results = append(report.Results, probe)
+			}
 			continue
 		}
-		sup, cached := supCache[*prod.SupplierID]
+
+		// Single-binding or legacy 1:1 path (preserves exact single-binding behavior).
+		var singleBinding *db.ProductSupplierBinding
+		supIDPtr := prod.SupplierID
+		upSKU := strings.TrimSpace(prod.UpstreamSKU)
+		if len(allBindings) == 1 {
+			b := allBindings[0]
+			if !b.Enabled || !b.Verified {
+				continue
+			}
+			canonWT, canonDM := db.ResolveProductCanonicalSpec(&prod, allBindings)
+			normWT, wtOK := db.NormalizeWarrantyTier(b.WarrantyTier)
+			normDM := db.NormalizeDeliveryMethod(b.DeliveryMethod)
+			if !wtOK || normWT != canonWT || normDM == "" || normDM != canonDM {
+				continue
+			}
+			singleBinding = &b
+			supIDPtr = &b.SupplierID
+			upSKU = strings.TrimSpace(b.UpstreamSKU)
+		}
+		if supIDPtr == nil || upSKU == "" {
+			continue
+		}
+		sup, cached := supCache[*supIDPtr]
 		if !cached {
 			var sErr error
-			sup, sErr = w.loadSupplier(ctx, *prod.SupplierID)
+			sup, sErr = w.loadSupplier(ctx, *supIDPtr)
 			if sErr == nil {
-				supCache[*prod.SupplierID] = sup
+				supCache[*supIDPtr] = sup
 			}
 		}
 		if sup == nil || !sup.Enabled {
@@ -289,14 +346,15 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 			SKUCode:         prod.SKUCode,
 			ProductName:     prod.Name,
 			SupplierName:    sup.Name,
-			UpstreamSKU:     prod.UpstreamSKU,
+			UpstreamSKU:     upSKU,
 			DefaultPriceCNY: effSell,
 			OOSStrategy:     effectiveStrategy,
 			OK:              true,
 		}
 
-		nowStr := db.FormatUTCTime(db.NowUTC())
-		up, err := adapter.GetProduct(ctx, prod.UpstreamSKU)
+		nowUTC := db.NowUTC()
+		nowStr := db.FormatUTCTime(nowUTC)
+		up, err := adapter.GetProduct(ctx, upSKU)
 		if err != nil {
 			var se *types.SupplierError
 			if errors.As(err, &se) && se.Code == "not_found" {
@@ -311,6 +369,9 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 				_, _ = w.Store.DB.ExecContext(ctx, `
 					UPDATE products SET upstream_stock = 0, upstream_checked_at = ?, updated_at = ? WHERE id = ?
 				`, nowStr, nowStr, prod.ID)
+				if singleBinding != nil {
+					_ = w.Store.UpdateProductSupplierBindingProbe(ctx, singleBinding.ID, nil, &zero, nowUTC, probe.AlertMessage, nil)
+				}
 			} else {
 				probe.OK = false
 				probe.UpstreamState = UpstreamStateUnknown
@@ -319,21 +380,31 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 				_, _ = w.Store.DB.ExecContext(ctx, `
 					UPDATE products SET upstream_checked_at = ?, updated_at = ? WHERE id = ?
 				`, nowStr, nowStr, prod.ID)
+				if singleBinding != nil {
+					_ = w.Store.UpdateProductSupplierBindingProbe(ctx, singleBinding.ID, nil, nil, nowUTC, probe.AlertMessage, nil)
+				}
 			}
 		} else if up != nil {
 			probe.UpstreamStock = up.Stock
 			probe.UpstreamCost = up.PriceCNY
 			var stockVal any = nil
+			var bindStock *int
 			if up.Stock != nil {
 				stockVal = *up.Stock
+				sv := *up.Stock
+				bindStock = &sv
 			} else if up.InStock != nil && !*up.InStock {
 				zero := 0
 				probe.UpstreamStock = &zero
 				stockVal = 0
+				bindStock = &zero
 			}
 			var costVal any = nil
+			var bindCost *float64
 			if up.PriceCNY != nil {
 				costVal = *up.PriceCNY
+				cv := *up.PriceCNY
+				bindCost = &cv
 			}
 			_, _ = w.Store.DB.ExecContext(ctx, `
 				UPDATE products
@@ -359,7 +430,7 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 					stockDesc = fmt.Sprintf("%d", *up.Stock)
 				}
 				probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游断货 (stock=%s)", prod.Name, prod.SKUCode, stockDesc)
-			case up.PriceCNY != nil && *up.PriceCNY > 0 && prod.PriceRefCostCNY != nil && *prod.PriceRefCostCNY > 0 && prod.CostDropGuardPct > 0 &&
+			case up.PriceCNY != nil && *up.PriceCNY >= 0 && prod.PriceRefCostCNY != nil && *prod.PriceRefCostCNY > 0 && prod.CostDropGuardPct > 0 &&
 				((*prod.PriceRefCostCNY-*up.PriceCNY)/(*prod.PriceRefCostCNY))*100.0 > prod.CostDropGuardPct+1e-9:
 				dropPct := ((*prod.PriceRefCostCNY - *up.PriceCNY) / (*prod.PriceRefCostCNY)) * 100.0
 				probe.OK = false
@@ -378,6 +449,9 @@ func (w *Watchdog) RunOnceWithOptions(ctx context.Context, runOpts RunOptions) (
 					probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游成本 ¥%.2f 击穿毛利底线（售价 ¥%.2f，最低毛利 ¥%.2f）",
 						prod.Name, prod.SKUCode, *up.PriceCNY, effSell, prod.MinProfitCNY)
 				}
+			}
+			if singleBinding != nil {
+				_ = w.Store.UpdateProductSupplierBindingProbe(ctx, singleBinding.ID, bindCost, bindStock, nowUTC, probe.AlertMessage, nil)
 			}
 		}
 
@@ -1068,4 +1142,785 @@ func (w *Watchdog) countAvailableLocalCards(ctx context.Context, productID int64
 		productID, nowStr,
 	).Scan(&cnt)
 	return cnt
+}
+
+type watchdogBalanceCheck struct {
+	checked bool
+	bal     *types.BalanceResult
+	err     error
+}
+
+type multiBindingProbe struct {
+	binding db.ProductSupplierBinding
+	sup     *db.Supplier
+	cost    *float64
+	stock   *int
+	reason  string
+	msg     string
+}
+
+func (w *Watchdog) getWatchdogSupplierAndAdapter(
+	ctx context.Context,
+	supID int64,
+	supCache map[int64]*db.Supplier,
+	adapterCache map[int64]types.SupplierAdapter,
+) (*db.Supplier, types.SupplierAdapter) {
+	sup, cached := supCache[supID]
+	if !cached {
+		var sErr error
+		sup, sErr = w.loadSupplier(ctx, supID)
+		if sErr == nil {
+			supCache[supID] = sup
+		}
+	}
+	if sup == nil || !sup.Enabled {
+		return sup, nil
+	}
+	adp, hasAdp := adapterCache[supID]
+	if !hasAdp {
+		var aErr error
+		adp, aErr = suppliers.BuildAdapter(sup, w.SupplierOpts...)
+		if aErr != nil {
+			return sup, nil
+		}
+		adapterCache[supID] = adp
+	}
+	return sup, adp
+}
+
+func (w *Watchdog) checkWatchdogBindingBalance(
+	ctx context.Context,
+	sup *db.Supplier,
+	adapter types.SupplierAdapter,
+	up *types.UpstreamProduct,
+	supBalCache map[int64]watchdogBalanceCheck,
+) (ok bool, msg string) {
+	if sup == nil || adapter == nil || !adapter.Capabilities().Balance {
+		return true, ""
+	}
+	bc, cached := supBalCache[sup.ID]
+	if !cached {
+		bal, err := adapter.Balance(ctx)
+		bc = watchdogBalanceCheck{checked: true, bal: bal, err: err}
+		supBalCache[sup.ID] = bc
+	}
+	if bc.err != nil || bc.bal == nil || !bc.bal.OK || bc.bal.Amount == nil {
+		return true, ""
+	}
+	bal := bc.bal
+	balCurr := strings.ToUpper(strings.TrimSpace(bal.Currency))
+	if balCurr == "" {
+		balCurr = "CNY"
+	}
+	fx := 1.0
+	if ga, ok := adapter.(*suppliers.GenericHTTPAdapter); ok {
+		fx = ga.FXRate()
+		if balCurr != "CNY" && fx <= 1.0 {
+			fx = 7.1
+		}
+	} else if balCurr != "CNY" {
+		fx = 7.1
+	}
+
+	isFreeItem := up != nil && up.Price != nil && *up.Price <= 0
+	if *bal.Amount <= 0 && !isFreeItem {
+		return false, fmt.Sprintf("供货商 %s 账户余额不足 (%.2f %s)", sup.Name, *bal.Amount, balCurr)
+	}
+	if up != nil && up.Price != nil {
+		upCurr := strings.ToUpper(strings.TrimSpace(up.Currency))
+		if upCurr == "" || upCurr == balCurr {
+			if *bal.Amount+1e-9 < *up.Price {
+				return false, fmt.Sprintf("供货商 %s 余额不足（%.2f %s < 需 %.2f %s）", sup.Name, *bal.Amount, balCurr, *up.Price, up.Currency)
+			}
+		} else if up.PriceCNY != nil && *up.PriceCNY > 0 {
+			balCNY := suppliers.ConvertToCNY(*bal.Amount, balCurr, fx)
+			if balCNY+1e-9 < *up.PriceCNY {
+				return false, fmt.Sprintf("供货商 %s 余额不足（%.2f %s ≈ ¥%.2f < 需 ¥%.2f）", sup.Name, *bal.Amount, balCurr, balCNY, *up.PriceCNY)
+			}
+		}
+	} else if up != nil && up.PriceCNY != nil && *up.PriceCNY > 0 {
+		balCNY := suppliers.ConvertToCNY(*bal.Amount, balCurr, fx)
+		if balCNY+1e-9 < *up.PriceCNY {
+			return false, fmt.Sprintf("供货商 %s 余额不足（%.2f %s ≈ ¥%.2f < 需 ¥%.2f）", sup.Name, *bal.Amount, balCurr, balCNY, *up.PriceCNY)
+		}
+	}
+	return true, ""
+}
+
+func sortMultiBindingProbes(list []multiBindingProbe) {
+	sort.SliceStable(list, func(i, j int) bool {
+		a, b := list[i], list[j]
+		if a.cost != nil && b.cost == nil {
+			return true
+		}
+		if a.cost == nil && b.cost != nil {
+			return false
+		}
+		if a.cost != nil && b.cost != nil {
+			if math.Abs(*a.cost-*b.cost) > 1e-9 {
+				return *a.cost < *b.cost
+			}
+		}
+		if a.binding.Priority != b.binding.Priority {
+			return a.binding.Priority < b.binding.Priority
+		}
+		return a.binding.ID < b.binding.ID
+	})
+}
+
+func (w *Watchdog) switchActiveProductSource(
+	ctx context.Context,
+	prod *db.Product,
+	best multiBindingProbe,
+	nowStr string,
+) (bool, error) {
+	if prod == nil {
+		return false, nil
+	}
+	oldSupID := int64(0)
+	if prod.SupplierID != nil {
+		oldSupID = *prod.SupplierID
+	}
+	oldSKU := strings.TrimSpace(prod.UpstreamSKU)
+	newSKU := strings.TrimSpace(best.binding.UpstreamSKU)
+	if oldSupID == best.binding.SupplierID && oldSKU == newSKU {
+		return false, nil
+	}
+
+	params := strings.TrimSpace(best.binding.SupplierParamsJSON)
+	if params == "" {
+		params = "{}"
+	}
+	if _, err := w.Store.DB.ExecContext(ctx, `
+		UPDATE products
+		SET supplier_id = ?, upstream_sku = ?, supplier_params_json = ?, updated_at = ?
+		WHERE id = ?
+	`, best.binding.SupplierID, newSKU, params, nowStr, prod.ID); err != nil {
+		return false, fmt.Errorf("switch active product source for product %d: %w", prod.ID, err)
+	}
+
+	newSupID := best.binding.SupplierID
+	prod.SupplierID = &newSupID
+	prod.UpstreamSKU = newSKU
+	prod.SupplierParamsJSON = params
+
+	costLabel := "未知"
+	if best.cost != nil {
+		costLabel = fmt.Sprintf("¥%.2f", *best.cost)
+	}
+	supName := fmt.Sprintf("#%d", best.binding.SupplierID)
+	if best.sup != nil && best.sup.Name != "" {
+		supName = best.sup.Name
+	}
+	detail := fmt.Sprintf("商品 %s (%s) 货源切换: supplier #%d (%s) -> %s #%d (%s, 成本 %s)",
+		prod.Name, prod.SKUCode, oldSupID, oldSKU, supName, best.binding.SupplierID, newSKU, costLabel)
+	if err := w.Store.LogAudit(ctx, "watchdog", "watchdog.source_switch", detail); err != nil {
+		slog.Warn("log watchdog.source_switch failed", "product_id", prod.ID, "error", err)
+	}
+	return true, nil
+}
+
+func (w *Watchdog) probeMultiSourceProduct(
+	ctx context.Context,
+	prod db.Product,
+	allBindings []db.ProductSupplierBinding,
+	runOpts RunOptions,
+	globalStrategy string,
+	globalHikePrice float64,
+	followMaxRatio float64,
+	oosConfirmCount int,
+	cooldownDays int,
+	supCache map[int64]*db.Supplier,
+	adapterCache map[int64]types.SupplierAdapter,
+	supBalCache map[int64]watchdogBalanceCheck,
+	report *RunReport,
+) (ProductProbeResult, bool) {
+	effectiveStrategy := resolveOOSStrategy(prod, globalStrategy)
+	effSell := w.effectiveSellPrice(ctx, prod.ID, prod.DefaultPriceCNY)
+	hadOnline := w.hasOnlineBoundItem(ctx, prod.ID)
+
+	canonWT, canonDM := db.ResolveProductCanonicalSpec(&prod, allBindings)
+
+	type eligiblePair struct {
+		binding db.ProductSupplierBinding
+		sup     *db.Supplier
+		adp     types.SupplierAdapter
+	}
+	var eligible []eligiblePair
+	for _, b := range allBindings {
+		if !b.Enabled || !b.Verified {
+			continue
+		}
+		cleanSKU := strings.TrimSpace(b.UpstreamSKU)
+		if cleanSKU == "" {
+			continue
+		}
+		normWT, wtOK := db.NormalizeWarrantyTier(b.WarrantyTier)
+		normDM := db.NormalizeDeliveryMethod(b.DeliveryMethod)
+		if !wtOK || normWT != canonWT || normDM == "" || normDM != canonDM {
+			continue
+		}
+		sup, adp := w.getWatchdogSupplierAndAdapter(ctx, b.SupplierID, supCache, adapterCache)
+		if sup == nil || !sup.Enabled || adp == nil || !adp.Capabilities().PriceLookup {
+			continue
+		}
+		eligible = append(eligible, eligiblePair{binding: b, sup: sup, adp: adp})
+	}
+
+	probe := ProductProbeResult{
+		ProductID:       prod.ID,
+		SKUCode:         prod.SKUCode,
+		ProductName:     prod.Name,
+		UpstreamSKU:     prod.UpstreamSKU,
+		DefaultPriceCNY: effSell,
+		OOSStrategy:     effectiveStrategy,
+		OK:              true,
+	}
+	if prod.SupplierID != nil {
+		if sup, ok := supCache[*prod.SupplierID]; ok && sup != nil {
+			probe.SupplierName = sup.Name
+		}
+	}
+
+	if len(eligible) == 0 {
+		report.Checked++
+		report.Alerted++
+		probe.OK = false
+		probe.UpstreamState = UpstreamStateUnknown
+		probe.AlertReason = "no_eligible_binding"
+		probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 无可用的已验证同规格供货商绑定", prod.Name, prod.SKUCode)
+		if !runOpts.ProbeOnly {
+			md := fmt.Sprintf("**货源巡检告警**\n- SKU：`%s` (%s)\n- 原因：%s", prod.SKUCode, prod.Name, probe.AlertMessage)
+			w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
+		}
+		return probe, true
+	}
+
+	report.Checked++
+	var (
+		validHealthy    []multiBindingProbe
+		costBreached    []multiBindingProbe
+		costDropBlocked []multiBindingProbe
+		balanceEmpty    []multiBindingProbe
+		oosList         []multiBindingProbe
+		goneList        []multiBindingProbe
+		unknownList     []multiBindingProbe
+	)
+
+	nowUTC := db.NowUTC()
+	nowStr := db.FormatUTCTime(nowUTC)
+
+	for _, ep := range eligible {
+		b := ep.binding
+		sup := ep.sup
+		adp := ep.adp
+		upSKU := strings.TrimSpace(b.UpstreamSKU)
+
+		up, err := adp.GetProduct(ctx, upSKU)
+		if err != nil {
+			var se *types.SupplierError
+			if errors.As(err, &se) && se.Code == "not_found" {
+				zero := 0
+				msg := fmt.Sprintf("商品 %s (%s) 绑定 %s/%s 不存在或已下架 (HTTP 404)", prod.Name, prod.SKUCode, sup.Name, upSKU)
+				goneList = append(goneList, multiBindingProbe{binding: b, sup: sup, stock: &zero, reason: "not_found", msg: msg})
+				if uErr := w.Store.UpdateProductSupplierBindingProbe(ctx, b.ID, nil, &zero, nowUTC, msg, nil); uErr != nil {
+					slog.Warn("update binding probe failed", "binding_id", b.ID, "error", uErr)
+				}
+			} else {
+				msg := fmt.Sprintf("商品 %s (%s) 绑定 %s/%s 巡检失败: %v", prod.Name, prod.SKUCode, sup.Name, upSKU, err)
+				unknownList = append(unknownList, multiBindingProbe{binding: b, sup: sup, reason: "lookup_failed", msg: msg})
+				if uErr := w.Store.UpdateProductSupplierBindingProbe(ctx, b.ID, nil, nil, nowUTC, msg, nil); uErr != nil {
+					slog.Warn("update binding probe failed", "binding_id", b.ID, "error", uErr)
+				}
+			}
+			continue
+		}
+		if up == nil {
+			msg := fmt.Sprintf("商品 %s (%s) 绑定 %s/%s 返回空数据", prod.Name, prod.SKUCode, sup.Name, upSKU)
+			unknownList = append(unknownList, multiBindingProbe{binding: b, sup: sup, reason: "lookup_failed", msg: msg})
+			if uErr := w.Store.UpdateProductSupplierBindingProbe(ctx, b.ID, nil, nil, nowUTC, msg, nil); uErr != nil {
+				slog.Warn("update binding probe failed", "binding_id", b.ID, "error", uErr)
+			}
+			continue
+		}
+
+		var bindStock *int
+		if up.Stock != nil {
+			sv := *up.Stock
+			bindStock = &sv
+		} else if up.InStock != nil && !*up.InStock {
+			zero := 0
+			bindStock = &zero
+		}
+		var bindCost *float64
+		if up.PriceCNY != nil {
+			cv := *up.PriceCNY
+			bindCost = &cv
+		}
+
+		isOOS := (up.InStock != nil && !*up.InStock) || (up.Stock != nil && *up.Stock <= 0)
+		var probeErr string
+		switch {
+		case isOOS:
+			stockDesc := "0"
+			if up.Stock != nil {
+				stockDesc = fmt.Sprintf("%d", *up.Stock)
+			}
+			probeErr = fmt.Sprintf("商品 %s (%s) 绑定 %s/%s 上游断货 (stock=%s)", prod.Name, prod.SKUCode, sup.Name, upSKU, stockDesc)
+			oosList = append(oosList, multiBindingProbe{binding: b, sup: sup, cost: bindCost, stock: bindStock, reason: "out_of_stock", msg: probeErr})
+
+		default:
+			balOK, balMsg := w.checkWatchdogBindingBalance(ctx, sup, adp, up, supBalCache)
+			if !balOK {
+				probeErr = balMsg
+				balanceEmpty = append(balanceEmpty, multiBindingProbe{binding: b, sup: sup, cost: bindCost, stock: bindStock, reason: "insufficient_balance", msg: probeErr})
+			} else if up.PriceCNY != nil && *up.PriceCNY >= 0 && prod.PriceRefCostCNY != nil && *prod.PriceRefCostCNY > 0 && prod.CostDropGuardPct > 0 &&
+				((*prod.PriceRefCostCNY-*up.PriceCNY)/(*prod.PriceRefCostCNY))*100.0 > prod.CostDropGuardPct+1e-9 {
+				dropPct := ((*prod.PriceRefCostCNY - *up.PriceCNY) / (*prod.PriceRefCostCNY)) * 100.0
+				probeErr = fmt.Sprintf("商品 %s (%s) 绑定 %s/%s 成本异常暴跌 %.1f%%（基准 ¥%.2f → ¥%.2f，阈值 %.0f%%），已拦截",
+					prod.Name, prod.SKUCode, sup.Name, upSKU, dropPct, *prod.PriceRefCostCNY, *up.PriceCNY, prod.CostDropGuardPct)
+				costDropBlocked = append(costDropBlocked, multiBindingProbe{binding: b, sup: sup, cost: bindCost, stock: bindStock, reason: "cost_drop_anomaly", msg: probeErr})
+			} else if up.PriceCNY != nil && prod.MaxCostCNY != nil && *up.PriceCNY > *prod.MaxCostCNY+1e-9 {
+				probeErr = fmt.Sprintf("商品 %s (%s) 上游成本 ¥%.2f 超过成本上限 ¥%.2f", prod.Name, prod.SKUCode, *up.PriceCNY, *prod.MaxCostCNY)
+				costBreached = append(costBreached, multiBindingProbe{binding: b, sup: sup, cost: bindCost, stock: bindStock, reason: "max_cost_breached", msg: probeErr})
+			} else if up.PriceCNY != nil && prod.MarginGuard && effSell > 0 && *up.PriceCNY > effSell-prod.MinProfitCNY+1e-9 {
+				probeErr = fmt.Sprintf("商品 %s (%s) 上游成本 ¥%.2f 击穿毛利底线（售价 ¥%.2f，最低毛利 ¥%.2f）",
+					prod.Name, prod.SKUCode, *up.PriceCNY, effSell, prod.MinProfitCNY)
+				costBreached = append(costBreached, multiBindingProbe{binding: b, sup: sup, cost: bindCost, stock: bindStock, reason: "min_profit_breached", msg: probeErr})
+			} else {
+				validHealthy = append(validHealthy, multiBindingProbe{binding: b, sup: sup, cost: bindCost, stock: bindStock})
+			}
+		}
+
+		if uErr := w.Store.UpdateProductSupplierBindingProbe(ctx, b.ID, bindCost, bindStock, nowUTC, probeErr, nil); uErr != nil {
+			slog.Warn("update binding probe failed", "binding_id", b.ID, "error", uErr)
+		}
+	}
+
+	sortMultiBindingProbes(validHealthy)
+	sortMultiBindingProbes(costBreached)
+
+	// 1. At least one valid healthy binding exists -> pick cheapest, switch if needed, recover OOS/streak!
+	if len(validHealthy) > 0 {
+		best := validHealthy[0]
+		trueVal := true
+		probe.OK = true
+		probe.UpstreamState = UpstreamStateHealthy
+		probe.InStock = &trueVal
+		probe.UpstreamStock = best.stock
+		probe.UpstreamCost = best.cost
+		probe.SupplierName = best.sup.Name
+		probe.UpstreamSKU = strings.TrimSpace(best.binding.UpstreamSKU)
+
+		var stockVal any = nil
+		if best.stock != nil {
+			stockVal = *best.stock
+		}
+		var costVal any = nil
+		if best.cost != nil {
+			costVal = *best.cost
+		}
+		if _, uErr := w.Store.DB.ExecContext(ctx, `
+			UPDATE products
+			SET upstream_stock = ?, upstream_cost_cny = ?, upstream_checked_at = ?, updated_at = ?
+			WHERE id = ?
+		`, stockVal, costVal, nowStr, nowStr, prod.ID); uErr != nil {
+			slog.Warn("update product telemetry failed", "product_id", prod.ID, "error", uErr)
+		}
+
+		oldSupName := ""
+		if prod.SupplierID != nil {
+			if s, ok := supCache[*prod.SupplierID]; ok && s != nil {
+				oldSupName = s.Name
+			}
+		}
+		oldSKU := strings.TrimSpace(prod.UpstreamSKU)
+		switched, swErr := w.switchActiveProductSource(ctx, &prod, best, nowStr)
+		if swErr != nil {
+			slog.Warn("switch active product source failed", "product_id", prod.ID, "error", swErr)
+		} else if switched && !runOpts.ProbeOnly {
+			costText := "未知"
+			if best.cost != nil {
+				costText = fmt.Sprintf("¥%.2f", *best.cost)
+			}
+			md := fmt.Sprintf("**货源自动切换**\n- SKU：`%s` (%s)\n- 原货源：%s (`%s`)\n- 新货源：%s (`%s`，成本 %s)",
+				prod.SKUCode, prod.Name, oldSupName, oldSKU, best.sup.Name, probe.UpstreamSKU, costText)
+			w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源自动切换", md)
+		}
+
+		if prod.OOSStreak > 0 {
+			_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
+		}
+		if prod.UpstreamGoneStreak > 0 || prod.UpstreamGoneSince != nil {
+			ResetUpstreamGone(ctx, w.Store, prod.ID)
+		}
+		if best.cost != nil && *best.cost > 0 && prod.PriceRefCostCNY == nil {
+			_, _ = w.Store.DB.ExecContext(ctx, `
+				UPDATE products SET price_ref_cost_cny = ? WHERE id = ? AND price_ref_cost_cny IS NULL
+			`, *best.cost, prod.ID)
+		}
+		if !runOpts.ProbeOnly {
+			w.runRecovery(ctx, prod, &probe, report)
+		}
+		return probe, true
+	}
+
+	// 2. Zero valid healthy bindings:
+	probe.OK = false
+	report.Alerted++
+
+	localCards := w.countAvailableLocalCards(ctx, prod.ID)
+	if localCards > 0 {
+		// Existing hybrid local card fallback: never hike 999 / downshelf while local cards remain.
+		switch {
+		case len(costBreached) > 0:
+			best := costBreached[0]
+			trueVal := true
+			probe.SupplierName = best.sup.Name
+			probe.UpstreamSKU = strings.TrimSpace(best.binding.UpstreamSKU)
+			probe.UpstreamCost = best.cost
+			probe.UpstreamStock = best.stock
+			probe.InStock = &trueVal
+			probe.UpstreamState = UpstreamStateHealthy
+			probe.AlertReason = best.reason
+			probe.AlertMessage = best.msg
+		case len(oosList) > 0:
+			f := false
+			zero := 0
+			probe.InStock = &f
+			probe.UpstreamStock = &zero
+			probe.UpstreamState = UpstreamStateOOS
+			probe.AlertReason = "out_of_stock"
+			probe.AlertMessage = oosList[0].msg
+		case len(goneList) == len(eligible):
+			f := false
+			zero := 0
+			probe.InStock = &f
+			probe.UpstreamStock = &zero
+			probe.UpstreamState = UpstreamStateGone
+			probe.AlertReason = "not_found"
+			probe.AlertMessage = goneList[0].msg
+		case len(balanceEmpty) > 0:
+			probe.UpstreamState = UpstreamStateUnknown
+			probe.AlertReason = "insufficient_balance"
+			probe.AlertMessage = balanceEmpty[0].msg
+		case len(costDropBlocked) > 0:
+			probe.UpstreamState = UpstreamStateHealthy
+			probe.AlertReason = "cost_drop_anomaly"
+			probe.AlertMessage = costDropBlocked[0].msg
+			report.CostDropBlocked++
+		default:
+			probe.UpstreamState = UpstreamStateUnknown
+			probe.AlertReason = "lookup_failed"
+			if len(unknownList) > 0 {
+				probe.AlertMessage = unknownList[0].msg
+			}
+		}
+
+		if prod.OOSStreak > 0 {
+			_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
+		}
+		if prod.UpstreamGoneStreak > 0 || prod.UpstreamGoneSince != nil {
+			ResetUpstreamGone(ctx, w.Store, prod.ID)
+		}
+		if !runOpts.ProbeOnly {
+			w.runRecovery(ctx, prod, &probe, report)
+			if probe.PriceRestoredCount > 0 || probe.RelistedCount > 0 {
+				probe.AlertMessage = fmt.Sprintf("%s（本地卡密余 %d 张，继续使用卡密发货，已恢复原价）", probe.AlertMessage, localCards)
+			} else {
+				probe.AlertMessage = fmt.Sprintf("%s（本地卡密余 %d 张，继续使用卡密发货）", probe.AlertMessage, localCards)
+			}
+			md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
+				prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
+			w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
+		}
+		return probe, true
+	}
+
+	// 2a. Cost-breached in-stock eligible binding exists -> follow price on cheapest one.
+	if len(costBreached) > 0 {
+		best := costBreached[0]
+		trueVal := true
+		probe.SupplierName = best.sup.Name
+		probe.UpstreamSKU = strings.TrimSpace(best.binding.UpstreamSKU)
+		probe.UpstreamCost = best.cost
+		probe.UpstreamStock = best.stock
+		probe.InStock = &trueVal
+		probe.UpstreamState = UpstreamStateHealthy
+		probe.AlertReason = best.reason
+		probe.AlertMessage = best.msg
+
+		var stockVal any = nil
+		if best.stock != nil {
+			stockVal = *best.stock
+		}
+		var costVal any = nil
+		if best.cost != nil {
+			costVal = *best.cost
+		}
+		_, _ = w.Store.DB.ExecContext(ctx, `
+			UPDATE products
+			SET upstream_stock = ?, upstream_cost_cny = ?, upstream_checked_at = ?, updated_at = ?
+			WHERE id = ?
+		`, stockVal, costVal, nowStr, nowStr, prod.ID)
+
+		if prod.OOSStreak > 0 {
+			_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
+		}
+		if prod.UpstreamGoneStreak > 0 || prod.UpstreamGoneSince != nil {
+			ResetUpstreamGone(ctx, w.Store, prod.ID)
+		}
+
+		if !runOpts.ProbeOnly {
+			if (effectiveStrategy == "price_hike" || effectiveStrategy == "downshelf") && best.cost != nil && *best.cost > 0 {
+				newCost := *best.cost
+				newPrice, ratio, newMaxCost, ok, reason := computeFollowPrice(
+					effSell, newCost, prod.MinProfitCNY,
+					prod.PriceRefCostCNY, prod.MaxCostCNY, followMaxRatio,
+				)
+				if ok {
+					nowFollow := db.FormatUTCTime(db.NowUTC())
+					if prod.DefaultPriceCNY > 0 {
+						if newMaxCost != nil {
+							_, _ = w.Store.DB.ExecContext(ctx, `
+								UPDATE products
+								SET default_price_cny = ?, max_cost_cny = ?, price_ref_cost_cny = ?, updated_at = ?
+								WHERE id = ?
+							`, newPrice, *newMaxCost, newCost, nowFollow, prod.ID)
+						} else {
+							_, _ = w.Store.DB.ExecContext(ctx, `
+								UPDATE products
+								SET default_price_cny = ?, price_ref_cost_cny = ?, updated_at = ?
+								WHERE id = ?
+							`, newPrice, newCost, nowFollow, prod.ID)
+						}
+					} else {
+						if newMaxCost != nil {
+							_, _ = w.Store.DB.ExecContext(ctx, `
+								UPDATE products
+								SET max_cost_cny = ?, price_ref_cost_cny = ?, updated_at = ?
+								WHERE id = ?
+							`, *newMaxCost, newCost, nowFollow, prod.ID)
+						} else {
+							_, _ = w.Store.DB.ExecContext(ctx, `
+								UPDATE products
+								SET price_ref_cost_cny = ?, updated_at = ?
+								WHERE id = ?
+							`, newCost, nowFollow, prod.ID)
+						}
+					}
+
+					if switched, swErr := w.switchActiveProductSource(ctx, &prod, best, nowFollow); swErr != nil {
+						slog.Warn("switch source on cost follow failed", "product_id", prod.ID, "error", swErr)
+					} else if switched {
+						// Clear stale OOS flags across items bound to this product after source switch.
+						_, _ = w.Store.DB.ExecContext(ctx, `
+							UPDATE platform_items
+							SET oos_downshelved = 0, oos_downshelved_at = NULL
+							WHERE product_id = ? AND COALESCE(oos_downshelved, 0) = 1
+						`, prod.ID)
+					}
+
+					if w.RepriceFn != nil {
+						nowRepriceUTC := db.NowUTC()
+						items, qErr := w.loadOnlineBoundItems(ctx, prod.ID)
+						if qErr == nil {
+							for i := range items {
+								item := items[i]
+								basePrice := item.PriceCNY
+								wasProtected := item.OOSProtected && item.PreOOSPriceCNY != nil && *item.PreOOSPriceCNY > 0
+								if wasProtected {
+									basePrice = *item.PreOOSPriceCNY
+								}
+								isEmergencyLoss := basePrice-prod.MinProfitCNY < newCost-1e-9
+								if !isEmergencyLoss && cooldownDays > 0 && item.LastCoreEditAt != nil && nowRepriceUTC.Sub(*item.LastCoreEditAt) < time.Duration(cooldownDays)*24*time.Hour {
+									probe.CooldownSkippedCount++
+									continue
+								}
+								itemNew := roundPriceUp(math.Max(basePrice*ratio, newCost+prod.MinProfitCNY))
+								if rpErr := w.RepriceFn(ctx, &item, itemNew); rpErr == nil {
+									nowItem := db.FormatUTCTime(db.NowUTC())
+									_, _ = w.Store.DB.ExecContext(ctx, `
+										UPDATE platform_items
+										SET price_cny = ?, oos_protected = 0, pre_oos_price_cny = NULL, oos_protected_at = NULL,
+										    oos_downshelved = 0, oos_downshelved_at = NULL, last_core_edit_at = ?, updated_at = ?
+										WHERE id = ?
+									`, itemNew, nowItem, nowItem, item.ID)
+									probe.PriceFollowedCount++
+									report.PriceFollowed++
+								}
+							}
+						}
+					}
+
+					fp := newPrice
+					probe.FollowPriceCNY = &fp
+					probe.FollowRatio = ratio
+					probe.DefaultPriceCNY = newPrice
+					probe.AlertMessage = fmt.Sprintf("%s → 已按进货价涨幅自动跟价至 ¥%.2f", probe.AlertMessage, newPrice)
+					if probe.CooldownSkippedCount > 0 {
+						probe.AlertMessage = fmt.Sprintf("%s（%d 个商品处于 %d 天改价冷却期内已跳过）", probe.AlertMessage, probe.CooldownSkippedCount, cooldownDays)
+					}
+					oldCostStr := "基准"
+					if prod.PriceRefCostCNY != nil && *prod.PriceRefCostCNY > 0 {
+						oldCostStr = fmt.Sprintf("¥%.2f", *prod.PriceRefCostCNY)
+					} else if prod.MaxCostCNY != nil && *prod.MaxCostCNY > 0 {
+						oldCostStr = fmt.Sprintf("¥%.2f", *prod.MaxCostCNY)
+					}
+					md := fmt.Sprintf("**成本上涨自动跟价**\n- SKU：`%s` (%s)\n- 进货价：%s → ¥%.2f\n- 售价：¥%.2f → ¥%.2f（涨幅 +%.1f%%）\n- 同步改价在售商品数：%d\n- 冷却期跳过商品数：%d",
+						prod.SKUCode, prod.Name, oldCostStr, newCost, effSell, newPrice, (ratio-1)*100, probe.PriceFollowedCount, probe.CooldownSkippedCount)
+					w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "成本上涨自动跟价", md)
+				} else {
+					if reason != "" {
+						probe.AlertMessage = fmt.Sprintf("%s（%s）", probe.AlertMessage, reason)
+					}
+					md := fmt.Sprintf("**上游成本异常告警（未自动改价）**\n- SKU：`%s` (%s)\n- 原因：%s",
+						prod.SKUCode, prod.Name, probe.AlertMessage)
+					w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
+				}
+			} else {
+				md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s",
+					prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage)
+				w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
+			}
+		}
+		return probe, true
+	}
+
+	// 2b. All eligible bindings blocked by cost_drop_anomaly -> block & alert.
+	if len(costDropBlocked) == len(eligible) {
+		best := costDropBlocked[0]
+		trueVal := true
+		probe.SupplierName = best.sup.Name
+		probe.UpstreamSKU = strings.TrimSpace(best.binding.UpstreamSKU)
+		probe.UpstreamCost = best.cost
+		probe.UpstreamStock = best.stock
+		probe.InStock = &trueVal
+		probe.UpstreamState = UpstreamStateHealthy
+		probe.AlertReason = "cost_drop_anomaly"
+		probe.AlertMessage = best.msg
+		report.CostDropBlocked++
+
+		_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET upstream_checked_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, prod.ID)
+		if prod.OOSStreak > 0 {
+			_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = 0 WHERE id = ?`, prod.ID)
+		}
+		if prod.UpstreamGoneStreak > 0 || prod.UpstreamGoneSince != nil {
+			ResetUpstreamGone(ctx, w.Store, prod.ID)
+		}
+		if !runOpts.ProbeOnly {
+			md := fmt.Sprintf("**上游成本异常暴跌拦截**\n- SKU：`%s` (%s)\n- 原因：%s\n- 处理：已保留原基准成本与售价，请人工核实是否错价或异常货源",
+				prod.SKUCode, prod.Name, probe.AlertMessage)
+			w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "上游成本暴跌拦截", md)
+		}
+		return probe, true
+	}
+
+	// 2c. All eligible bindings are OOS or Gone (0 unknown, 0 balanceEmpty, 0 costDropBlocked).
+	if len(oosList)+len(goneList) == len(eligible) {
+		zero := 0
+		f := false
+		probe.InStock = &f
+		probe.UpstreamStock = &zero
+		_, _ = w.Store.DB.ExecContext(ctx, `
+			UPDATE products SET upstream_stock = 0, upstream_checked_at = ?, updated_at = ? WHERE id = ?
+		`, nowStr, nowStr, prod.ID)
+
+		if len(goneList) == len(eligible) {
+			probe.UpstreamState = UpstreamStateGone
+			probe.AlertReason = "not_found"
+			probe.AlertMessage = goneList[0].msg
+			RecordUpstreamGone(ctx, w.Store, prod.ID, nowUTC)
+		} else {
+			probe.UpstreamState = UpstreamStateOOS
+			probe.AlertReason = "out_of_stock"
+			probe.AlertMessage = oosList[0].msg
+			if prod.UpstreamGoneStreak > 0 || prod.UpstreamGoneSince != nil {
+				ResetUpstreamGone(ctx, w.Store, prod.ID)
+			}
+		}
+
+		if !runOpts.ProbeOnly {
+			newStreak := prod.OOSStreak + 1
+			_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET oos_streak = ? WHERE id = ?`, newStreak, prod.ID)
+			if newStreak < oosConfirmCount {
+				probe.Debounced = true
+				probe.AlertMessage = fmt.Sprintf("%s（断货防抖第 %d/%d 次，暂不触发改价/下架）", probe.AlertMessage, newStreak, oosConfirmCount)
+				return probe, true
+			}
+
+			shouldDownshelf := effectiveStrategy == "downshelf" ||
+				(effectiveStrategy == "price_hike" && probe.AlertReason == "not_found" && prod.AutoDownshelfOnOOS)
+
+			if effectiveStrategy == "price_hike" && !shouldDownshelf && w.RepriceFn != nil {
+				items, qErr := w.loadOnlineBoundItems(ctx, prod.ID)
+				if qErr == nil {
+					for i := range items {
+						item := items[i]
+						if item.OOSProtected {
+							continue
+						}
+						hikePrice := computeHikePrice(item.PriceCNY, prod.OOSHikePriceCNY, globalHikePrice)
+						if rpErr := w.RepriceFn(ctx, &item, hikePrice); rpErr == nil {
+							nowProtect := db.FormatUTCTime(db.NowUTC())
+							_, _ = w.Store.DB.ExecContext(ctx, `
+								UPDATE platform_items
+								SET price_cny = ?, oos_protected = 1, pre_oos_price_cny = ?, oos_protected_at = ?, updated_at = ?
+								WHERE id = ?
+							`, hikePrice, item.PriceCNY, nowProtect, nowProtect, item.ID)
+							probe.PriceProtectedCount++
+							report.PriceProtected++
+						}
+					}
+				}
+			} else if shouldDownshelf && w.DownshelfFn != nil {
+				items, qErr := w.loadOnlineBoundItems(ctx, prod.ID)
+				if qErr == nil {
+					for i := range items {
+						item := items[i]
+						if dsErr := w.DownshelfFn(ctx, &item); dsErr == nil {
+							probe.DownshelfCount++
+							report.Downshelved++
+							nowDown := db.FormatUTCTime(db.NowUTC())
+							_, _ = w.Store.DB.ExecContext(ctx, `
+								UPDATE platform_items
+								SET status = 'offline', oos_downshelved = 1, oos_downshelved_at = ?, updated_at = ?
+								WHERE id = ?
+							`, nowDown, nowDown, item.ID)
+						}
+					}
+				}
+			}
+			md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s\n- 自动下架闲鱼商品数：%d\n- 缺货涨价保权重商品数：%d",
+				prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage, probe.DownshelfCount, probe.PriceProtectedCount)
+			w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
+		}
+		return probe, true
+	}
+
+	// 2d. Mixed unknown / balance empty / partial cost_drop_anomaly -> UpstreamStateUnknown;
+	// NEVER increment oos_streak or upstream_gone_streak!
+	probe.UpstreamState = UpstreamStateUnknown
+	switch {
+	case len(unknownList) == 0 && len(balanceEmpty) > 0:
+		probe.AlertReason = "insufficient_balance"
+		probe.AlertMessage = balanceEmpty[0].msg
+	case len(unknownList) > 0:
+		probe.AlertReason = "lookup_failed"
+		probe.AlertMessage = unknownList[0].msg
+	case len(costDropBlocked) > 0:
+		probe.AlertReason = "cost_drop_anomaly"
+		probe.AlertMessage = costDropBlocked[0].msg
+		report.CostDropBlocked++
+	default:
+		probe.AlertReason = "lookup_failed"
+		probe.AlertMessage = fmt.Sprintf("商品 %s (%s) 上游巡检异常", prod.Name, prod.SKUCode)
+	}
+	_, _ = w.Store.DB.ExecContext(ctx, `UPDATE products SET upstream_checked_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, prod.ID)
+	if !runOpts.ProbeOnly {
+		md := fmt.Sprintf("**上游风控巡检告警**\n- SKU：`%s` (%s)\n- 策略：`%s`\n- 原因：%s",
+			prod.SKUCode, prod.Name, effectiveStrategy, probe.AlertMessage)
+		w.emitScopedAlert(ctx, prod.ID, hadOnline, "watchdog_alert", "货源巡检告警", md)
+	}
+	return probe, true
 }
