@@ -227,6 +227,10 @@ export interface Account {
   auto_polish: boolean
   auto_rate: boolean
   auto_relist: boolean
+  auto_freeship?: boolean
+  auto_flower?: boolean
+  has_proxy?: boolean
+  proxy_url_masked?: string
   cookie_status: string
   last_seen_at: string | null
   last_error: string | null
@@ -243,6 +247,9 @@ export interface AccountPatchPayload {
   auto_polish?: boolean
   auto_rate?: boolean
   auto_relist?: boolean
+  auto_freeship?: boolean
+  auto_flower?: boolean
+  proxy_url?: string
 }
 
 export interface AccountVerifyResult {
@@ -581,6 +588,29 @@ export interface ItemSyncResponse {
   message: string
 }
 
+export interface AutomationRun {
+  id: number
+  run_key?: string
+  task_type: string
+  account_id: number
+  target_id: string
+  target_title: string
+  status: 'success' | 'failed' | 'skipped' | 'claimed' | string
+  message: string
+  duration_ms: number
+  created_at: string
+}
+
+export interface AutomationRunsResponse {
+  runs: AutomationRun[]
+  summary: {
+    total_24h: number
+    success_24h: number
+    failed_24h: number
+    skipped_24h: number
+  }
+}
+
 export interface ItemEditPayload {
   account_id?: number
   price_cny?: number
@@ -806,6 +836,10 @@ export interface DeliveryProduct {
   upstream_gone_streak?: number
   upstream_gone_since?: string | null
   archived_at?: string | null
+  auto_reprice_cny?: number
+  rate_gift_enabled?: boolean
+  rate_gift_content?: string
+  rate_gift_buyer_daily_once?: boolean
   listing_online_count?: number
   listing_total_count?: number
   listing_min_price_cny?: number | null
@@ -856,6 +890,10 @@ export interface DeliveryProductInput {
   auto_downshelf_on_oos?: boolean
   oos_strategy?: string
   oos_hike_price_cny?: number
+  auto_reprice_cny?: number
+  rate_gift_enabled?: boolean
+  rate_gift_content?: string
+  rate_gift_buyer_daily_once?: boolean
 }
 
 export interface ProductSupplierBinding {
@@ -1224,7 +1262,12 @@ export interface AutoReplyRule {
   name: string
   keyword: string
   match_type: 'contains' | 'exact' | 'regex'
+  rule_type?: 'keyword' | 'first_consult' | 'default_fallback'
+  item_id?: string
+  item_ids?: string[]
   reply_text: string
+  reply_once?: boolean
+  handoff_notify?: boolean
   account_id: number | null
   enabled: boolean
 }
@@ -1233,7 +1276,12 @@ export interface AutoReplyRuleInput {
   name: string
   keyword: string
   match_type: 'contains' | 'exact' | 'regex'
+  rule_type?: 'keyword' | 'first_consult' | 'default_fallback'
+  item_id?: string
+  item_ids?: string[]
   reply_text: string
+  reply_once?: boolean
+  handoff_notify?: boolean
   account_id: number | null
   enabled: boolean
 }

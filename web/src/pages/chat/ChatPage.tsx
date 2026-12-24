@@ -1370,18 +1370,43 @@ function ChatWorkspace(props: ChatPageProps) {
                   </div>
                 )}
 
-                {/* Quick Reply Chips on < lg (where right pane is hidden) */}
-                <div className="flex flex-wrap items-center gap-1.5 lg:hidden">
+                {/* Quick Reply Chips + Buyer Note */}
+                <div className="flex flex-wrap items-center gap-1.5">
                   {QUICK_REPLIES.slice(0, 4).map((qr) => (
                     <button
                       key={qr.label}
                       type="button"
                       onClick={() => handleApplyQuickReply(qr.text)}
-                      className="h-6 rounded border border-border bg-background px-2 text-[11px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+                      className="h-6 rounded border border-border bg-background px-2 text-[11px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer lg:hidden"
                     >
                       {qr.label}
                     </button>
                   ))}
+                  {activeConv && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const curNote = String(
+                          (activeConv as unknown as { buyer_note?: string }).buyer_note ?? ''
+                        )
+                        const next = window.prompt('编辑买家备注（最多 500 字）', curNote)
+                        if (next === null) return
+                        const refId = activeConv.conversationId
+                        void apiClient
+                          .updateConversationNote(refId, next.trim())
+                          .then(() => {
+                            void queryClient.invalidateQueries({ queryKey: ['chat-conversations'] })
+                            toast.success('买家备注已保存')
+                          })
+                          .catch((err) => toast.error(errorMessage(err, '保存买家备注失败')))
+                      }}
+                      className="h-6 rounded border border-border bg-background px-2 text-[11px] text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+                    >
+                      {(activeConv as unknown as { buyer_note?: string }).buyer_note
+                        ? `备注：${String((activeConv as unknown as { buyer_note?: string }).buyer_note).slice(0, 12)}`
+                        : '+ 买家备注'}
+                    </button>
+                  )}
                 </div>
 
                 <Textarea

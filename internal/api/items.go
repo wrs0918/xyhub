@@ -540,21 +540,47 @@ func (s *Server) handlePolishItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	polishStart := time.Now()
 	res := xianyu.PolishItem(ctx, cookie, itemID, &xianyu.MTOPOptions{
 		OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
 	})
+	durMs := time.Since(polishStart).Milliseconds()
 	if res.AlreadyPolished {
 		nowStr := db.FormatUTCTime(db.NowUTC())
 		_, _ = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?`, nowStr, nowStr, itemID, accID)
+		_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+			TaskType:   "polish",
+			AccountID:  accID,
+			TargetID:   itemID,
+			Status:     "success",
+			Message:    "手动擦亮：今日已擦亮",
+			DurationMs: durMs,
+		})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "今日已擦亮（闲鱼每天限一次）"})
 		return
 	}
 	if !res.Success {
+		_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+			TaskType:   "polish",
+			AccountID:  accID,
+			TargetID:   itemID,
+			Status:     "failed",
+			Message:    "手动擦亮失败：" + res.Message,
+			DurationMs: durMs,
+		})
 		writeError(w, http.StatusBadGateway, res.Message)
 		return
 	}
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	_, _ = s.Store.DB.ExecContext(ctx, `UPDATE platform_items SET polished_at = ?, updated_at = ? WHERE item_id = ? AND account_id = ?`, nowStr, nowStr, itemID, accID)
+	_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+		TaskType:   "polish",
+		AccountID:  accID,
+		TargetID:   itemID,
+		Status:     "success",
+		Message:    "手动擦亮成功",
+		DurationMs: durMs,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": res.Message})
 }
 

@@ -67,6 +67,9 @@ type Server struct {
 	lazyChatMu       sync.Mutex
 	lastLazyChatSync map[string]time.Time
 
+	replyDebounceMu sync.Mutex
+	replyDebounce   map[string]*pendingDebouncedReply
+
 	sseHub *SSEHub
 
 	loginLimiter       *slidingWindowLimiter
@@ -426,6 +429,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/accounts/{id}/verify", s.handleVerifyAccount)
 			priv.Post("/accounts/{id}/keepalive", s.handleKeepAliveAccount)
 			priv.Post("/accounts/{id}/relogin-link", s.handleCreateReloginLink)
+			priv.Post("/accounts/{id}/test-proxy", s.handleTestAccountProxy)
 			priv.Post("/accounts/{id}/items/sync", s.handleSyncAccountItems)
 			priv.Post("/accounts/{id}/sync", s.handleStartAccountHistorySync)
 			priv.Get("/accounts/{id}/sync/status", s.handleAccountHistorySyncStatus)
@@ -484,6 +488,7 @@ func (s *Server) Router() http.Handler {
 			// Listings
 			priv.Get("/listings", s.handleListListings)
 			priv.Post("/listings", s.handleCreateListing)
+			priv.Post("/listings/bulk-import", s.handleBulkImportListings)
 			priv.Patch("/listings/{id}", s.handlePatchListing)
 			priv.Delete("/listings/{id}", s.handleDeleteListing)
 			priv.Post("/listings/{id}/approve", s.handleApproveListing)
@@ -527,6 +532,8 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/orders/{id}/ship", s.handleShipOrder)
 			priv.Post("/orders/{id}/rate", s.handleRateOrder)
 			priv.Post("/orders/{id}/nudge", s.handleNudgeOrder)
+			priv.Post("/orders/{id}/adjust-price", s.handleAdjustOrderPrice)
+			priv.Post("/orders/{id}/flower", s.handleOrderRequireFlower)
 			priv.Get("/orders/{id}/evidence-pack", s.handleOrderEvidencePack)
 
 			// Messages, Auto-reply Rules & AI Smart CS
@@ -540,6 +547,9 @@ func (s *Server) Router() http.Handler {
 			priv.Put("/ai-cs/config", s.handlePutAICSConfig)
 			priv.Patch("/ai-cs/config", s.handlePutAICSConfig)
 			priv.Post("/ai-cs/test", s.handleTestAICS)
+			priv.Get("/ext-agent/config", s.handleGetExtAgentConfig)
+			priv.Put("/ext-agent/config", s.handlePutExtAgentConfig)
+			priv.Post("/settings/test-ext-agent", s.handleTestExtAgent)
 
 			// Chat Conversations (both /api/chat/* and /api/conversations/* aliases)
 			priv.Get("/chat/conversations", s.handleListConversations)
@@ -551,6 +561,9 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/chat/read-all", s.handleMarkAllConversationsRead)
 			priv.Post("/chat/conversations/{id}/reply", s.handleReplyConversation)
 			priv.Post("/chat/conversations/{id}/ai-pause", s.handlePauseConversationAI)
+			priv.Patch("/chat/conversations/{id}/note", s.handleUpdateConversationNote)
+			priv.Get("/chat/quick-replies", s.handleGetQuickReplies)
+			priv.Put("/chat/quick-replies", s.handlePutQuickReplies)
 			priv.Post("/chat/sync", s.handleStartChatSync)
 			priv.Get("/chat/sync/status", s.handleChatSyncStatus)
 			priv.Post("/chat/sync/cancel", s.handleCancelChatSync)
@@ -583,6 +596,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/settings/test-notify", s.handleTestNotify)
 			priv.Get("/autopilot/opportunities", s.handleAutopilotOpportunities)
 			priv.Post("/autopilot/scan", s.handleAutopilotScan)
+			priv.Get("/automation/runs", s.handleListAutomationRuns)
 			priv.Get("/notifications/channels", s.handleListNotificationChannels)
 			priv.Put("/notifications/channels/{id}", s.handleUpdateNotificationChannel)
 			priv.Post("/notifications/channels/{id}/test", s.handleTestNotificationChannel)
@@ -593,6 +607,7 @@ func (s *Server) Router() http.Handler {
 			priv.Get("/analytics/profit", s.handleProfitAnalytics)
 			priv.Post("/compliance/scan", s.handleComplianceScan)
 			priv.Post("/compliance/scan-image", s.handleComplianceScanImage)
+			priv.Post("/compliance/scan-images", s.handleComplianceScanImages)
 			priv.Get("/compliance/rules", s.handleListComplianceRules)
 			priv.Post("/compliance/rules", s.handleUpsertComplianceRule)
 			priv.Patch("/compliance/rules/{id}", s.handlePatchComplianceRule)

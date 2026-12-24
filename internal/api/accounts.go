@@ -30,6 +30,10 @@ type accountDTO struct {
 	AutoPolish      bool    `json:"auto_polish"`
 	AutoRate        bool    `json:"auto_rate"`
 	AutoRelist      bool    `json:"auto_relist"`
+	AutoFreeship    bool    `json:"auto_freeship"`
+	AutoFlower      bool    `json:"auto_flower"`
+	HasProxy        bool    `json:"has_proxy"`
+	ProxyURLMasked  string  `json:"proxy_url_masked,omitempty"`
 	CookieStatus    string  `json:"cookie_status"`
 	LastSeenAt      *string `json:"last_seen_at"`
 	LastError       *string `json:"last_error"`
@@ -39,8 +43,10 @@ type accountDTO struct {
 }
 
 func (s *Server) queryAccountDTO(ctx context.Context, id int64) (*accountDTO, error) {
+	_ = db.EnsureP3Migrations(ctx, s.Store.DB)
 	var (
 		a             accountDTO
+		rawProxy      string
 		lastSeen      sql.NullString
 		lastErr       sql.NullString
 		lastKeepalive sql.NullString
@@ -49,17 +55,27 @@ func (s *Server) queryAccountDTO(ctx context.Context, id int64) (*accountDTO, er
 	err := s.Store.Reader().QueryRowContext(ctx, `
 		SELECT id, account_id, nickname, seller_type, enabled, ws_connected,
 		       auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
+		       COALESCE(auto_freeship, 0), COALESCE(auto_flower, 0), COALESCE(proxy_url, ''),
 		       cookie_status, last_seen_at, last_error,
 		       last_keepalive_at, COALESCE(keepalive_status, 'unknown'), COALESCE(keepalive_error, '')
 		FROM accounts WHERE id = ?
 	`, id).Scan(
 		&a.ID, &a.AccountID, &a.Nickname, &a.SellerType, &a.Enabled, &a.WSConnected,
 		&a.AutoReply, &a.AutoDelivery, &a.AutoPolish, &a.AutoRate, &a.AutoRelist,
+		&a.AutoFreeship, &a.AutoFlower, &rawProxy,
 		&a.CookieStatus, &lastSeen, &lastErr,
 		&lastKeepalive, &a.KeepaliveStatus, &keepaliveErr,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(rawProxy) != "" {
+		a.HasProxy = true
+		if plain, pErr := s.Store.OpenSecret(rawProxy); pErr == nil {
+			a.ProxyURLMasked = xianyu.MaskProxyURL(plain)
+		} else {
+			a.ProxyURLMasked = "***"
+		}
 	}
 	if a.CookieStatus == "expired" {
 		a.WSConnected = false
@@ -86,9 +102,11 @@ func (s *Server) queryAccountDTO(ctx context.Context, id int64) (*accountDTO, er
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
+	_ = db.EnsureP3Migrations(r.Context(), s.Store.DB)
 	rows, err := s.Store.Reader().QueryContext(r.Context(), `
 		SELECT id, account_id, nickname, seller_type, enabled, ws_connected,
 		       auto_reply, auto_delivery, auto_polish, auto_rate, auto_relist,
+		       COALESCE(auto_freeship, 0), COALESCE(auto_flower, 0), COALESCE(proxy_url, ''),
 		       cookie_status, last_seen_at, last_error,
 		       last_keepalive_at, COALESCE(keepalive_status, 'unknown'), COALESCE(keepalive_error, '')
 		FROM accounts
@@ -105,6 +123,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var (
 			a             accountDTO
+			rawProxy      string
 			lastSeen      sql.NullString
 			lastErr       sql.NullString
 			lastKeepalive sql.NullString
@@ -113,10 +132,19 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(
 			&a.ID, &a.AccountID, &a.Nickname, &a.SellerType, &a.Enabled, &a.WSConnected,
 			&a.AutoReply, &a.AutoDelivery, &a.AutoPolish, &a.AutoRate, &a.AutoRelist,
+			&a.AutoFreeship, &a.AutoFlower, &rawProxy,
 			&a.CookieStatus, &lastSeen, &lastErr,
 			&lastKeepalive, &a.KeepaliveStatus, &keepaliveErr,
 		); err != nil {
 			continue
+		}
+		if strings.TrimSpace(rawProxy) != "" {
+			a.HasProxy = true
+			if plain, pErr := s.Store.OpenSecret(rawProxy); pErr == nil {
+				a.ProxyURLMasked = xianyu.MaskProxyURL(plain)
+			} else {
+				a.ProxyURLMasked = "***"
+			}
 		}
 		if a.CookieStatus == "expired" {
 			a.WSConnected = false
@@ -230,6 +258,9 @@ func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request) {
 		AutoPolish   *bool   `json:"auto_polish"`
 		AutoRate     *bool   `json:"auto_rate"`
 		AutoRelist   *bool   `json:"auto_relist"`
+		AutoFreeship *bool   `json:"auto_freeship"`
+		AutoFlower   *bool   `json:"auto_flower"`
+		ProxyURL     *string `json:"proxy_url"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
@@ -237,6 +268,7 @@ func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	_ = db.EnsureP3Migrations(ctx, s.Store.DB)
 	if _, err := s.queryAccountDTO(ctx, id); err != nil {
 		writeError(w, http.StatusNotFound, "账号不存在")
 		return
@@ -271,6 +303,32 @@ func (s *Server) handlePatchAccount(w http.ResponseWriter, r *http.Request) {
 	if body.AutoRelist != nil {
 		sets = append(sets, "auto_relist = ?")
 		args = append(args, boolToInt(*body.AutoRelist))
+	}
+	if body.AutoFreeship != nil {
+		sets = append(sets, "auto_freeship = ?")
+		args = append(args, boolToInt(*body.AutoFreeship))
+	}
+	if body.AutoFlower != nil {
+		sets = append(sets, "auto_flower = ?")
+		args = append(args, boolToInt(*body.AutoFlower))
+	}
+	if body.ProxyURL != nil {
+		trimmed := strings.TrimSpace(*body.ProxyURL)
+		if trimmed == "" {
+			sets = append(sets, "proxy_url = ''")
+		} else {
+			if _, pErr := xianyu.ValidateProxyURL(trimmed); pErr != nil {
+				writeError(w, http.StatusBadRequest, pErr.Error())
+				return
+			}
+			sealedProxy, sErr := s.Store.SealSecret(trimmed)
+			if sErr != nil {
+				writeInternalError(w, r, "api", sErr)
+				return
+			}
+			sets = append(sets, "proxy_url = ?")
+			args = append(args, sealedProxy)
+		}
 	}
 	args = append(args, id)
 

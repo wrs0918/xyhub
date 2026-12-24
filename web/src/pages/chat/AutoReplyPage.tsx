@@ -32,6 +32,7 @@ import type {
 import { AiConfigPanel } from '@/components/ai/AiConfigPanel'
 import { StatusBadge } from '@/components/common/StatusBadge'
 import { TemplateVariableEditor } from '@/components/common/TemplateVariableEditor'
+import { ExtAgentCard } from './ExtAgentCard'
 import { SectionSubNav } from '@/components/common/SectionSubNav'
 import { EmptyState } from '@/components/common/EmptyState'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
@@ -175,6 +176,10 @@ export function AutoReplyPage() {
   const [name, setName] = useState('')
   const [keyword, setKeyword] = useState('')
   const [matchType, setMatchType] = useState<AutoReplyRule['match_type']>('contains')
+  const [ruleType, setRuleType] = useState<'keyword' | 'first_consult' | 'default_fallback'>('keyword')
+  const [ruleItemId, setRuleItemId] = useState('')
+  const [replyOnce, setReplyOnce] = useState(false)
+  const [handoffNotify, setHandoffNotify] = useState(false)
   const [replyText, setReplyText] = useState('')
   const [accountScope, setAccountScope] = useState<string>('all')
   const [enabled, setEnabled] = useState(true)
@@ -465,6 +470,10 @@ export function AutoReplyPage() {
     setName('')
     setKeyword('')
     setMatchType('contains')
+    setRuleType('keyword')
+    setRuleItemId('')
+    setReplyOnce(false)
+    setHandoffNotify(false)
     setReplyText('')
     setAccountScope('all')
     setEnabled(true)
@@ -476,6 +485,10 @@ export function AutoReplyPage() {
     setName(rule.name)
     setKeyword(rule.keyword)
     setMatchType(rule.match_type || 'contains')
+    setRuleType(rule.rule_type || 'keyword')
+    setRuleItemId(rule.item_id || '')
+    setReplyOnce(Boolean(rule.reply_once))
+    setHandoffNotify(Boolean(rule.handoff_notify))
     setReplyText(rule.reply_text)
     setAccountScope(rule.account_id ? String(rule.account_id) : 'all')
     setEnabled(Boolean(rule.enabled))
@@ -484,8 +497,12 @@ export function AutoReplyPage() {
 
   const handleSubmit = () => {
     if (isLocked('autoreply:save') || saveMutation.isPending) return
-    if (!name.trim() || !keyword.trim() || !replyText.trim()) {
-      toast.warning('请填写规则名称、触发词与自动回复内容')
+    if (!name.trim() || !replyText.trim() || (ruleType === 'keyword' && !keyword.trim())) {
+      toast.warning(
+        ruleType === 'keyword'
+          ? '请填写规则名称、触发词与自动回复内容'
+          : '请填写规则名称与自动回复内容'
+      )
       return
     }
     const lint = lintTemplate(replyText, 'autoreply')
@@ -500,8 +517,12 @@ export function AutoReplyPage() {
       try {
         await saveMutation.mutateAsync({
           name: name.trim(),
-          keyword: keyword.trim(),
+          keyword: ruleType === 'keyword' ? keyword.trim() : keyword.trim() || ruleType,
           match_type: matchType,
+          rule_type: ruleType,
+          item_id: ruleItemId.trim(),
+          reply_once: replyOnce,
+          handoff_notify: handoffNotify,
           reply_text: replyText.trim(),
           account_id: accountScope === 'all' ? null : Number(accountScope),
           enabled,
@@ -893,6 +914,9 @@ export function AutoReplyPage() {
                       )}
                       保存设置
                     </Button>
+                  </div>
+                  <div className="pt-2">
+                    <ExtAgentCard />
                   </div>
                 </div>
 
@@ -1408,6 +1432,41 @@ export function AutoReplyPage() {
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
+                <Label htmlFor="rule-type" className="text-xs">
+                  触发类型
+                </Label>
+                <Select
+                  value={ruleType}
+                  onValueChange={(v) =>
+                    setRuleType(v as 'keyword' | 'first_consult' | 'default_fallback')
+                  }
+                >
+                  <SelectTrigger id="rule-type" className="h-9 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="keyword">关键词触发</SelectItem>
+                    <SelectItem value="first_consult">首次咨询欢迎语</SelectItem>
+                    <SelectItem value="default_fallback">默认兜底回复</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="rule-item-id" className="text-xs">
+                  限定商品 ID（选填，留空通用）
+                </Label>
+                <Input
+                  id="rule-item-id"
+                  value={ruleItemId}
+                  onChange={(e) => setRuleItemId(e.target.value)}
+                  placeholder="例如：1104254962536"
+                  className="h-9 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
                 <Label htmlFor="rule-match-type" className="text-xs">
                   匹配方式
                 </Label>
@@ -1446,22 +1505,24 @@ export function AutoReplyPage() {
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <Label htmlFor="rule-keyword" className="text-xs">
-                触发关键词 *
-              </Label>
-              <Input
-                id="rule-keyword"
-                value={keyword}
-                onChange={(e) => setKeyword(e.target.value)}
-                placeholder={
-                  matchType === 'regex'
-                    ? '多个词用 | 分隔，例如：在吗|有货吗|能拍吗'
-                    : '例如：怎么发货'
-                }
-                className="h-9 text-xs"
-              />
-            </div>
+            {ruleType === 'keyword' && (
+              <div className="space-y-1.5">
+                <Label htmlFor="rule-keyword" className="text-xs">
+                  触发关键词 *
+                </Label>
+                <Input
+                  id="rule-keyword"
+                  value={keyword}
+                  onChange={(e) => setKeyword(e.target.value)}
+                  placeholder={
+                    matchType === 'regex'
+                      ? '多个词用 | 分隔，例如：在吗|有货吗|能拍吗'
+                      : '例如：怎么发货'
+                  }
+                  className="h-9 text-xs"
+                />
+              </div>
+            )}
 
             <TemplateVariableEditor
               id="rule-reply"
@@ -1473,6 +1534,17 @@ export function AutoReplyPage() {
               textareaRef={replyTextareaRef}
               placeholder="您好，在售商品均有现货，直接拍下付款后系统自动秒发。"
             />
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="flex items-center justify-between rounded-lg border border-border px-3 py-2 cursor-pointer">
+                <span className="text-xs font-medium">每会话仅触发一次</span>
+                <Switch checked={replyOnce} onCheckedChange={setReplyOnce} aria-label="每会话仅触发一次" />
+              </label>
+              <label className="flex items-center justify-between rounded-lg border border-border px-3 py-2 cursor-pointer">
+                <span className="text-xs font-medium">触发后暂停 AI 并通知人工</span>
+                <Switch checked={handoffNotify} onCheckedChange={setHandoffNotify} aria-label="触发后转人工" />
+              </label>
+            </div>
 
             <label className="flex items-center justify-between rounded-lg border border-border px-3 py-2.5 cursor-pointer">
               <span className="text-xs font-medium">保存后立即启用</span>

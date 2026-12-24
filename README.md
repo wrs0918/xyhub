@@ -189,6 +189,25 @@ xyhub ctl profit 30                     # 查看近 30 天分渠道真实净利�
 
 ---
 
+## 新增自动化与治理能力
+
+- **统一自动执行记录（`/items?tab=runs`）**：集中记录自动擦亮、自动评价、催收货、僵尸重发、增长实验、平台移除探测、图片合规检测、待付款改价、二人小刀免拼、自动求小红花、评价赠品、首次咨询欢迎语及外部 Agent 回复，告别自动化黑盒。
+- **平台移除探测与提醒**：完整商品同步时自动识别原本在售/审核中但消失的商品，执行只读详情探测并推送疑似违规告警，在「在售宝贝 → 平台移除」集中展示并支持手动补查。
+- **主图 + 详情图全量 OCR 合规门控**：覆盖主图与全部详情/图集图片（含 24h URL 缓存），并在商品编辑抽屉提供「检测图片文字违规」手动体检。
+- **交易自动化闭环**：待付款订单手动/自动改价（受保底线 Fail-Closed 保护）、二人小刀分阶段自动免拼、完成后自动求小红花、买家评价后自动发赠品（带同买家每日 1 次防刷限制）。
+- **客服与外部 Agent 增强**：官方系统用户（`100` / `1400` 闲小蜜）防误触与零未读红点、首次咨询欢迎语、多商品范围/仅回一次/转人工暂停规则、买家连发消息防抖合并、增量同步人工回复自动暂停 AI、外部 Agent 工作流（Dify / FastGPT / Webhook v1）、聊天快捷短语与买家备注。
+- **账号独立代理与批量铺货**：支持账号级 HTTP/HTTPS/SOCKS5 代理（失败即停、绝不回落本机 IP）、鱼小铺多规格发布结构与 CSV/TSV 批量合规导入模板。
+
+## 参考与致谢（Referenced & Related Projects）
+
+本项目在架构演进与闲鱼自动化协议实践过程中，参考并借鉴了以下优秀开源项目的公开设计与社区经验（按协议兼容原则独立实现）：
+
+- [Christ9038/Ydisks-Xianyu-Helper](https://github.com/Christ9038/Ydisks-Xianyu-Helper)（Apache-2.0）：Go + React 闲鱼多账号管理与自动发货系统；参考了其待付款自动改价、二人小刀自动免拼、自动求小红花、评价赠品同买家每日防刷、账号级出站代理阻断、Dify/FastGPT 协议对接与幂等任务检查点设计。
+- [shaxiu/XianyuAutoAgent](https://github.com/shaxiu/XianyuAutoAgent)（GPL-3.0）：7×24 AI 闲鱼值守客服机器人；参考了其多场景意图路由、阶梯议价与买家连发消息合并思路。
+- [chemmhi/FishAgent](https://github.com/chemmhi/FishAgent)（AGPL-3.0）：事实驱动的闲鱼 AI 运营平台；参考了其平台官方系统用户 ID 池（如闲小蜜 `1400`）防误触与运行动态可观测面板设计。
+- [zhinianboke/xianyu-auto-reply](https://github.com/zhinianboke/xianyu-auto-reply)（AGPL-3.0）：闲鱼 WebSocket 消息链路、关键词回复与虚拟卡密自动发货早期开源实践。
+- [Usagi-org/ai-goofish-monitor](https://github.com/Usagi-org/ai-goofish-monitor)（MIT）与 [Domainsun/awesome-chinese-secondhand-slang](https://github.com/Domainsun/awesome-chinese-secondhand-slang)（MIT）：闲鱼行情监控分析与二手平台敏感词/暗语合规避坑参考。
+
 ## 安全与免责声明
 
 - 本项目仅供个人合法合规的数字商品库存管理、自动化客服与多渠道履约研究使用，严禁用于任何违法违规或侵犯第三方权益的用途。

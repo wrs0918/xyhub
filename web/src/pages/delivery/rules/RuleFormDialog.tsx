@@ -208,6 +208,12 @@ export function RuleFormDialog({
         ...(form.oos_hike_price_cny.trim()
           ? { oos_hike_price_cny: Math.max(1, Number(form.oos_hike_price_cny) || 999) }
           : {}),
+        auto_reprice_cny: form.auto_reprice_cny.trim()
+          ? Math.max(0, Number(form.auto_reprice_cny) || 0)
+          : 0,
+        rate_gift_enabled: form.rate_gift_enabled,
+        rate_gift_content: form.rate_gift_content,
+        rate_gift_buyer_daily_once: form.rate_gift_buyer_daily_once,
         margin_guard: form.margin_guard,
         min_profit_cny: Number(form.min_profit_cny) || 0,
         max_cost_cny: form.max_cost_cny.trim() ? Number(form.max_cost_cny) : null,
@@ -965,6 +971,65 @@ export function RuleFormDialog({
                           />
                         </div>
                       </div>
+                    </div>
+
+                    <div className="space-y-2 border-t border-border/60 pt-3">
+                      <div className="text-xs font-medium text-foreground">
+                        拍下未付款改价与评价赠品
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div className="min-w-0 space-y-1">
+                          <Label htmlFor="rule-auto-reprice" className="text-xs">
+                            未付款自动改价 (¥，留空不改)
+                          </Label>
+                          <Input
+                            id="rule-auto-reprice"
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            className="h-8 text-xs"
+                            placeholder="例如 19.9（不低于保底线）"
+                            value={form.auto_reprice_cny}
+                            onChange={(e) =>
+                              setForm((f) => ({ ...f, auto_reprice_cny: e.target.value }))
+                            }
+                          />
+                        </div>
+                        <div className="flex items-end pb-1">
+                          <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+                            <Switch
+                              checked={form.rate_gift_enabled}
+                              onCheckedChange={(checked) =>
+                                setForm((f) => ({ ...f, rate_gift_enabled: checked }))
+                              }
+                            />
+                            <span>买家评价后自动发赠品</span>
+                          </label>
+                        </div>
+                      </div>
+                      {form.rate_gift_enabled && (
+                        <div className="space-y-2">
+                          <Textarea
+                            aria-label="评价后自动赠品内容"
+                            rows={2}
+                            className="text-xs"
+                            placeholder="感谢好评！这是送您的额外福利：..."
+                            value={form.rate_gift_content}
+                            onChange={(e) =>
+                              setForm((f) => ({ ...f, rate_gift_content: e.target.value }))
+                            }
+                          />
+                          <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
+                            <Switch
+                              checked={form.rate_gift_buyer_daily_once}
+                              onCheckedChange={(checked) =>
+                                setForm((f) => ({ ...f, rate_gift_buyer_daily_once: checked }))
+                              }
+                            />
+                            <span>同一买家每天最多领取 1 次（防刷）</span>
+                          </label>
+                        </div>
+                      )}
                     </div>
                   </div>
 

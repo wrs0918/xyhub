@@ -59,8 +59,12 @@ type productDTO struct {
 	UpstreamGoneStreak   int               `json:"upstream_gone_streak,omitempty"`
 	UpstreamGoneSince    *string           `json:"upstream_gone_since,omitempty"`
 	ArchivedAt           *string           `json:"archived_at,omitempty"`
-	FAQGuide             string            `json:"faq_guide"`
-	ListingOnlineCount   int               `json:"listing_online_count"`
+	FAQGuide               string            `json:"faq_guide"`
+	AutoRepriceCNY         float64           `json:"auto_reprice_cny"`
+	RateGiftEnabled        bool              `json:"rate_gift_enabled"`
+	RateGiftContent        string            `json:"rate_gift_content"`
+	RateGiftBuyerDailyOnce bool              `json:"rate_gift_buyer_daily_once"`
+	ListingOnlineCount     int               `json:"listing_online_count"`
 	ListingTotalCount    int               `json:"listing_total_count"`
 	ListingMinPriceCNY   *float64          `json:"listing_min_price_cny"`
 	ListingMaxPriceCNY   *float64          `json:"listing_max_price_cny"`
@@ -74,6 +78,7 @@ func (s *Server) queryProductsFiltered(ctx context.Context, singleID *int64, inc
 	if err := db.EnsureStockOpsMigrations(ctx, s.Store.DB); err != nil {
 		return nil, err
 	}
+	_ = db.EnsureP3Migrations(ctx, s.Store.DB)
 	if err := db.EnsureRefactorMigrations(ctx, s.Store.DB); err != nil {
 		return nil, err
 	}
@@ -110,6 +115,8 @@ func (s *Server) queryProductsFiltered(ctx context.Context, singleID *int64, inc
 		       p.upstream_stock, p.upstream_cost_cny, p.price_ref_cost_cny, p.upstream_checked_at,
 		       COALESCE(p.upstream_gone_streak, 0), p.upstream_gone_since, p.archived_at,
 		       COALESCE(p.faq_guide, ''),
+		       COALESCE(p.auto_reprice_cny, 0), COALESCE(p.rate_gift_enabled, 0),
+		       COALESCE(p.rate_gift_content, ''), COALESCE(p.rate_gift_buyer_daily_once, 1),
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND COALESCE(NULLIF(TRIM(i.status), ''), 'available') = 'available' AND i.consumed_at IS NULL AND (i.expires_at IS NULL OR TRIM(i.expires_at) = '' OR julianday(i.expires_at) > julianday(?)) THEN 1 ELSE 0 END), 0) AS stock_avail,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND i.status = 'locked' AND i.consumed_at IS NULL THEN 1 ELSE 0 END), 0) AS stock_locked,
 		       COALESCE(SUM(CASE WHEN i.id IS NOT NULL AND (i.consumed_at IS NOT NULL OR i.status = 'consumed') THEN 1 ELSE 0 END), 0) AS stock_used,
@@ -163,6 +170,7 @@ func (s *Server) queryProductsFiltered(ctx context.Context, singleID *int64, inc
 			&d.OOSStrategy, &d.OOSHikePriceCNY,
 			&upStock, &upCost, &priceRefCost, &upChecked,
 			&d.UpstreamGoneStreak, &goneSince, &archivedAt, &d.FAQGuide,
+			&d.AutoRepriceCNY, &d.RateGiftEnabled, &d.RateGiftContent, &d.RateGiftBuyerDailyOnce,
 			&d.StockAvailable, &d.StockLocked, &d.StockUsed, &d.StockExpired,
 			&d.ListingOnlineCount, &d.ListingTotalCount, &listingMin, &listingMax,
 		); err != nil {
@@ -432,6 +440,7 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 		"upstream_sku":           "upstream_sku",
 		"warranty_type":          "warranty_type",
 		"faq_guide":              "faq_guide",
+		"rate_gift_content":      "rate_gift_content",
 	}
 	for k, col := range strFields {
 		if v, ok := raw[k]; ok && v != nil {
@@ -443,14 +452,22 @@ func (s *Server) handlePatchProduct(w http.ResponseWriter, r *http.Request) {
 		sets = append(sets, "delivery_method = ?")
 		args = append(args, db.NormalizeDeliveryMethod(fmt.Sprint(v)))
 	}
-	for _, k := range []string{"default_price_cny", "min_profit_cny", "min_price_cny", "oos_hike_price_cny"} {
+	for _, k := range []string{"default_price_cny", "min_profit_cny", "min_price_cny", "oos_hike_price_cny", "auto_reprice_cny"} {
 		if v, ok := raw[k]; ok && v != nil {
 			if f, ok := suppliers.ToFloat(v); ok {
-				if (k == "min_price_cny" || k == "oos_hike_price_cny") && f < 0 {
+				if (k == "min_price_cny" || k == "oos_hike_price_cny" || k == "auto_reprice_cny") && f < 0 {
 					f = 0
 				}
 				sets = append(sets, k+" = ?")
 				args = append(args, f)
+			}
+		}
+	}
+	for _, k := range []string{"rate_gift_enabled", "rate_gift_buyer_daily_once"} {
+		if v, ok := raw[k]; ok {
+			if b, ok := v.(bool); ok {
+				sets = append(sets, k+" = ?")
+				args = append(args, boolToInt(b))
 			}
 		}
 	}

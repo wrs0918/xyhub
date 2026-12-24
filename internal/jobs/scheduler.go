@@ -1272,6 +1272,26 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 				}); logErr != nil {
 					slog.Warn("append AUTO_RATED order log failed", "order_id", t.ordID, "order_no", t.orderNo, "error", logErr)
 				}
+				_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+					RunKey:      fmt.Sprintf("auto_rate:%d:%s", t.accID, t.orderNo),
+					TaskType:    "auto_rate",
+					AccountID:   t.accID,
+					TargetID:    t.orderNo,
+					TargetTitle: t.itemTitle,
+					Status:      "success",
+					Message:     "已完成自动回评好评",
+					DurationMs:  rateDurMs,
+				})
+			} else {
+				_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+					TaskType:    "auto_rate",
+					AccountID:   t.accID,
+					TargetID:    t.orderNo,
+					TargetTitle: t.itemTitle,
+					Status:      "failed",
+					Message:     res.Message,
+					DurationMs:  rateDurMs,
+				})
 			}
 		}
 	}
@@ -1281,6 +1301,12 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 
 	// 4. Daytime Auto Confirm-Receipt Nudge (10:00–20:59 CST)
 	s.runAutoConfirmNudge(ctx, nowCST)
+
+	// 4.5 Auto Red Flower & Post-Rating Gift
+	if ctx.Err() == nil {
+		s.runAutoRedFlower(ctx)
+		s.runAutoRateGift(ctx, nowCST)
+	}
 
 	// 5. P1 Auto Zombie Relist & 2-round Auto-Archive
 	if ctx.Err() == nil {
@@ -1310,6 +1336,11 @@ func (s *Scheduler) maintenanceTick(ctx context.Context) {
 				"rolled_back", gRep.RolledBack,
 				"started", gRep.Started,
 			)
+			_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+				TaskType: "growth_experiment",
+				Status:   "success",
+				Message:  fmt.Sprintf("评估 %d / 胜出 %d / 回滚 %d / 新启动 %d", gRep.Evaluated, gRep.Won, gRep.RolledBack, gRep.Started),
+			})
 		}
 	}
 }
@@ -1608,9 +1639,11 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 			}
 		}
 
+		polishStart := time.Now()
 		res := polishFn(ctx, t.cookie, t.itemID, &xianyu.MTOPOptions{
 			OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, t.accID),
 		})
+		polishDurMs := time.Since(polishStart).Milliseconds()
 		if s.RiskGuard != nil && res != nil {
 			s.RiskGuard.InspectPlatformResultForRisk(ctx, s.Store, t.accID, map[string]any{
 				"success": res.Success,
@@ -1637,6 +1670,18 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 			s.polishFailStreak[t.accID] = 0
 			s.mu.Unlock()
 			polishedCount++
+			msg := "自动擦亮成功"
+			if res.AlreadyPolished {
+				msg = "平台提示今日已擦亮（按成功记录）"
+			}
+			_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+				TaskType:   "polish",
+				AccountID:  t.accID,
+				TargetID:   t.itemID,
+				Status:     "success",
+				Message:    msg,
+				DurationMs: polishDurMs,
+			})
 			continue
 		}
 
@@ -1661,6 +1706,15 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 				}
 			}
 		}
+
+		_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+			TaskType:   "polish",
+			AccountID:  t.accID,
+			TargetID:   t.itemID,
+			Status:     "failed",
+			Message:    errMsg,
+			DurationMs: polishDurMs,
+		})
 
 		s.mu.Lock()
 		s.polishFailStreak[t.accID]++

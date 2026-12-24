@@ -35,6 +35,19 @@ type CapabilityResult struct {
 	Message                   string         `json:"message"`
 }
 
+// PublishSpec defines one specification dimension (e.g. "套餐": ["月卡", "年卡"]).
+type PublishSpec struct {
+	Name   string   `json:"name"`
+	Values []string `json:"values"`
+}
+
+// PublishSKU defines one SKU combination's price and stock for fish-shop multi-SKU publishing.
+type PublishSKU struct {
+	SpecValues []string `json:"spec_values"`
+	PriceCNY   float64  `json:"price_cny"`
+	Quantity   int      `json:"quantity"`
+}
+
 // PublishInput encapsulates listing fields for PublishItem.
 type PublishInput struct {
 	Title          string
@@ -52,6 +65,8 @@ type PublishInput struct {
 	Videos         []VideoUploadInput
 	StaticRoot     string
 	FishShop       *bool
+	Specs          []PublishSpec
+	SKUs           []PublishSKU
 }
 
 // PublishResult is returned by PublishItem.
@@ -350,6 +365,21 @@ func PublishItem(ctx context.Context, cookie string, input PublishInput, opts *M
 		"bizcode":      "pcMainPublish",
 		"publishScene": scene,
 	}
+	if len(input.Specs) > 0 && len(input.SKUs) > 0 {
+		props, skuList, totalQty := buildPublishMultiSKUPayload(input.Specs, input.SKUs)
+		if len(props) > 0 && len(skuList) > 0 {
+			payload["itemProperties"] = props
+			payload["itemSkuList"] = skuList
+			if totalQty > 0 {
+				qty = totalQty
+				if isFishShop {
+					payload["quantity"] = qty
+				} else {
+					payload["quantity"] = strconv.Itoa(qty)
+				}
+			}
+		}
+	}
 
 	callOpts := cloneMTOPOptions(opts, func(ctx context.Context, nc string) error {
 		currentCookie = nc
@@ -401,6 +431,9 @@ func PublishItem(ctx context.Context, cookie string, input PublishInput, opts *M
 
 	if !res.Success {
 		msg := "闲鱼接口发布失败：" + firstNonEmpty(res.Error, "未知错误")
+		if strings.Contains(res.Error, "MULTI_INVENTORY_ITEM_CAN_NOT_PUBLISH") || strings.Contains(res.Error, "不能发布多库存") {
+			msg += "（个人号不支持多规格/多库存发布，请改用单规格配合规格关键词分流，或使用鱼小铺账号）"
+		}
 		if strings.Contains(msg, "ITEM_CAT") {
 			msg += "（闲鱼类目校验失败：分类ID无效或与标题不匹配）"
 		}
@@ -438,6 +471,61 @@ func PublishItem(ctx context.Context, cookie string, input PublishInput, opts *M
 		QuantityAdjusted:  qtyAdjusted,
 		CookiesStr:        currentCookie,
 	}
+}
+
+func buildPublishMultiSKUPayload(specs []PublishSpec, skus []PublishSKU) (props []map[string]any, skuList []map[string]any, totalQty int) {
+	props = make([]map[string]any, 0, len(specs))
+	for i, sp := range specs {
+		name := strings.TrimSpace(sp.Name)
+		if name == "" || len(sp.Values) == 0 {
+			continue
+		}
+		vals := make([]map[string]any, 0, len(sp.Values))
+		for j, rawVal := range sp.Values {
+			v := strings.TrimSpace(rawVal)
+			if v == "" {
+				continue
+			}
+			vals = append(vals, map[string]any{
+				"propertyId":   fmt.Sprintf("custom_p_%d", i+1),
+				"propertyName": name,
+				"valueId":      fmt.Sprintf("custom_v_%d_%d", i+1, j+1),
+				"valueName":    v,
+			})
+		}
+		if len(vals) > 0 {
+			props = append(props, map[string]any{
+				"propertyId":   fmt.Sprintf("custom_p_%d", i+1),
+				"propertyName": name,
+				"values":       vals,
+			})
+		}
+	}
+	skuList = make([]map[string]any, 0, len(skus))
+	for _, sk := range skus {
+		if sk.PriceCNY <= 0 || sk.Quantity <= 0 {
+			continue
+		}
+		totalQty += sk.Quantity
+		kv := make([]map[string]any, 0, len(sk.SpecValues))
+		for idx, val := range sk.SpecValues {
+			pName := ""
+			if idx < len(specs) {
+				pName = strings.TrimSpace(specs[idx].Name)
+			}
+			kv = append(kv, map[string]any{
+				"propertyName": pName,
+				"valueName":    strings.TrimSpace(val),
+			})
+		}
+		skuList = append(skuList, map[string]any{
+			"priceInCent": strconv.FormatInt(int64(math.Round(sk.PriceCNY*100)), 10),
+			"quantity":    sk.Quantity,
+			"specText":    strings.Join(sk.SpecValues, "/"),
+			"properties":  kv,
+		})
+	}
+	return props, skuList, totalQty
 }
 
 func buildPostFeeDTO(method string, postage float64, onlyTakeSelf bool) (map[string]any, error) {

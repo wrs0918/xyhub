@@ -42,6 +42,8 @@ var (
 		"[买家已付款]",
 		"[我已付款，等待你发货]",
 		"我已付款，等待你发货",
+		"我已成功小刀，待发货",
+		"我已成功小刀,待发货",
 		"买家已付款",
 		"等待卖家发货",
 		"买家付款成功",
@@ -52,6 +54,9 @@ var (
 		"等待买家付款",
 		"买家已拍下，待付款",
 		"拍下待付款",
+		"我已小刀，待刀成",
+		"我已小刀,待刀成",
+		"待刀成",
 		"未付款",
 		"交易关闭",
 		"已关闭",
@@ -412,7 +417,10 @@ func parseNormalizedContent(content map[string]any, ct int, payload map[string]a
 		}
 	case CTEmptySystem:
 		msgType = "tip"
-		text = "[系统消息]"
+		text = extractReadableSystemText(content)
+		if text == "" {
+			text = "[系统消息]"
+		}
 	default:
 		if hasAudioContent(content) {
 			msgType = "audio"
@@ -428,6 +436,100 @@ func parseNormalizedContent(content map[string]any, ct int, payload map[string]a
 		}
 	}
 	return msgType, text, orderNo, itemID
+}
+
+// IsOfficialSystemPeerID reports whether peerID belongs to Xianyu's official system/bot accounts
+// (default: "0", "100" 系统消息, "1400" 闲小蜜) plus any extra IDs in comma-separated extraCSV.
+// Referenced from chemmhi/FishAgent & Christ9038/Ydisks-Xianyu-Helper.
+func IsOfficialSystemPeerID(peerID, extraCSV string) bool {
+	pid := stripGoofishDomain(peerID)
+	if pid == "" {
+		return false
+	}
+	switch pid {
+	case "0", "100", "1400":
+		return true
+	}
+	if strings.TrimSpace(extraCSV) != "" {
+		for _, part := range strings.Split(extraCSV, ",") {
+			if p := stripGoofishDomain(part); p != "" && p == pid {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsBargainPendingCard detects Stage 1 of Xianyu's two-stage bargain ("我已小刀，待刀成").
+// Stage 1 must NEVER trigger card delivery; only free-shipping release when auto_freeship=true.
+func IsBargainPendingCard(text string, payload map[string]any) bool {
+	candidates := []string{text}
+	if payload != nil {
+		for _, k := range []string{"title", "desc", "summary"} {
+			if s := mapStr(payload, k); s != "" {
+				candidates = append(candidates, s)
+			}
+		}
+	}
+	for _, c := range candidates {
+		t := strings.TrimSpace(c)
+		if strings.Contains(t, "我已小刀，待刀成") || strings.Contains(t, "我已小刀,待刀成") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsBargainSuccessCard detects Stage 2 of Xianyu's two-stage bargain ("我已成功小刀，待发货").
+func IsBargainSuccessCard(text string, payload map[string]any) bool {
+	candidates := []string{text}
+	if payload != nil {
+		for _, k := range []string{"title", "desc", "summary"} {
+			if s := mapStr(payload, k); s != "" {
+				candidates = append(candidates, s)
+			}
+		}
+	}
+	for _, c := range candidates {
+		t := strings.TrimSpace(c)
+		if strings.Contains(t, "我已成功小刀，待发货") || strings.Contains(t, "我已成功小刀,待发货") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsBuyerRatedTip detects platform notification indicating the buyer completed rating.
+func IsBuyerRatedTip(text string) bool {
+	t := strings.TrimSpace(text)
+	return strings.Contains(t, "对方完成了评价")
+}
+
+func extractReadableSystemText(content map[string]any) string {
+	if content == nil {
+		return ""
+	}
+	for _, k := range []string{"tip", "system", "notice", "lite"} {
+		if m := asMap(content[k]); m != nil {
+			if s := StripHTML(firstNonEmpty(mapStr(m, "text"), mapStr(m, "title"), mapStr(m, "content"), mapStr(m, "summary"))); s != "" {
+				return s
+			}
+		} else if s := StripHTML(asString(content[k])); s != "" {
+			return s
+		}
+	}
+	if cust := asMap(content["custom"]); cust != nil {
+		if rawData := mapStr(cust, "data"); rawData != "" {
+			if decoded := decodePackageEntry(rawData); decoded != nil {
+				for _, k := range []string{"title", "text", "content", "summary", "desc", "tipText"} {
+					if s := StripHTML(mapStr(decoded, k)); s != "" {
+						return s
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // NormalizedSession represents a Goofish IM conversation from IMPaas LWP or pc.session.sync v3.0.

@@ -520,7 +520,11 @@ func Migrate(ctx context.Context, sqlDB *sql.DB) error {
 	return nil
 }
 
-func tableColumns(ctx context.Context, sqlDB *sql.DB, tableName string) (map[string]struct{}, error) {
+type rowQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func tableColumns(ctx context.Context, sqlDB rowQueryer, tableName string) (map[string]struct{}, error) {
 	rows, err := sqlDB.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", tableName))
 	if err != nil {
 		return nil, err

@@ -235,6 +235,24 @@ export function OrderDrawer({
     onError: (err) => toast.error(errorMessage(err, '回评失败')),
   })
 
+  const flowerMutation = useMutation({
+    mutationFn: (id: number) => apiClient.requireOrderFlower(id),
+    onSuccess: (res) => {
+      toast.success(res.message || '已发送求小红花卡片')
+    },
+    onError: (err) => toast.error(errorMessage(err, '求小红花失败')),
+  })
+
+  const adjustPriceMutation = useMutation({
+    mutationFn: ({ id, price }: { id: number; price: number }) =>
+      apiClient.adjustOrderPrice(id, price),
+    onSuccess: (res, vars) => {
+      invalidateOrdersAndLogs(vars.id)
+      toast.success(res.message || `已改价为 ¥${res.amount.toFixed(2)}`)
+    },
+    onError: (err) => toast.error(errorMessage(err, '改价失败')),
+  })
+
   const releaseStockMutation = useMutation({
     mutationFn: (id: number) => apiClient.releaseOrderStock(id),
     onSuccess: (res, id) => {
@@ -749,6 +767,56 @@ export function OrderDrawer({
                     >
                       <MessageCircle className="size-3.5" />
                       联系买家
+                    </Button>
+                  )}
+
+                  {channelKey === 'xianyu' && statusCategory === 'pending_pay' && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 px-2.5 text-xs"
+                      disabled={adjustPriceMutation.isPending}
+                      onClick={() => {
+                        const raw = window.prompt(
+                          `输入订单 ${order.order_no} 改价后的总金额（元，免运费）`,
+                          String(amount > 0 ? amount : '')
+                        )
+                        if (raw === null) return
+                        const val = Number(raw.trim())
+                        if (!Number.isFinite(val) || val <= 0) {
+                          toast.warning('请输入大于 0 的有效金额')
+                          return
+                        }
+                        void runLocked(`order:adjust:${order.id}`, () =>
+                          adjustPriceMutation.mutateAsync({ id: order.id, price: val })
+                        )
+                      }}
+                    >
+                      {adjustPriceMutation.isPending ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : null}
+                      修改价格
+                    </Button>
+                  )}
+
+                  {channelKey === 'xianyu' && statusCategory === 'completed' && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 px-2.5 text-xs"
+                      disabled={flowerMutation.isPending}
+                      onClick={() => {
+                        void runLocked(`order:flower:${order.id}`, () =>
+                          flowerMutation.mutateAsync(order.id)
+                        )
+                      }}
+                    >
+                      {flowerMutation.isPending ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : null}
+                      求小红花
                     </Button>
                   )}
 

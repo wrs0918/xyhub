@@ -19,6 +19,7 @@ var sensitiveSettingKeys = map[string]struct{}{
 	"image_gen_proxy_url":  {},
 	"image_ocr_api_key":    {},
 	"image_ocr_proxy_url":  {},
+	"ext_agent_api_key":    {},
 	"amap_key":             {},
 	"cookiecloud_password": {},
 	"notify_channels_json": {},
@@ -301,19 +302,26 @@ func (s *Store) EncryptExistingSecrets(ctx context.Context) (SecretMigrationStat
 		}
 	}
 
-	// 3. Accounts (cookie)
+	// 3. Accounts (cookie, proxy_url)
 	type acctRow struct {
-		id     int64
-		cookie string
+		id       int64
+		cookie   string
+		proxyURL string
 	}
 	var acctRows []acctRow
-	rows, err = tx.QueryContext(ctx, `SELECT id, COALESCE(cookie, '') FROM accounts`)
+	acctCols, _ := tableColumns(ctx, tx, "accounts")
+	_, hasProxyCol := acctCols["proxy_url"]
+	acctSel := `SELECT id, COALESCE(cookie, ''), '' FROM accounts`
+	if hasProxyCol {
+		acctSel = `SELECT id, COALESCE(cookie, ''), COALESCE(proxy_url, '') FROM accounts`
+	}
+	rows, err = tx.QueryContext(ctx, acctSel)
 	if err != nil {
 		return stats, fmt.Errorf("query accounts for encryption: %w", err)
 	}
 	for rows.Next() {
 		var ar acctRow
-		if scanErr := rows.Scan(&ar.id, &ar.cookie); scanErr != nil {
+		if scanErr := rows.Scan(&ar.id, &ar.cookie, &ar.proxyURL); scanErr != nil {
 			rows.Close()
 			return stats, fmt.Errorf("scan account for encryption: %w", scanErr)
 		}
@@ -326,21 +334,45 @@ func (s *Store) EncryptExistingSecrets(ctx context.Context) (SecretMigrationStat
 	rows.Close()
 
 	for _, ar := range acctRows {
-		if ar.cookie == "" {
-			continue
+		newCookie := ar.cookie
+		newProxy := ar.proxyURL
+		changed := false
+		if ar.cookie != "" {
+			if secretbox.IsEncrypted(ar.cookie) {
+				stats.AlreadyInTargetState++
+			} else {
+				sealed, err := box.Seal(ar.cookie)
+				if err != nil {
+					return stats, fmt.Errorf("seal account #%d cookie: %w", ar.id, err)
+				}
+				newCookie = sealed
+				changed = true
+			}
 		}
-		if secretbox.IsEncrypted(ar.cookie) {
-			stats.AlreadyInTargetState++
-			continue
+		if hasProxyCol && ar.proxyURL != "" {
+			if secretbox.IsEncrypted(ar.proxyURL) {
+				stats.AlreadyInTargetState++
+			} else {
+				sealed, err := box.Seal(ar.proxyURL)
+				if err != nil {
+					return stats, fmt.Errorf("seal account #%d proxy_url: %w", ar.id, err)
+				}
+				newProxy = sealed
+				changed = true
+			}
 		}
-		sealed, err := box.Seal(ar.cookie)
-		if err != nil {
-			return stats, fmt.Errorf("seal account #%d cookie: %w", ar.id, err)
+		if changed {
+			if hasProxyCol {
+				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cookie = ?, proxy_url = ? WHERE id = ?`, newCookie, newProxy, ar.id); err != nil {
+					return stats, fmt.Errorf("update encrypted account #%d: %w", ar.id, err)
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cookie = ? WHERE id = ?`, newCookie, ar.id); err != nil {
+					return stats, fmt.Errorf("update encrypted account #%d: %w", ar.id, err)
+				}
+			}
+			stats.AccountsTransformed++
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cookie = ? WHERE id = ?`, sealed, ar.id); err != nil {
-			return stats, fmt.Errorf("update encrypted account #%d: %w", ar.id, err)
-		}
-		stats.AccountsTransformed++
 	}
 
 	// 4. Channel configs (secret and api_key)
@@ -529,19 +561,26 @@ func (s *Store) DecryptExistingSecrets(ctx context.Context) (SecretMigrationStat
 		}
 	}
 
-	// 3. Accounts
+	// 3. Accounts (cookie, proxy_url)
 	type acctRow struct {
-		id     int64
-		cookie string
+		id       int64
+		cookie   string
+		proxyURL string
 	}
 	var acctRows []acctRow
-	rows, err = tx.QueryContext(ctx, `SELECT id, COALESCE(cookie, '') FROM accounts`)
+	acctColsDec, _ := tableColumns(ctx, tx, "accounts")
+	_, hasProxyColDec := acctColsDec["proxy_url"]
+	acctSelDec := `SELECT id, COALESCE(cookie, ''), '' FROM accounts`
+	if hasProxyColDec {
+		acctSelDec = `SELECT id, COALESCE(cookie, ''), COALESCE(proxy_url, '') FROM accounts`
+	}
+	rows, err = tx.QueryContext(ctx, acctSelDec)
 	if err != nil {
 		return stats, fmt.Errorf("query accounts for decryption: %w", err)
 	}
 	for rows.Next() {
 		var ar acctRow
-		if scanErr := rows.Scan(&ar.id, &ar.cookie); scanErr != nil {
+		if scanErr := rows.Scan(&ar.id, &ar.cookie, &ar.proxyURL); scanErr != nil {
 			rows.Close()
 			return stats, fmt.Errorf("scan account for decryption: %w", scanErr)
 		}
@@ -554,20 +593,41 @@ func (s *Store) DecryptExistingSecrets(ctx context.Context) (SecretMigrationStat
 	rows.Close()
 
 	for _, ar := range acctRows {
-		if !secretbox.IsEncrypted(ar.cookie) {
-			if ar.cookie != "" {
-				stats.AlreadyInTargetState++
+		newCookie := ar.cookie
+		newProxy := ar.proxyURL
+		changed := false
+		if secretbox.IsEncrypted(ar.cookie) {
+			plain, err := box.Open(ar.cookie)
+			if err != nil {
+				return stats, fmt.Errorf("decrypt account #%d cookie: %w", ar.id, err)
 			}
-			continue
+			newCookie = plain
+			changed = true
+		} else if ar.cookie != "" {
+			stats.AlreadyInTargetState++
 		}
-		plain, err := box.Open(ar.cookie)
-		if err != nil {
-			return stats, fmt.Errorf("decrypt account #%d cookie: %w", ar.id, err)
+		if hasProxyColDec && secretbox.IsEncrypted(ar.proxyURL) {
+			plain, err := box.Open(ar.proxyURL)
+			if err != nil {
+				return stats, fmt.Errorf("decrypt account #%d proxy_url: %w", ar.id, err)
+			}
+			newProxy = plain
+			changed = true
+		} else if hasProxyColDec && ar.proxyURL != "" {
+			stats.AlreadyInTargetState++
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cookie = ? WHERE id = ?`, plain, ar.id); err != nil {
-			return stats, fmt.Errorf("update decrypted account #%d: %w", ar.id, err)
+		if changed {
+			if hasProxyColDec {
+				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cookie = ?, proxy_url = ? WHERE id = ?`, newCookie, newProxy, ar.id); err != nil {
+					return stats, fmt.Errorf("update decrypted account #%d: %w", ar.id, err)
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cookie = ? WHERE id = ?`, newCookie, ar.id); err != nil {
+					return stats, fmt.Errorf("update decrypted account #%d: %w", ar.id, err)
+				}
+			}
+			stats.AccountsTransformed++
 		}
-		stats.AccountsTransformed++
 	}
 
 	// 4. Channel configs

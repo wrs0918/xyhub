@@ -3,8 +3,10 @@ package autopilot
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -568,6 +571,12 @@ func selectCandidateImagesForItemWithOCR(
 	if err := enforceCoverImageOCRAndCompliance(ctx, store, ocrCfg, baseDir, newCoverRel, newCoverBytes, sourceTag == "ai_image_gen", title); err != nil {
 		cleanupStagedImages(baseDir, []string{newCoverRel})
 		slog.Warn("growth cover image blocked by OCR/compliance gate", "item_id", itemID, "source", sourceTag, "error", err)
+		_ = store.RecordAutomationRun(ctx, db.AutomationRun{
+			TaskType: "image_ocr_gate",
+			TargetID: itemID,
+			Status:   "failed",
+			Message:  "主图合规拦截：" + err.Error(),
+		})
 		return nil, "", err
 	}
 
@@ -590,7 +599,77 @@ func selectCandidateImagesForItemWithOCR(
 	for _, existing := range liveGalleryURLs {
 		addUnique(existing)
 	}
+
+	// Full-Gallery Detail Image OCR Gate: scan every existing detail/gallery image (merged[1:])
+	// with a 24h URL cache when OCR is enabled and configured, dropping violating detail images.
+	if ocrCfg.Enabled && ocrCfg.IsConfigured() && len(merged) > 1 {
+		kept := []string{merged[0]}
+		var blockedMsgs []string
+		for idx := 1; idx < len(merged); idx++ {
+			imgURL := merged[idx]
+			ok, reason := checkGalleryImageOCRWithCache(ctx, store, ocrCfg, baseDir, imgURL)
+			if !ok {
+				blockedMsgs = append(blockedMsgs, fmt.Sprintf("第%d张(%s)", idx+1, reason))
+				continue
+			}
+			kept = append(kept, imgURL)
+		}
+		if len(blockedMsgs) > 0 {
+			msg := fmt.Sprintf("已拦截 %d 张违规详情图：%s", len(blockedMsgs), strings.Join(blockedMsgs, "；"))
+			slog.Warn("growth detail image blocked by OCR/compliance gate", "item_id", itemID, "detail", msg)
+			_ = store.RecordAutomationRun(ctx, db.AutomationRun{
+				TaskType: "image_ocr_gate",
+				TargetID: itemID,
+				Status:   "failed",
+				Message:  msg,
+			})
+		}
+		merged = kept
+	}
 	return merged, sourceTag, nil
+}
+
+type galleryOCRCacheEntry struct {
+	passed    bool
+	reason    string
+	expiresAt time.Time
+}
+
+var galleryOCRCache sync.Map // map[string]galleryOCRCacheEntry
+
+const galleryOCRCacheTTL = 24 * time.Hour
+
+func checkGalleryImageOCRWithCache(
+	ctx context.Context,
+	store *db.Store,
+	ocrCfg compliance.ImageOCRConfig,
+	staticRoot string,
+	imgPathOrURL string,
+) (bool, string) {
+	keyHash := sha256.Sum256([]byte(strings.TrimSpace(imgPathOrURL) + "|" + ocrCfg.Model))
+	cacheKey := hex.EncodeToString(keyHash[:16])
+	now := time.Now()
+	if cached, ok := galleryOCRCache.Load(cacheKey); ok {
+		entry := cached.(galleryOCRCacheEntry)
+		if now.Before(entry.expiresAt) {
+			return entry.passed, entry.reason
+		}
+		galleryOCRCache.Delete(cacheKey)
+	}
+	scanCfg := ocrCfg
+	scanCfg.Enabled = true
+	res, err := compliance.ScanImageFileOrURLWithOCR(ctx, store, scanCfg, staticRoot, imgPathOrURL)
+	passed := err == nil && res.Passed && res.Verdict != compliance.VerdictBlock
+	reason := ""
+	if !passed {
+		reason = ocrBlockReason(res, err)
+	}
+	galleryOCRCache.Store(cacheKey, galleryOCRCacheEntry{
+		passed:    passed,
+		reason:    reason,
+		expiresAt: now.Add(galleryOCRCacheTTL),
+	})
+	return passed, reason
 }
 
 func toComplianceFallbackAI(cfg xianyu.AIConfig) compliance.ImageOCRFallbackAI {

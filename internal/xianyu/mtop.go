@@ -203,6 +203,21 @@ func MTOPCall(ctx context.Context, cookie, api string, data map[string]any, opts
 	}
 	isCustomClient := opts.HTTPClient != nil || opts.BaseURL != ""
 	client := opts.HTTPClient
+	if client == nil && opts.AccountDBID > 0 {
+		proxyCli, pErr := ResolveAccountHTTPClient(ctx, getGlobalProxyStore(), opts.AccountDBID, nil)
+		if pErr != nil {
+			return &MTOPResult{
+				Success: false,
+				Cookie:  strings.TrimSpace(cookie),
+				Error:   pErr.Error(),
+				Status:  "network_error",
+			}
+		}
+		if proxyCli != nil {
+			client = proxyCli
+			isCustomClient = true
+		}
+	}
 	if client == nil {
 		client = defaultMTOPHTTPClient
 	}

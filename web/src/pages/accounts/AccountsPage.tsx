@@ -957,6 +957,54 @@ export function AccountsPage() {
                           售出后自动补上架
                         </DropdownMenuCheckboxItem>
                         <DropdownMenuCheckboxItem
+                          checked={Boolean(acc.auto_freeship)}
+                          disabled={isLocked(`acc:switch:${acc.id}:auto_freeship`)}
+                          onCheckedChange={(checked) =>
+                            handleToggleAccountSwitch(acc.id, 'auto_freeship', Boolean(checked))
+                          }
+                        >
+                          二人小刀自动免拼
+                        </DropdownMenuCheckboxItem>
+                        <DropdownMenuCheckboxItem
+                          checked={Boolean(acc.auto_flower)}
+                          disabled={isLocked(`acc:switch:${acc.id}:auto_flower`)}
+                          onCheckedChange={(checked) =>
+                            handleToggleAccountSwitch(acc.id, 'auto_flower', Boolean(checked))
+                          }
+                        >
+                          自动求小红花
+                        </DropdownMenuCheckboxItem>
+                        <DropdownMenuItem
+                          onClick={() => {
+                            const next = window.prompt(
+                              `配置账号「${acc.nickname || acc.account_id}」独立代理（支持 http/https/socks5，留空清除；失败即停不回落本机 IP）`,
+                              acc.proxy_url_masked || ''
+                            )
+                            if (next === null) return
+                            void runLocked(`acc:proxy:${acc.id}`, async () => {
+                              try {
+                                await apiClient.patchAccount(acc.id, { proxy_url: next.trim() })
+                                void qc.invalidateQueries({ queryKey: ['accounts'] })
+                                if (next.trim()) {
+                                  const tRes = await apiClient.testAccountProxy(acc.id)
+                                  if (tRes.ok) {
+                                    toast.success(`代理已保存并连通：${tRes.message}`)
+                                  } else {
+                                    toast.warning(`代理已保存但连通测试未通过：${tRes.message}`)
+                                  }
+                                } else {
+                                  toast.success('已清除账号独立代理')
+                                }
+                              } catch (err) {
+                                toast.error(errorMessage(err, '保存账号代理失败'))
+                              }
+                            })
+                          }}
+                        >
+                          <KeyRound className="size-3.5" />
+                          {acc.has_proxy ? '修改/清除独立代理' : '设置独立代理'}
+                        </DropdownMenuItem>
+                        <DropdownMenuCheckboxItem
                           checked={Boolean(acc.enabled)}
                           disabled={isLocked(`acc:switch:${acc.id}:enabled`)}
                           onCheckedChange={(checked) =>

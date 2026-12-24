@@ -148,55 +148,155 @@ func localFallbackCSReply(intent string, pub AICSPublicItemContext, floorPrice f
 	}
 }
 
+// MatchedReplyRule holds the winning reply_rules entry and its behavioral flags.
+type MatchedReplyRule struct {
+	ID            int64
+	RuleType      string
+	ReplyText     string
+	ReplyOnce     bool
+	HandoffNotify bool
+}
+
+func ruleMatchesItemScope(ruleItemID, itemIDsJSON, targetItemID string) bool {
+	target := strings.TrimSpace(targetItemID)
+	primary := strings.TrimSpace(ruleItemID)
+	var extra []string
+	if raw := strings.TrimSpace(itemIDsJSON); raw != "" && raw != "[]" {
+		_ = json.Unmarshal([]byte(raw), &extra)
+	}
+	if primary == "" && len(extra) == 0 {
+		return true
+	}
+	if target == "" {
+		return false
+	}
+	if primary != "" && primary == target {
+		return true
+	}
+	for _, id := range extra {
+		if strings.TrimSpace(id) == target {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchKeywordReplyRule evaluates deterministic exact/contains/regex reply_rules for an incoming buyer message.
 func MatchKeywordReplyRule(ctx context.Context, store *db.Store, accountDBID int64, itemID, content string) string {
-	if store == nil || store.DB == nil {
+	m := MatchReplyRuleDetail(ctx, store, accountDBID, "", itemID, "keyword", content)
+	if m == nil {
 		return ""
+	}
+	return m.ReplyText
+}
+
+// MatchReplyRuleDetail evaluates reply_rules of the given ruleType ("keyword", "first_consult", or "default_fallback"),
+// supporting multi-item scope (item_ids_json), reply_once atomic claims, and handoff_notify flags.
+func MatchReplyRuleDetail(ctx context.Context, store *db.Store, accountDBID int64, convID, itemID, wantRuleType, content string) *MatchedReplyRule {
+	if store == nil || store.DB == nil {
+		return nil
+	}
+	if err := db.EnsureP3Migrations(ctx, store.DB); err != nil {
+		slog.Warn("MatchReplyRuleDetail ensure p3 migrations failed", "err", err)
+	}
+	wantType := strings.ToLower(strings.TrimSpace(wantRuleType))
+	if wantType == "" {
+		wantType = "keyword"
 	}
 	text := strings.TrimSpace(content)
-	if text == "" {
-		return ""
+	if wantType == "keyword" && text == "" {
+		return nil
 	}
 	rows, err := store.Reader().QueryContext(ctx, `
-		SELECT item_id, keyword, match_type, reply_text
+		SELECT id, item_id, COALESCE(item_ids_json, '[]'), COALESCE(rule_type, 'keyword'),
+		       keyword, match_type, reply_text, COALESCE(reply_once, 0), COALESCE(handoff_notify, 0)
 		FROM reply_rules
 		WHERE enabled = 1 AND (account_id IS NULL OR account_id = ?)
 		ORDER BY id ASC
 	`, accountDBID)
 	if err != nil {
-		return ""
+		return nil
 	}
-	defer rows.Close()
+	type ruleRow struct {
+		id            int64
+		itemID        string
+		itemIDsJSON   string
+		ruleType      string
+		kw            string
+		matchType     string
+		replyText     string
+		replyOnce     int
+		handoffNotify int
+	}
+	var rules []ruleRow
+	for rows.Next() {
+		var r ruleRow
+		if rows.Scan(&r.id, &r.itemID, &r.itemIDsJSON, &r.ruleType, &r.kw, &r.matchType, &r.replyText, &r.replyOnce, &r.handoffNotify) == nil {
+			rules = append(rules, r)
+		}
+	}
+	_ = rows.Close()
 
 	lowerText := strings.ToLower(text)
-	for rows.Next() {
-		var ruleItemID, kw, matchType, replyText string
-		if rows.Scan(&ruleItemID, &kw, &matchType, &replyText) != nil {
+	for _, r := range rules {
+		rt := strings.ToLower(strings.TrimSpace(r.ruleType))
+		if rt == "" {
+			rt = "keyword"
+		}
+		if rt != wantType {
 			continue
 		}
-		if strings.TrimSpace(ruleItemID) != "" && strings.TrimSpace(ruleItemID) != strings.TrimSpace(itemID) {
+		if !ruleMatchesItemScope(r.itemID, r.itemIDsJSON, itemID) {
 			continue
 		}
-		k := strings.TrimSpace(kw)
-		if k == "" || strings.TrimSpace(replyText) == "" {
+		if strings.TrimSpace(r.replyText) == "" {
 			continue
 		}
 		matched := false
-		switch strings.ToLower(strings.TrimSpace(matchType)) {
-		case "exact":
-			matched = strings.EqualFold(text, k)
-		case "regex":
-			if re, rErr := compileCachedKeywordRegex(k); rErr == nil {
-				matched = re.MatchString(text)
+		if wantType == "first_consult" || wantType == "default_fallback" {
+			matched = true
+		} else {
+			k := strings.TrimSpace(r.kw)
+			if k == "" {
+				continue
 			}
-		default:
-			matched = strings.Contains(lowerText, strings.ToLower(k))
+			switch strings.ToLower(strings.TrimSpace(r.matchType)) {
+			case "exact":
+				matched = strings.EqualFold(text, k)
+			case "regex":
+				if re, rErr := compileCachedKeywordRegex(k); rErr == nil {
+					matched = re.MatchString(text)
+				}
+			default:
+				matched = strings.Contains(lowerText, strings.ToLower(k))
+			}
 		}
-		if matched {
-			return replyText
+		if !matched {
+			continue
+		}
+		if r.replyOnce != 0 && convID != "" {
+			rk := fmt.Sprintf("reply_once:%d:%d:%s", r.id, accountDBID, stripGoofishDomain(convID))
+			claimed, cErr := store.ClaimAutomationRun(ctx, db.AutomationRun{
+				RunKey:    rk,
+				TaskType:  "keyword_once",
+				AccountID: accountDBID,
+				TargetID:  stripGoofishDomain(convID),
+				Status:    "success",
+				Message:   fmt.Sprintf("命中仅回复一次规则 #%d", r.id),
+			})
+			if cErr != nil || !claimed {
+				continue
+			}
+		}
+		return &MatchedReplyRule{
+			ID:            r.id,
+			RuleType:      rt,
+			ReplyText:     r.replyText,
+			ReplyOnce:     r.replyOnce != 0,
+			HandoffNotify: r.handoffNotify != 0,
 		}
 	}
-	return ""
+	return nil
 }
 
 func compileCachedKeywordRegex(pattern string) (*regexp.Regexp, error) {
@@ -230,6 +330,9 @@ func ShouldProcessIncomingMessage(direction, msgType, content, senderID, myUID s
 		return false
 	}
 	cleanSender := stripGoofishDomain(senderID)
+	if IsOfficialSystemPeerID(cleanSender, "") {
+		return false
+	}
 	cleanMe := stripGoofishDomain(myUID)
 	if cleanMe != "" && cleanSender != "" && cleanSender == cleanMe {
 		return false
@@ -304,6 +407,15 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 		return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
 	}
 	cleanSender := stripGoofishDomain(req.PeerID)
+	extraSysIDs := ""
+	if store != nil && store.DB != nil {
+		if raw, found, _ := store.GetSetting(ctx, "xianyu_system_user_ids", ""); found {
+			extraSysIDs = raw
+		}
+	}
+	if IsOfficialSystemPeerID(cleanSender, extraSysIDs) {
+		return AutoReplyOutcome{SkippedReason: "official_system_user"}
+	}
 	cleanMe := stripGoofishDomain(req.MyUID)
 	if cleanMe != "" && cleanSender != "" && cleanSender == cleanMe {
 		return AutoReplyOutcome{SkippedReason: "filtered_message_type"}
@@ -530,21 +642,125 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 		return AutoReplyOutcome{SkippedReason: "rate_limited", Intent: intent}
 	}
 
-	// (d1) Fast deterministic keyword auto-reply rules first.
+	// (d0) Item-scoped / global first-consult welcome reply (at most once per conversation + item).
 	replyText := ""
 	replySource := ""
 	var floorPrice float64
 	var triggeredGuardrail bool
 	budgetReserved := false
 
-	if kwReply := MatchKeywordReplyRule(ctx, store, req.AccountDBID, req.ItemID, effContent); strings.TrimSpace(kwReply) != "" {
-		if ok, reason := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); !ok {
-			return AutoReplyOutcome{SkippedReason: reason, Intent: intent}
+	if fcRule := MatchReplyRuleDetail(ctx, store, req.AccountDBID, cid, req.ItemID, "first_consult", effContent); fcRule != nil {
+		priorInbound := 0
+		_ = store.Reader().QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM messages
+			WHERE account_id = ? AND conversation_id = ? AND LOWER(direction) = 'in'
+		`, req.AccountDBID, cid).Scan(&priorInbound)
+		if priorInbound <= 1 {
+			fcKey := fmt.Sprintf("first_consult:%d:%s:%s", req.AccountDBID, cid, firstNonEmpty(strings.TrimSpace(req.ItemID), "all"))
+			if claimed, cErr := store.ClaimAutomationRun(ctx, db.AutomationRun{
+				RunKey:    fcKey,
+				TaskType:  "first_reply",
+				AccountID: req.AccountDBID,
+				TargetID:  cid,
+				Status:    "success",
+				Message:   "首次咨询自动发送预设欢迎语",
+			}); cErr == nil && claimed {
+				replyText = strings.TrimSpace(fcRule.ReplyText)
+				replySource = "first_consult"
+			}
 		}
-		budgetReserved = true
-		replyText = strings.TrimSpace(kwReply)
-		replySource = "keyword"
-	} else if cfg.AIEnabled && cfg.AICSEnabled {
+	}
+
+	// (d1) Fast deterministic keyword auto-reply rules first.
+	if strings.TrimSpace(replyText) == "" {
+		if kwRule := MatchReplyRuleDetail(ctx, store, req.AccountDBID, cid, req.ItemID, "keyword", effContent); kwRule != nil && strings.TrimSpace(kwRule.ReplyText) != "" {
+			if ok, reason := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); !ok {
+				return AutoReplyOutcome{SkippedReason: reason, Intent: intent}
+			}
+			budgetReserved = true
+			replyText = strings.TrimSpace(kwRule.ReplyText)
+			replySource = "keyword"
+			if kwRule.HandoffNotify {
+				if _, pErr := PauseConversationForEscalation(ctx, store, req.AccountDBID, cid, req.PeerID, req.BuyerNick, req.ItemID, nowUTC); pErr != nil {
+					slog.Warn("handoff_notify pause failed", "account_id", req.AccountDBID, "conversation_id", cid, "err", pErr)
+				}
+				if req.NotifyFn != nil {
+					buyerLabel := firstNonEmpty(strings.TrimSpace(req.BuyerNick), strings.TrimSpace(req.PeerID))
+					req.NotifyFn(ctx, "human_handover", "关键词规则触发转人工",
+						fmt.Sprintf("**买家**：%s\n**会话**：`%s`\n**消息**：%s", buyerLabel, cid, truncateRunes(effContent, 160)))
+				}
+			}
+		}
+	}
+
+	// (d1.5) Optional External Agent / Dify / FastGPT delegation before built-in AI.
+	if strings.TrimSpace(replyText) == "" {
+		extCfg := LoadExtAgentConfig(ctx, store)
+		if extCfg.Enabled && strings.TrimSpace(extCfg.BaseURL) != "" {
+			pub, _, _, _, _ := LoadAICSContextFromDB(ctx, store, req.AccountDBID, cid, req.ItemID, false)
+			orderStage := ""
+			if extCfg.PassOrderStage {
+				_ = store.Reader().QueryRowContext(ctx, `
+					SELECT COALESCE(status, '') FROM orders
+					WHERE account_id = ? AND (conversation_id = ? OR buyer_id = ?)
+					ORDER BY id DESC LIMIT 1
+				`, req.AccountDBID, cid, req.PeerID).Scan(&orderStage)
+			}
+			agStart := time.Now()
+			agRes, agErr := CallExternalAgent(ctx, extCfg, ExtAgentRequest{
+				AccountDBID:    req.AccountDBID,
+				ConversationID: cid,
+				BuyerID:        req.PeerID,
+				BuyerNick:      req.BuyerNick,
+				ItemID:         req.ItemID,
+				ItemTitle:      pub.ItemTitle,
+				ItemPriceCNY:   pub.ItemPriceCNY,
+				OrderStage:     orderStage,
+				Text:           effContent,
+			})
+			agDur := time.Since(agStart).Milliseconds()
+			if agErr != nil {
+				slog.Warn("external agent call failed, falling back to built-in AI", "err", agErr)
+				_ = store.RecordAutomationRun(ctx, db.AutomationRun{
+					TaskType:   "agent_reply",
+					AccountID:  req.AccountDBID,
+					TargetID:   cid,
+					Status:     "failed",
+					Message:    agErr.Error(),
+					DurationMs: agDur,
+				})
+			} else if agRes.Handled && strings.TrimSpace(agRes.ReplyText) != "" {
+				safe := sanitizeExternalAgentReply(ctx, store, agRes.ReplyText)
+				if safe != "" {
+					if ok, reason := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); !ok {
+						return AutoReplyOutcome{SkippedReason: reason, Intent: intent}
+					}
+					budgetReserved = true
+					replyText = safe
+					replySource = "ext_agent"
+					_ = store.RecordAutomationRun(ctx, db.AutomationRun{
+						TaskType:   "agent_reply",
+						AccountID:  req.AccountDBID,
+						TargetID:   cid,
+						Status:     "success",
+						Message:    fmt.Sprintf("已由外部 Agent (%s) 生成回复", extCfg.Protocol),
+						DurationMs: agDur,
+					})
+				} else {
+					_ = store.RecordAutomationRun(ctx, db.AutomationRun{
+						TaskType:   "agent_reply",
+						AccountID:  req.AccountDBID,
+						TargetID:   cid,
+						Status:     "failed",
+						Message:    "外部 Agent 回复未通过合规校验，已拦截",
+						DurationMs: agDur,
+					})
+				}
+			}
+		}
+	}
+
+	if strings.TrimSpace(replyText) == "" && cfg.AIEnabled && cfg.AICSEnabled {
 		// (d2) Invoke Context-Aware AI Smart Customer Service.
 		pub, history, floor, bargainingAllowed, redactions := LoadAICSContextFromDB(
 			ctx, store, req.AccountDBID, cid, req.ItemID, cfg.BargainEnabled,
@@ -589,6 +805,16 @@ func ProcessIncomingAutoReply(ctx context.Context, store *db.Store, req Incoming
 				}
 			default:
 				return AutoReplyOutcome{SkippedReason: "ai_cs_busy", Intent: intent, FloorPrice: floor}
+			}
+		}
+	}
+
+	if strings.TrimSpace(replyText) == "" {
+		if dfRule := MatchReplyRuleDetail(ctx, store, req.AccountDBID, cid, req.ItemID, "default_fallback", effContent); dfRule != nil && strings.TrimSpace(dfRule.ReplyText) != "" {
+			if ok, _ := ReserveAutoReplyBudget(req.AccountDBID, cid, cfg, nowUTC); ok {
+				budgetReserved = true
+				replyText = strings.TrimSpace(dfRule.ReplyText)
+				replySource = "default_fallback"
 			}
 		}
 	}

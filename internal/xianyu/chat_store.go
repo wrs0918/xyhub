@@ -81,6 +81,9 @@ func UpsertChatConversation(ctx context.Context, store *db.Store, accountDBID in
 		}
 	}
 
+	if IsOfficialSystemPeerID(s.PeerID, "") {
+		s.Unread = 0
+	}
 	nowStr := db.FormatUTCTime(db.NowUTC())
 	lastAt := db.FormatUTCTimePtr(s.LastMessageAt)
 	_, err := store.DB.ExecContext(ctx, `

@@ -160,6 +160,19 @@ func investigateRemovedItem(
 		`, reason, nowStr, cleanID); err != nil && !isMissingTableErr(err) {
 			slog.Warn("update opportunity_pool violation_reason failed", "item_id", cleanID, "error", err)
 		}
+
+		status := "success"
+		if suspected {
+			status = "failed"
+		}
+		_ = store.RecordAutomationRun(ctx, db.AutomationRun{
+			TaskType:    "item_removed_probe",
+			AccountID:   accountDBID,
+			TargetID:    cleanID,
+			TargetTitle: "",
+			Status:      status,
+			Message:     reason,
+		})
 	}
 
 	return reason, suspected

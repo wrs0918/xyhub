@@ -84,6 +84,7 @@ type effectiveSettings struct {
 	ConfirmNudgeEnabled    bool     `json:"confirm_nudge_enabled"`
 	ConfirmNudgeHours      int      `json:"confirm_nudge_hours"`
 	ConfirmNudgeText       string   `json:"confirm_nudge_text"`
+	AICSDebounceSec        int      `json:"ai_cs_debounce_sec"`
 	WatchdogOOSStrategy    string   `json:"watchdog_oos_strategy"`
 	WatchdogHikePriceCNY   float64  `json:"watchdog_hike_price_cny"`
 	CookieCloudEnabled     bool     `json:"cookiecloud_enabled"`
@@ -250,6 +251,16 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 	}
 	confirmNudgeText := strings.TrimSpace(getOr("confirm_nudge_text", ""))
 
+	aiCSDebounceSec := 0
+	if raw, found, _ := s.Store.GetSetting(ctx, "ai_cs_debounce_sec", ""); found {
+		if n, convErr := strconv.Atoi(strings.TrimSpace(raw)); convErr == nil && n >= 0 {
+			if n > 15 {
+				n = 15
+			}
+			aiCSDebounceSec = n
+		}
+	}
+
 	watchdogOOSStrategy := strings.TrimSpace(getOr("watchdog_oos_strategy", ""))
 	watchdogHikePriceCNY := 999.0
 	if raw, found, _ := s.Store.GetSetting(ctx, "watchdog_hike_price_cny", ""); found {
@@ -337,6 +348,7 @@ func (s *Server) loadEffectiveSettings(ctx context.Context) (*effectiveSettings,
 		ConfirmNudgeEnabled:    confirmNudgeEnabled,
 		ConfirmNudgeHours:      confirmNudgeHours,
 		ConfirmNudgeText:       confirmNudgeText,
+		AICSDebounceSec:        aiCSDebounceSec,
 		WatchdogOOSStrategy:    watchdogOOSStrategy,
 		WatchdogHikePriceCNY:   watchdogHikePriceCNY,
 		CookieCloudEnabled:     cookieCloudEnabled,
@@ -522,6 +534,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		ConfirmNudgeEnabled      *bool     `json:"confirm_nudge_enabled"`
 		ConfirmNudgeHours        *int      `json:"confirm_nudge_hours"`
 		ConfirmNudgeText         *string   `json:"confirm_nudge_text"`
+		AICSDebounceSec          *int      `json:"ai_cs_debounce_sec"`
 		WatchdogOOSStrategy      *string   `json:"watchdog_oos_strategy"`
 		WatchdogHikePriceCNY     *float64  `json:"watchdog_hike_price_cny"`
 		CookieCloudEnabled       *bool     `json:"cookiecloud_enabled"`
@@ -855,6 +868,13 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ConfirmNudgeText != nil {
 		_ = s.Store.SetSetting(ctx, "confirm_nudge_text", strings.TrimSpace(*body.ConfirmNudgeText))
+	}
+	if body.AICSDebounceSec != nil {
+		if *body.AICSDebounceSec < 0 || *body.AICSDebounceSec > 15 {
+			writeError(w, http.StatusBadRequest, "ai_cs_debounce_sec 必须在 0~15 秒之间")
+			return
+		}
+		_ = s.Store.SetSetting(ctx, "ai_cs_debounce_sec", strconv.Itoa(*body.AICSDebounceSec))
 	}
 	if body.WatchdogOOSStrategy != nil {
 		st := strings.TrimSpace(*body.WatchdogOOSStrategy)

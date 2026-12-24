@@ -408,6 +408,12 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 								slog.Warn("UpsertChatMessage (lwp) failed", "account_id", accountDBID, "conv_id", sess.ConversationID, "err", mErr)
 							} else if ins {
 								msgsImported++
+								if mode != "history" && nm.Direction == "out" && nm.CreatedAt != nil && time.Since(nm.CreatedAt.UTC()) <= 10*time.Minute {
+									MaybePauseConversationOnManualOut(cctx, store, accountDBID, *nm, "sync", nm.CreatedAt.UTC())
+								}
+								if IsBuyerRatedTip(nm.Content) && discoveredOrderNo != "" {
+									_, _ = store.DB.ExecContext(cctx, `UPDATE orders SET buyer_rated_at = COALESCE(buyer_rated_at, ?), updated_at = ? WHERE account_id = ? AND order_no = ?`, db.FormatUTCTime(db.NowUTC()), db.FormatUTCTime(db.NowUTC()), accountDBID, discoveredOrderNo)
+								}
 							}
 						}
 						if !mHasMore || nextMC <= 0 || nextMC == mCursor {
@@ -521,6 +527,12 @@ func SyncAccountChats(ctx context.Context, store *db.Store, connMgr *ConnectionM
 					slog.Warn("UpsertChatMessage (mtop) failed", "account_id", accountDBID, "conv_id", sess.ConversationID, "err", mErr)
 				} else if ins {
 					msgsImported++
+					if mode != "history" && m.Direction == "out" && m.CreatedAt != nil && time.Since(m.CreatedAt.UTC()) <= 10*time.Minute {
+						MaybePauseConversationOnManualOut(ctx, store, accountDBID, m, "sync", m.CreatedAt.UTC())
+					}
+					if IsBuyerRatedTip(m.Content) && discoveredOrderNo != "" {
+						_, _ = store.DB.ExecContext(ctx, `UPDATE orders SET buyer_rated_at = COALESCE(buyer_rated_at, ?), updated_at = ? WHERE account_id = ? AND order_no = ?`, db.FormatUTCTime(db.NowUTC()), db.FormatUTCTime(db.NowUTC()), accountDBID, discoveredOrderNo)
+					}
 				}
 			}
 			if _, uErr := store.DB.ExecContext(ctx, `

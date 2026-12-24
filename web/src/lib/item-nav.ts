@@ -39,5 +39,9 @@ export function buildItemWorkspaceNav({
       label: '商品模板',
       badge: templateCount > 0 ? templateCount : undefined,
     },
+    {
+      to: '/items?tab=runs',
+      label: '自动执行记录',
+    },
   ]
 }

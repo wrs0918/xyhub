@@ -83,6 +83,10 @@ export interface RuleFormState {
   auto_downshelf_on_oos: boolean
   oos_strategy: string
   oos_hike_price_cny: string
+  auto_reprice_cny: string
+  rate_gift_enabled: boolean
+  rate_gift_content: string
+  rate_gift_buyer_daily_once: boolean
   webhook_url: string
   webhook_method: string
   webhook_headers: string
@@ -208,6 +212,10 @@ export const EMPTY_FORM: RuleFormState = {
   auto_downshelf_on_oos: true,
   oos_strategy: 'inherit',
   oos_hike_price_cny: '999',
+  auto_reprice_cny: '',
+  rate_gift_enabled: false,
+  rate_gift_content: '',
+  rate_gift_buyer_daily_once: true,
   webhook_url: '',
   webhook_method: 'POST',
   webhook_headers: '{}',
@@ -297,6 +305,13 @@ export function buildEditForm(p: DeliveryProduct): RuleFormState {
       p.oos_hike_price_cny !== undefined && p.oos_hike_price_cny > 0
         ? String(p.oos_hike_price_cny)
         : '999',
+    auto_reprice_cny:
+      p.auto_reprice_cny !== undefined && p.auto_reprice_cny > 0
+        ? String(p.auto_reprice_cny)
+        : '',
+    rate_gift_enabled: Boolean(p.rate_gift_enabled),
+    rate_gift_content: p.rate_gift_content || '',
+    rate_gift_buyer_daily_once: p.rate_gift_buyer_daily_once ?? true,
     webhook_url: p.webhook_url || '',
     webhook_method: p.webhook_method || 'POST',
     webhook_headers:

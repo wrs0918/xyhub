@@ -85,6 +85,17 @@ export function ProductCardsPage() {
   // Delete confirm
   const [deletingCard, setDeletingCard] = useState<ListingDraft | null>(null)
 
+  // CSV Bulk Import Dialog
+  const [bulkOpen, setBulkOpen] = useState(false)
+  const [bulkCSV, setBulkCSV] = useState(
+    'title,description,price_cny,quantity,category_name,image_urls\n示例数字商品,拍下自动发货使用说明,19.9,10,软件服务,'
+  )
+  const [bulkResult, setBulkResult] = useState<{
+    message: string
+    results: Array<{ row: number; ok: boolean; title?: string; error?: string }>
+  } | null>(null)
+  const [bulkSubmitting, setBulkSubmitting] = useState(false)
+
   // 1-Click Publish to Xianyu Dialog
   const [publishingCard, setPublishingCard] = useState<ListingDraft | null>(null)
   const [selectedAccountIds, setSelectedAccountIds] = useState<number[]>([])
@@ -334,6 +345,18 @@ export function ProductCardsPage() {
         })}
         actions={
           <>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 px-3 text-xs"
+              onClick={() => {
+                setBulkResult(null)
+                setBulkOpen(true)
+              }}
+            >
+              CSV 批量导入
+            </Button>
             <Button
               type="button"
               variant="outline"
@@ -930,6 +953,73 @@ export function ProductCardsPage() {
       </Dialog>
 
       {/* Delete Confirm */}
+      <Dialog open={bulkOpen} onOpenChange={setBulkOpen}>
+        <DialogContent className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>CSV / TSV 批量导入商品模板</DialogTitle>
+            <DialogDescription>
+              支持逗号或 Tab 分隔（最多 200 行），导入时自动执行违禁词合规体检。表头字段：title,description,price_cny,quantity,category_name,image_urls（多图用 | 分隔）。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <textarea
+              aria-label="CSV 批量导入内容"
+              rows={8}
+              value={bulkCSV}
+              onChange={(e) => setBulkCSV(e.target.value)}
+              className="w-full rounded-md border border-input bg-background p-2.5 font-mono text-xs"
+            />
+            {bulkResult && (
+              <div className="max-h-40 overflow-auto rounded-md border bg-muted/30 p-2.5 text-xs space-y-1">
+                <div className="font-semibold text-foreground">{bulkResult.message}</div>
+                {bulkResult.results.map((r) => (
+                  <div
+                    key={r.row}
+                    className={
+                      r.ok
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-rose-700 dark:text-rose-400'
+                    }
+                  >
+                    第 {r.row} 行：{r.title || '—'} — {r.ok ? '已创建草稿模板' : r.error || '失败'}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setBulkOpen(false)}>
+              关闭
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={bulkSubmitting}
+              onClick={() => {
+                void runLocked('cards:bulk-import', async () => {
+                  setBulkSubmitting(true)
+                  try {
+                    const res = await apiClient.bulkImportListings({
+                      csv_text: bulkCSV,
+                      save_as_preset: true,
+                    })
+                    setBulkResult({ message: res.message, results: res.results })
+                    void queryClient.invalidateQueries({ queryKey: ['listings'] })
+                    toast.success(res.message)
+                  } catch (err) {
+                    toast.error(errorMessage(err, '批量导入失败'))
+                  } finally {
+                    setBulkSubmitting(false)
+                  }
+                })
+              }}
+            >
+              {bulkSubmitting ? '导入中…' : '开始合规检查并导入'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <ConfirmDialog
         open={Boolean(deletingCard)}
         onOpenChange={(open) => !open && setDeletingCard(null)}

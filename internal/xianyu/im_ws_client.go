@@ -42,6 +42,7 @@ var (
 // XianyuLive is a per-account Goofish DingTalk LWP WebSocket client.
 type XianyuLive struct {
 	AccountID         string
+	AccountDBID       int64
 	MyID              string
 	DeviceID          string
 	HeartbeatInterval time.Duration
@@ -95,6 +96,19 @@ func NewXianyuLiveWithDevice(accountID, cookie, deviceID string) (*XianyuLive, e
 		cookie:            cookie,
 		pending:           make(map[string]chan map[string]any),
 	}, nil
+}
+
+func (c *XianyuLive) accountDBID() int64 {
+	if c == nil {
+		return 0
+	}
+	if c.AccountDBID > 0 {
+		return c.AccountDBID
+	}
+	if c.MTOPOpts != nil && c.MTOPOpts.AccountDBID > 0 {
+		return c.MTOPOpts.AccountDBID
+	}
+	return 0
 }
 
 // Connected reports whether the WebSocket connection is currently active.
@@ -354,13 +368,20 @@ func (c *XianyuLive) Run(ctx context.Context) error {
 	if wsURL == "" {
 		wsURL = WSURL
 	}
-	dialCtx, dialCancel := context.WithTimeout(runCtx, 30*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+	dialOpts := &websocket.DialOptions{
 		HTTPHeader: http.Header{
 			"Origin":     []string{"https://www.goofish.com"},
 			"User-Agent": []string{LWPUserAgent},
 		},
-	})
+	}
+	if proxyClient, pErr := ResolveAccountHTTPClient(runCtx, getGlobalProxyStore(), c.accountDBID(), nil); pErr != nil {
+		errMsg = pErr.Error()
+		return pErr
+	} else if proxyClient != nil {
+		dialOpts.HTTPClient = proxyClient
+	}
+	dialCtx, dialCancel := context.WithTimeout(runCtx, 30*time.Second)
+	conn, _, err := websocket.Dial(dialCtx, wsURL, dialOpts)
 	dialCancel()
 	if err != nil {
 		errMsg = err.Error()

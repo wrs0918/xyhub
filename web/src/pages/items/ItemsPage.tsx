@@ -91,6 +91,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { ExposurePanel } from './ExposurePanel'
 import { AutolistPanel } from './AutolistPanel'
+import { AutomationRunsPanel } from './AutomationRunsPanel'
 import { PriceSuggestPanel } from '@/pages/delivery/rules/PriceSuggestPanel'
 
 function deriveDefaultPriceKeyword(item: XianyuItem, prod?: DeliveryProduct): string {
@@ -132,6 +133,7 @@ export function ItemsPage() {
 
   const isExposureView = searchParams.get('tab') === 'exposure'
   const isAutolistView = searchParams.get('tab') === 'autolist'
+  const isRunsView = searchParams.get('tab') === 'runs'
   const productIdParam = searchParams.get('productId')
   const activeProductFilterId = useMemo(() => {
     if (!productIdParam) return null
@@ -182,6 +184,11 @@ export function ItemsPage() {
   const [editPrice, setEditPrice] = useState('')
   const [editQty, setEditQty] = useState('')
   const [dryRunPreview, setDryRunPreview] = useState<ItemEditResponse | null>(null)
+  const [imageScanResult, setImageScanResult] = useState<{
+    passed: boolean
+    message?: string
+    results: Array<{ index: number; url: string; passed: boolean; message?: string }>
+  } | null>(null)
 
   // Bind Product Dialog state
   const [bindingItem, setBindingItem] = useState<XianyuItem | null>(null)
@@ -361,6 +368,23 @@ export function ItemsPage() {
       }
     })
   }
+
+  const scanImagesMutation = useMutation({
+    mutationFn: (item: XianyuItem) =>
+      apiClient.scanComplianceImages({
+        image_urls: item.image_urls ?? [],
+        item_id: item.item_id,
+      }),
+    onSuccess: (res) => {
+      setImageScanResult(res)
+      if (res.passed) {
+        toast.success(res.message || '图片合规检测通过')
+      } else {
+        toast.warning(res.message || '检测到疑似违规图片')
+      }
+    },
+    onError: (err) => toast.error(errorMessage(err, '图片合规检测失败')),
+  })
 
   const probeRemovedMutation = useMutation({
     mutationFn: (item: XianyuItem) => apiClient.probeRemovedItem(item.item_id, item.account_id),
@@ -603,7 +627,7 @@ export function ItemsPage() {
   return (
     <div className="space-y-4">
       <h1 className="sr-only">
-        {isExposureView ? '曝光擦亮' : isAutolistView ? '自动扩品' : '在售商品'}
+        {isExposureView ? '曝光擦亮' : isAutolistView ? '自动扩品' : isRunsView ? '自动执行记录' : '在售商品'}
       </h1>
 
       {/* Single Clean Underline Hub Bar + Right Actions */}
@@ -651,6 +675,11 @@ export function ItemsPage() {
         />
       ) : isAutolistView ? (
         <AutolistPanel />
+      ) : isRunsView ? (
+        <AutomationRunsPanel
+          accountId={accountFilter !== 'all' ? Number(accountFilter) : undefined}
+          accountNameMap={accountNameMap}
+        />
       ) : (
         <>
           {/* Active Rule Filter Banner (?productId=<id>) */}
@@ -1876,6 +1905,7 @@ export function ItemsPage() {
           if (!open) {
             setEditingItem(null)
             setDryRunPreview(null)
+            setImageScanResult(null)
           }
         }}
       >
@@ -1956,6 +1986,49 @@ export function ItemsPage() {
                   onChange={(e) => setEditDesc(e.target.value)}
                 />
               </div>
+
+              {(editingItem.image_urls?.length ?? 0) > 0 && (
+                <div className="rounded-lg border bg-muted/25 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-foreground">
+                      主图与详情图 OCR 合规检测（共 {editingItem.image_urls?.length ?? 0} 张）
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 text-xs"
+                      disabled={scanImagesMutation.isPending}
+                      onClick={() => scanImagesMutation.mutate(editingItem)}
+                    >
+                      {scanImagesMutation.isPending ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Shield className="size-3.5" />
+                      )}
+                      检测图片文字违规
+                    </Button>
+                  </div>
+                  {imageScanResult && (
+                    <div className="space-y-1.5 pt-1">
+                      {imageScanResult.results.map((r) => (
+                        <div
+                          key={r.index}
+                          className="flex items-start justify-between gap-2 rounded bg-background px-2.5 py-1.5 text-xs border"
+                        >
+                          <span className="text-foreground">
+                            第 {r.index} 张：{r.message || (r.passed ? '通过' : '存在风险')}
+                          </span>
+                          <StatusBadge
+                            tone={r.passed ? 'success' : 'danger'}
+                            label={r.passed ? '通过' : '违规'}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {dryRunPreview && (
                 <div className="rounded-lg border bg-muted/30 p-3 space-y-2">

@@ -168,11 +168,13 @@ func (s *Server) ensureAICSSchema(ctx context.Context) {
 
 func (s *Server) lookupConversation(ctx context.Context, ref string) (map[string]any, int64, int64, string, string, error) {
 	s.ensureAICSSchema(ctx)
+	_ = db.EnsureP3Migrations(ctx, s.Store.DB)
 	raw := strings.TrimSpace(ref)
 	query := `
 		SELECT id, account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar,
 		       item_id, item_title, item_image, last_message, last_message_at, last_message_direction,
-		       unread_count, message_count, order_no, history_complete, last_read_at, ai_paused_until
+		       unread_count, message_count, order_no, history_complete, last_read_at, ai_paused_until,
+		       COALESCE(buyer_note, '')
 		FROM chat_conversations
 	`
 	rdb := s.Store.Reader()
@@ -197,11 +199,13 @@ func (s *Server) lookupConversation(ctx context.Context, ref string) (map[string
 		historyComplete     bool
 		lastReadAt          sql.NullString
 		aiPausedUntilRaw    sql.NullString
+		buyerNote           string
 	)
 	if err := row.Scan(
 		&id, &accID, &convID, &role, &buyerID, &buyerNick, &buyerAvatar,
 		&itemID, &itemTitle, &itemImage, &lastMsg, &lastMsgAt, &lastMsgDir,
 		&unreadCnt, &msgCnt, &orderNo, &historyComplete, &lastReadAt, &aiPausedUntilRaw,
+		&buyerNote,
 	); err != nil {
 		return nil, 0, 0, "", "", err
 	}
@@ -227,6 +231,7 @@ func (s *Server) lookupConversation(ctx context.Context, ref string) (map[string
 		"last_read_at":           nullStrPtr(lastReadAt.String),
 		"ai_paused":              activePausedUntil != nil,
 		"ai_paused_until":        activePausedUntil,
+		"buyer_note":             buyerNote,
 	}
 	return dto, id, accID, convID, buyerID, nil
 }
@@ -279,11 +284,13 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	var total, unreadTotal int
 	_ = rdb.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(unread_count), 0) FROM chat_conversations WHERE "+where, args...).Scan(&total, &unreadTotal)
 
+	_ = db.EnsureP3Migrations(ctx, s.Store.DB)
 	qArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := rdb.QueryContext(ctx, `
 		SELECT id, account_id, conversation_id, role, buyer_id, buyer_nick, buyer_avatar,
 		       item_id, item_title, item_image, last_message, last_message_at, last_message_direction,
-		       unread_count, message_count, order_no, history_complete, last_read_at, ai_paused_until
+		       unread_count, message_count, order_no, history_complete, last_read_at, ai_paused_until,
+		       COALESCE(buyer_note, '')
 		FROM chat_conversations
 		WHERE `+where+`
 		ORDER BY last_message_at IS NULL, last_message_at DESC, id DESC
@@ -313,11 +320,13 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 			historyComplete    bool
 			lastReadAt         sql.NullString
 			aiPausedUntilRaw   sql.NullString
+			buyerNote          string
 		)
 		if rows.Scan(
 			&id, &aID, &cID, &rRole, &buyerID, &buyerNick, &buyerAvatar,
 			&itemID, &itemTitle, &itemImage, &lastMsg, &lastMsgAt, &lastMsgDir,
 			&unreadCnt, &msgCnt, &orderNo, &historyComplete, &lastReadAt, &aiPausedUntilRaw,
+			&buyerNote,
 		) != nil {
 			continue
 		}
@@ -343,6 +352,7 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 			"last_read_at":           nullStrPtr(lastReadAt.String),
 			"ai_paused":              activePausedUntil != nil,
 			"ai_paused_until":        activePausedUntil,
+			"buyer_note":             buyerNote,
 		})
 	}
 
@@ -1459,6 +1469,112 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 
 	autoEnabled, _ := s.Store.IsAutomationEnabled(ctx, s.Cfg != nil && s.Cfg.AutomationEnabled)
 
+	// 0. Buyer rated tip -> persist orders.buyer_rated_at for post-rating gift automation.
+	if inserted && xianyu.IsBuyerRatedTip(ev.Content) {
+		nowStr := db.FormatUTCTime(db.NowUTC())
+		if ev.OrderID != "" {
+			_, _ = s.Store.DB.ExecContext(ctx, `
+				UPDATE orders SET buyer_rated_at = COALESCE(buyer_rated_at, ?), updated_at = ?
+				WHERE account_id = ? AND order_no = ?
+			`, nowStr, nowStr, accountDBID, strings.TrimSpace(ev.OrderID))
+		} else if ev.ConversationID != "" {
+			_, _ = s.Store.DB.ExecContext(ctx, `
+				UPDATE orders SET buyer_rated_at = COALESCE(buyer_rated_at, ?), updated_at = ?
+				WHERE account_id = ? AND conversation_id = ? AND LOWER(status) IN ('completed', '交易成功', 'shipped')
+			`, nowStr, nowStr, accountDBID, strings.TrimSpace(ev.ConversationID))
+		}
+	}
+
+	// 0.5 Two-stage bargain Stage 1 ("我已小刀，待刀成"): NEVER ship cards; optionally call freeshipping once!
+	if inserted && xianyu.IsBargainPendingCard(ev.Content, ev.Payload) {
+		bOrderNo := strings.TrimSpace(ev.OrderID)
+		bItemID := strings.TrimSpace(ev.ItemID)
+		bBuyerID := strings.TrimSpace(peerID)
+		bConvID := strings.TrimSpace(ev.ConversationID)
+		bCookie := strings.TrimSpace(cookie)
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = db.EnsureP3Migrations(bgCtx, s.Store.DB)
+			if bOrderNo == "" && bConvID != "" {
+				_ = s.Store.Reader().QueryRowContext(bgCtx, `
+					SELECT COALESCE(order_no, '') FROM orders WHERE account_id = ? AND conversation_id = ? ORDER BY id DESC LIMIT 1
+				`, accountDBID, bConvID).Scan(&bOrderNo)
+				bOrderNo = strings.TrimSpace(bOrderNo)
+			}
+			if bOrderNo != "" {
+				_, _ = s.Store.DB.ExecContext(bgCtx, `
+					UPDATE orders SET bargain_stage = 'pending_knife', updated_at = ?
+					WHERE account_id = ? AND order_no = ? AND COALESCE(bargain_stage, '') = ''
+				`, db.FormatUTCTime(db.NowUTC()), accountDBID, bOrderNo)
+			}
+			if !autoEnabled || bCookie == "" || bOrderNo == "" {
+				return
+			}
+			var autoFreeship int
+			_ = s.Store.Reader().QueryRowContext(bgCtx, `SELECT COALESCE(auto_freeship, 0) FROM accounts WHERE id = ?`, accountDBID).Scan(&autoFreeship)
+			if autoFreeship == 0 {
+				return
+			}
+			if bItemID == "" {
+				_ = s.Store.Reader().QueryRowContext(bgCtx, `SELECT COALESCE(item_id, '') FROM orders WHERE account_id = ? AND order_no = ? LIMIT 1`, accountDBID, bOrderNo).Scan(&bItemID)
+			}
+			if bBuyerID == "" {
+				_ = s.Store.Reader().QueryRowContext(bgCtx, `SELECT COALESCE(buyer_id, '') FROM orders WHERE account_id = ? AND order_no = ? LIMIT 1`, accountDBID, bOrderNo).Scan(&bBuyerID)
+			}
+			if bItemID == "" || bBuyerID == "" {
+				return
+			}
+			runKey := fmt.Sprintf("bargain_freeship:%d:%s", accountDBID, bOrderNo)
+			claimed, cErr := s.Store.ClaimAutomationRun(bgCtx, db.AutomationRun{
+				RunKey:    runKey,
+				TaskType:  "bargain_freeship",
+				AccountID: accountDBID,
+				TargetID:  bOrderNo,
+				Status:    "claimed",
+				Message:   "收到「待刀成」卡片，准备执行二人小刀自动免拼",
+			})
+			if cErr != nil || !claimed {
+				return
+			}
+			start := time.Now()
+			res := xianyu.FreeShippingBargain(bgCtx, bCookie, bOrderNo, bItemID, bBuyerID, &xianyu.MTOPOptions{
+				OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accountDBID),
+				RiskGuard:      s.RiskGuard,
+				AccountDBID:    accountDBID,
+				IsWrite:        true,
+			})
+			durMs := time.Since(start).Milliseconds()
+			if res != nil && res.Success {
+				_, _ = s.Store.DB.ExecContext(bgCtx, `UPDATE orders SET bargain_stage = 'freeship_done', updated_at = ? WHERE account_id = ? AND order_no = ?`, db.FormatUTCTime(db.NowUTC()), accountDBID, bOrderNo)
+				_ = s.Store.RecordAutomationRun(bgCtx, db.AutomationRun{
+					RunKey:     runKey,
+					TaskType:   "bargain_freeship",
+					AccountID:  accountDBID,
+					TargetID:   bOrderNo,
+					Status:     "success",
+					Message:    res.Message,
+					DurationMs: durMs,
+				})
+			} else {
+				errMsg := "免拼失败"
+				if res != nil && res.Message != "" {
+					errMsg = res.Message
+				}
+				_ = s.Store.RecordAutomationRun(bgCtx, db.AutomationRun{
+					RunKey:     runKey,
+					TaskType:   "bargain_freeship",
+					AccountID:  accountDBID,
+					TargetID:   bOrderNo,
+					Status:     "failed",
+					Message:    errMsg,
+					DurationMs: durMs,
+				})
+			}
+		}()
+		return
+	}
+
 	// 1. Order / Paid event -> hydrate order detail and auto-fulfill if eligible.
 	if ev.OrderID != "" || ev.IsPaidEvent {
 		orderNo := strings.TrimSpace(ev.OrderID)
@@ -1580,6 +1696,11 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 			if err != nil || ord == nil {
 				return
 			}
+			if xianyu.ClassifyOrderStatusBucket(ord.Status) == "pending_pay" {
+				if repriced, rMsg := xianyu.MaybeAutoRepricePendingOrder(bgCtx, s.Store, s.RiskGuard, accountDBID, ord, ck, mtopOpts); repriced {
+					log.Printf("[ws] auto-repriced pending order %s: %s", ord.OrderNo, rMsg)
+				}
+			}
 			s.EmitEvent("order.updated", map[string]any{
 				"account_id": accountDBID,
 				"order_id":   ord.ID,
@@ -1629,14 +1750,12 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 		}()
 	}
 
-	// 2. Auto-reply pipeline (human takeover pause -> loop guard -> keyword rules -> AI Smart CS + guardrails).
+	// 2. Auto-reply pipeline (human takeover pause -> loop guard -> first_consult -> keyword rules -> ext agent -> AI Smart CS + guardrails).
 	if inserted && direction == "in" && !ev.IsPaidEvent && autoEnabled && autoReply && s.ConnMgr != nil && ctx.Err() == nil {
 		s.ensureAICSSchema(ctx)
 		var messageDBID int64
 		_ = s.Store.DB.QueryRowContext(ctx, `SELECT id FROM messages WHERE account_id = ? AND external_id = ? LIMIT 1`, accountDBID, extID).Scan(&messageDBID)
-		replyCtx, replyCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer replyCancel()
-		outcome := xianyu.ProcessIncomingAutoReply(replyCtx, s.Store, xianyu.IncomingAutoReplyRequest{
+		req := xianyu.IncomingAutoReplyRequest{
 			AccountDBID:    accountDBID,
 			MessageDBID:    messageDBID,
 			MyUID:          myUID,
@@ -1663,19 +1782,85 @@ func (s *Server) HandleLiveWSFrame(ctx context.Context, accountDBID int64, frame
 					s.NotifySvc.Send(notifyCtx, event, title, markdown, true)
 				}
 			},
-		})
-		if outcome.Replied {
-			s.EmitEvent("chat.message", map[string]any{
-				"account_id":      accountDBID,
-				"conversation_id": ev.ConversationID,
-				"direction":       "out",
-				"msg_type":        "text",
-				"content":         outcome.ReplyText,
-				"sender_id":       myUID,
-				"auto":            true,
-				"source":          outcome.Source,
-			})
 		}
+		debounceSec := 0
+		if raw, found, _ := s.Store.GetSetting(ctx, "ai_cs_debounce_sec", ""); found {
+			if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+				if n > 15 {
+					n = 15
+				}
+				debounceSec = n
+			}
+		}
+		if debounceSec > 0 && msgType == "text" {
+			s.scheduleDebouncedAutoReply(req, time.Duration(debounceSec)*time.Second)
+		} else {
+			s.dispatchAutoReplyNow(req)
+		}
+	}
+}
+
+type pendingDebouncedReply struct {
+	texts []string
+	req   xianyu.IncomingAutoReplyRequest
+	timer *time.Timer
+}
+
+func (s *Server) scheduleDebouncedAutoReply(req xianyu.IncomingAutoReplyRequest, wait time.Duration) {
+	key := fmt.Sprintf("%d:%s", req.AccountDBID, strings.TrimSpace(req.ConversationID))
+	s.replyDebounceMu.Lock()
+	defer s.replyDebounceMu.Unlock()
+	if s.replyDebounce == nil {
+		s.replyDebounce = make(map[string]*pendingDebouncedReply)
+	}
+	if existing, ok := s.replyDebounce[key]; ok {
+		existing.timer.Stop()
+		existing.texts = append(existing.texts, req.Content)
+		existing.req = req
+		existing.req.Content = strings.Join(existing.texts, "\n")
+		existing.timer = time.AfterFunc(wait, func() {
+			s.fireDebouncedAutoReply(key)
+		})
+		return
+	}
+	entry := &pendingDebouncedReply{
+		texts: []string{req.Content},
+		req:   req,
+	}
+	entry.timer = time.AfterFunc(wait, func() {
+		s.fireDebouncedAutoReply(key)
+	})
+	s.replyDebounce[key] = entry
+}
+
+func (s *Server) fireDebouncedAutoReply(key string) {
+	s.replyDebounceMu.Lock()
+	entry, ok := s.replyDebounce[key]
+	if ok {
+		delete(s.replyDebounce, key)
+	}
+	s.replyDebounceMu.Unlock()
+	if !ok || entry == nil {
+		return
+	}
+	s.dispatchAutoReplyNow(entry.req)
+}
+
+func (s *Server) dispatchAutoReplyNow(req xianyu.IncomingAutoReplyRequest) {
+	replyCtx, replyCancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer replyCancel()
+	outcome := xianyu.ProcessIncomingAutoReply(replyCtx, s.Store, req)
+	if outcome.Replied {
+		s.EmitEvent("chat.message", map[string]any{
+			"account_id":      req.AccountDBID,
+			"conversation_id": req.ConversationID,
+			"direction":       "out",
+			"msg_type":        "text",
+			"content":         outcome.ReplyText,
+			"sender_id":       req.MyUID,
+			"auto":            true,
+			"source":          outcome.Source,
+		})
 	}
 }
 

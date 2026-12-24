@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/wrs0918/xyhub/internal/db"
 	"github.com/wrs0918/xyhub/internal/xianyu"
 )
 
@@ -89,6 +90,11 @@ func (s *Scheduler) runAutoZombieRelist(ctx context.Context) *xianyu.AutoZombieR
 			"relisted", rep.Relisted,
 			"archived", rep.Archived,
 		)
+		_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+			TaskType: "zombie_relist",
+			Status:   "success",
+			Message:  fmt.Sprintf("扫描 %d 件，重发 %d 件，归档 %d 件", rep.Scanned, rep.Relisted, rep.Archived),
+		})
 	}
 	return rep
 }

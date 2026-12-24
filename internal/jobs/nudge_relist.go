@@ -719,15 +719,32 @@ func (s *Scheduler) runAutoConfirmNudge(ctx context.Context, nowCST time.Time) i
 		}
 		nudgeStart := time.Now()
 		res, nErr := SendOrderConfirmNudge(ctx, s.Store, s.ConnMgr, s.RiskGuard, c.orderID, "", false)
+		durMs := time.Since(nudgeStart).Milliseconds()
 		if nErr != nil {
 			slog.Warn("scheduler auto confirm nudge failed",
 				"order_no", c.orderNo,
 				"account_id", c.accountID,
-				"duration_ms", time.Since(nudgeStart).Milliseconds(),
+				"duration_ms", durMs,
 				"error", nErr,
 			)
+			_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+				TaskType:   "confirm_nudge",
+				AccountID:  c.accountID,
+				TargetID:   c.orderNo,
+				Status:     "failed",
+				Message:    nErr.Error(),
+				DurationMs: durMs,
+			})
 		} else if res != nil && res.Sent {
 			sent++
+			_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+				TaskType:   "confirm_nudge",
+				AccountID:  c.accountID,
+				TargetID:   c.orderNo,
+				Status:     "success",
+				Message:    "已发送确认收货提醒",
+				DurationMs: durMs,
+			})
 		}
 		if idx < len(candidates)-1 {
 			if !sleepJitter(ctx, 3*time.Second, 6*time.Second) {

@@ -434,11 +434,18 @@ func (m *ConnectionManager) runLoop(ctx context.Context, accountDBID int64) {
 			continue
 		}
 		m.mu.Lock()
+		client.AccountDBID = accountDBID
 		if m.WSURL != "" {
 			client.WSURL = m.WSURL
 		}
 		if m.MTOPOpts != nil {
-			client.MTOPOpts = m.MTOPOpts
+			cp := *m.MTOPOpts
+			if cp.AccountDBID == 0 {
+				cp.AccountDBID = accountDBID
+			}
+			client.MTOPOpts = &cp
+		} else {
+			client.MTOPOpts = &MTOPOptions{AccountDBID: accountDBID}
 		}
 		m.mu.Unlock()
 		client.OnCookieUpdate = MakeCookieUpdater(m.store, accountDBID)

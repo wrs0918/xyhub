@@ -619,6 +619,30 @@ export const apiClient = {
       `/items/${encodeURIComponent(itemId)}/probe-removed`,
       { method: 'POST', body: account_id ? { account_id } : {} }
     ),
+  listAutomationRuns: (filters: {
+    account_id?: number
+    task_type?: string
+    status?: string
+    q?: string
+    limit?: number
+  } = {}) =>
+    api<import('@/types/index').AutomationRunsResponse>(
+      `/automation/runs${buildQuery(filters)}`
+    ),
+  scanComplianceImages: (payload: { image_urls?: string[]; item_id?: string }) =>
+    api<{
+      ok: boolean
+      passed: boolean
+      results: Array<{
+        index: number
+        url: string
+        passed: boolean
+        extracted_text?: string
+        hits?: Array<{ word: string; category: string; severity: string }>
+        message?: string
+      }>
+      message?: string
+    }>('/compliance/scan-images', { method: 'POST', body: payload, timeoutMs: LONG_API_TIMEOUT_MS }),
   deleteItem: (itemId: string, account_id?: number) =>
     api<{ ok: boolean; message: string }>(
       `/items/${encodeURIComponent(itemId)}${buildQuery({ account_id })}`,
@@ -943,6 +967,78 @@ export const apiClient = {
       method: 'POST',
       body: content !== undefined ? { content } : {},
     }),
+  adjustOrderPrice: (id: number, price_cny: number, transport_fee_cny = 0) =>
+    api<{ ok: boolean; amount: number; message: string }>(`/orders/${id}/adjust-price`, {
+      method: 'POST',
+      body: { price_cny, transport_fee_cny },
+    }),
+  requireOrderFlower: (id: number) =>
+    api<{ ok: boolean; message: string }>(`/orders/${id}/flower`, {
+      method: 'POST',
+      body: {},
+    }),
+  testAccountProxy: (id: number, proxy_url?: string) =>
+    api<{ ok: boolean; latency_ms: number; status_code: number; message: string }>(
+      `/accounts/${id}/test-proxy`,
+      { method: 'POST', body: proxy_url ? { proxy_url } : {} }
+    ),
+  getExtAgentConfig: () =>
+    api<{
+      enabled: boolean
+      protocol: 'webhook_v1' | 'dify' | 'fastgpt'
+      base_url: string
+      has_api_key: boolean
+      timeout_sec: number
+      pass_order_stage: boolean
+    }>('/ext-agent/config'),
+  putExtAgentConfig: (body: {
+    enabled?: boolean
+    protocol?: 'webhook_v1' | 'dify' | 'fastgpt'
+    base_url?: string
+    api_key?: string
+    timeout_sec?: number
+    pass_order_stage?: boolean
+  }) => api<{
+    enabled: boolean
+    protocol: 'webhook_v1' | 'dify' | 'fastgpt'
+    base_url: string
+    has_api_key: boolean
+    timeout_sec: number
+    pass_order_stage: boolean
+  }>('/ext-agent/config', { method: 'PUT', body }),
+  testExtAgent: (body: { protocol?: string; base_url?: string; api_key?: string; text?: string }) =>
+    api<{ ok: boolean; handled?: boolean; reply_text?: string; duration_ms: number; message: string }>(
+      '/settings/test-ext-agent',
+      { method: 'POST', body }
+    ),
+  updateConversationNote: (id: number | string, buyer_note: string) =>
+    api<{ ok: boolean; buyer_note: string }>(
+      `/chat/conversations/${encodeURIComponent(String(id))}/note`,
+      { method: 'PATCH', body: { buyer_note } }
+    ),
+  getQuickReplies: () =>
+    api<{ items: Array<{ id: string; title: string; content: string }> }>('/chat/quick-replies'),
+  putQuickReplies: (items: Array<{ id: string; title: string; content: string }>) =>
+    api<{ ok: boolean; items: Array<{ id: string; title: string; content: string }> }>(
+      '/chat/quick-replies',
+      { method: 'PUT', body: { items } }
+    ),
+  bulkImportListings: (body: { csv_text: string; account_id?: number; save_as_preset?: boolean }) =>
+    api<{
+      ok: boolean
+      created: number
+      blocked: number
+      total: number
+      message: string
+      results: Array<{
+        row: number
+        ok: boolean
+        title?: string
+        listing_id?: number
+        compliance_verdict?: string
+        error?: string
+      }>
+    }>('/listings/bulk-import', { method: 'POST', body, timeoutMs: LONG_API_TIMEOUT_MS }),
   nudgeOrder: (id: number, body: OrderNudgeRequest = {}) =>
     api<OrderNudgeResponse>(`/orders/${id}/nudge`, {
       method: 'POST',

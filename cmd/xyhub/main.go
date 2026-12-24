@@ -118,6 +118,7 @@ func runServer() {
 		ProfileRoot: filepath.Join(cfg.DataDir, "browser_profile"),
 		BrowserBin:  os.Getenv("BROWSER_BIN"),
 	})
+	xianyu.SetGlobalProxyStore(store)
 	xianyu.SetDefaultBrowserKeeper(browserKeeper)
 	defer browserKeeper.Close()
 	if bkStatus := browserKeeper.Status(); bkStatus.Available {

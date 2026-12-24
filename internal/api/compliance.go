@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -201,6 +202,105 @@ func (s *Server) handleComplianceScanImage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleComplianceScanImages(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ImageURLs []string `json:"image_urls"`
+		ItemID    string   `json:"item_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	ctx := r.Context()
+	targets := make([]string, 0, len(body.ImageURLs))
+	for _, u := range body.ImageURLs {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			targets = append(targets, trimmed)
+		}
+	}
+	if len(targets) == 0 && strings.TrimSpace(body.ItemID) != "" {
+		var imgJSON string
+		if err := s.Store.Reader().QueryRowContext(ctx, `
+			SELECT COALESCE(image_urls_json, '[]') FROM platform_items WHERE item_id = ? LIMIT 1
+		`, strings.TrimSpace(body.ItemID)).Scan(&imgJSON); err == nil {
+			_ = json.Unmarshal([]byte(imgJSON), &targets)
+		}
+	}
+	if len(targets) == 0 {
+		writeError(w, http.StatusBadRequest, "未提供需要检测的图片地址")
+		return
+	}
+	if len(targets) > 9 {
+		targets = targets[:9]
+	}
+
+	ocrCfg := compliance.LoadImageOCRConfig(ctx, s.Store, s.loadComplianceFallbackAI(ctx))
+	ocrCfg.Enabled = true
+	if !ocrCfg.IsConfigured() {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":      false,
+			"passed":  false,
+			"results": []any{},
+			"message": "未配置有效的 Vision/AI 模型接口，无法执行图片文字合规检测",
+		})
+		return
+	}
+
+	staticRoot := "data"
+	if s.Cfg != nil && strings.TrimSpace(s.Cfg.DataDir) != "" {
+		staticRoot = s.Cfg.DataDir
+	}
+
+	type imageScanItemResult struct {
+		Index         int                   `json:"index"`
+		URL           string                `json:"url"`
+		Passed        bool                  `json:"passed"`
+		ExtractedText string                `json:"extracted_text,omitempty"`
+		Hits          []types.ComplianceHit `json:"hits,omitempty"`
+		Message       string                `json:"message,omitempty"`
+	}
+
+	results := make([]imageScanItemResult, 0, len(targets))
+	allPassed := true
+	for i, imgURL := range targets {
+		res, err := compliance.ScanImageFileOrURLWithOCR(ctx, s.Store, ocrCfg, staticRoot, imgURL)
+		passed := err == nil && res.Passed && res.Verdict != compliance.VerdictBlock
+		if !passed {
+			allPassed = false
+		}
+		msg := res.Reason
+		if passed && strings.TrimSpace(msg) == "" {
+			msg = "未发现明显违规文字或引流水印"
+		}
+		results = append(results, imageScanItemResult{
+			Index:         i + 1,
+			URL:           imgURL,
+			Passed:        passed,
+			ExtractedText: res.ExtractedText,
+			Hits:          res.ComplianceHits,
+			Message:       msg,
+		})
+	}
+	status := "success"
+	summary := fmt.Sprintf("检测 %d 张图片，全部通过", len(results))
+	if !allPassed {
+		status = "failed"
+		summary = fmt.Sprintf("检测 %d 张图片，存在疑似违规图片", len(results))
+	}
+	_ = s.Store.RecordAutomationRun(ctx, db.AutomationRun{
+		TaskType: "image_ocr_gate",
+		TargetID: strings.TrimSpace(body.ItemID),
+		Status:   status,
+		Message:  summary,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"passed":  allPassed,
+		"results": results,
+		"message": summary,
+	})
 }
 
 func (s *Server) handleListComplianceRules(w http.ResponseWriter, r *http.Request) {
