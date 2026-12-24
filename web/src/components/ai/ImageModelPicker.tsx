@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useMutation } from '@tanstack/react-query'
-import { Check, Loader2, Plus, RefreshCw, Search } from 'lucide-react'
+import { Check, ChevronDown, Loader2, Plus, RefreshCw, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { useActionLock } from '@/hooks/useActionLock'
 import { apiClient } from '@/lib/api'
@@ -9,7 +9,7 @@ import type { AiModelInfo } from '@/types/index'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 
 const IMAGE_MODEL_RE =
   /(dall-e|gpt-image|imagen|flux|stable-diffusion|sdxl|sd3|sd-|kolors|midjourney|cogview|wanx|seedream|seededit|hunyuan|qwen-image|image)/i
@@ -128,15 +128,32 @@ export function ImageModelPicker({
     <div className="space-y-1.5 min-w-0">
       <div className="flex items-center gap-1.5 min-w-0">
         <Popover open={dropdownOpen} onOpenChange={setDropdownOpen}>
-          <PopoverTrigger asChild>
-            <Input
-              id={id}
-              className="h-9 min-w-0 flex-1 font-mono text-xs"
-              placeholder="例如 dall-e-3 或 black-forest-labs/FLUX.1-schnell"
-              value={model}
-              onChange={(e) => onModelChange(e.target.value)}
-            />
-          </PopoverTrigger>
+          <PopoverAnchor asChild>
+            <div className="relative min-w-0 flex-1">
+              <Input
+                id={id}
+                type="text"
+                className="h-9 w-full pr-8 font-mono text-xs text-left"
+                placeholder="例如 dall-e-3 或 black-forest-labs/FLUX.1-schnell"
+                value={model}
+                onChange={(e) => onModelChange(e.target.value)}
+              />
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="展开生图模型列表"
+                  className="absolute inset-y-0 right-0 flex items-center px-2.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  <ChevronDown
+                    className={cn(
+                      'size-3.5 transition-transform',
+                      dropdownOpen && 'rotate-180'
+                    )}
+                  />
+                </button>
+              </PopoverTrigger>
+            </div>
+          </PopoverAnchor>
 
           <PopoverContent
             align="start"

@@ -803,9 +803,9 @@ export function AutolistPanel() {
                       <OpportunityBadges item={item} />
                     </TableCell>
                     <TableCell className="text-right tabular-nums text-xs">
-                      <div>¥{formatPrice(item.cost_cny)}</div>
+                      <div>{formatPrice(item.cost_cny)}</div>
                       <div className="text-muted-foreground">
-                        {item.suggested_price_cny > 0 ? `→ ¥${formatPrice(item.suggested_price_cny)}` : '—'}
+                        {item.suggested_price_cny > 0 ? `→ ${formatPrice(item.suggested_price_cny)}` : '—'}
                       </div>
                     </TableCell>
                     <TableCell className="text-right tabular-nums text-xs">
@@ -817,7 +817,7 @@ export function AutolistPanel() {
                             : 'text-rose-700 dark:text-rose-300'
                         )}
                       >
-                        ¥{formatPrice(item.est_net_profit_cny)}
+                        {formatPrice(item.est_net_profit_cny)}
                       </div>
                       <div className="text-muted-foreground">{item.est_margin_pct.toFixed(1)}%</div>
                     </TableCell>
@@ -878,13 +878,13 @@ export function AutolistPanel() {
                   <div>
                     <div className="text-[11px] text-muted-foreground">成本/建议价</div>
                     <div>
-                      ¥{formatPrice(item.cost_cny)} / {item.suggested_price_cny > 0 ? `¥${formatPrice(item.suggested_price_cny)}` : '—'}
+                      {formatPrice(item.cost_cny)} / {item.suggested_price_cny > 0 ? formatPrice(item.suggested_price_cny) : '—'}
                     </div>
                   </div>
                   <div>
                     <div className="text-[11px] text-muted-foreground">净利/毛利率</div>
                     <div>
-                      ¥{formatPrice(item.est_net_profit_cny)} ({item.est_margin_pct.toFixed(0)}%)
+                      {formatPrice(item.est_net_profit_cny)} ({item.est_margin_pct.toFixed(0)}%)
                     </div>
                   </div>
                   <div>
