@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"math/rand/v2"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1017,13 +1018,21 @@ func (s *Scheduler) syncItemsTick(ctx context.Context) {
 		}
 		itemStart := time.Now()
 		acctCtx, cancel := context.WithTimeout(baseCtx, 90*time.Second)
-		if _, err := xianyu.SyncAccountItems(acctCtx, s.Store, s.RiskGuard, a.id, "all", 5, nil); err != nil {
+		if syncRes, err := xianyu.SyncAccountItems(acctCtx, s.Store, s.RiskGuard, a.id, "all", 5, nil); err != nil {
 			slog.Warn("scheduler periodic item sync failed",
 				"account_id", a.id,
 				"duration_ms", time.Since(itemStart).Milliseconds(),
 				"error", err,
 			)
 		} else {
+			if syncRes != nil && syncRes.OK && len(syncRes.RemovedItems) > 0 {
+				alertTitle, alertBody, alertCount := xianyu.ProbeRemovedItemsAndBuildAlert(acctCtx, s.Store, s.RiskGuard, a.id, syncRes.RemovedItems)
+				if alertCount > 0 && s.NotifySvc != nil {
+					nCtx, nCancel := context.WithTimeout(context.WithoutCancel(baseCtx), 15*time.Second)
+					s.NotifySvc.Send(nCtx, "account_risk", alertTitle, alertBody, false)
+					nCancel()
+				}
+			}
 			todayCST := db.NowUTC().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
 			drops := xianyu.DetectExposureDrops(acctCtx, s.Store, a.id, todayCST)
 			if len(drops) > 0 {
@@ -1427,13 +1436,32 @@ func (s *Scheduler) pausePolishForRisk(ctx context.Context, accID int64, nowUTC 
 	}
 }
 
-func polishScheduledMinuteCST(todayCST string, accID int64, itemID string) int {
-	// Active window: 08:30 (510m) to 22:30 (1350m) CST.
-	const startMin = 8*60 + 30
-	const endMin = 22*60 + 30
+func polishSlotMinuteCST(todayCST string, accID int64, itemID string, hours []int) int {
+	clean := make([]int, 0, len(hours))
+	seen := make(map[int]bool, len(hours))
+	for _, hr := range hours {
+		if hr < 6 {
+			hr = 6
+		} else if hr > 23 {
+			hr = 23
+		}
+		if !seen[hr] {
+			seen[hr] = true
+			clean = append(clean, hr)
+		}
+	}
+	if len(clean) == 0 {
+		clean = []int{9, 13, 20}
+	}
+	sort.Ints(clean)
+
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(fmt.Sprintf("%s|%d|%s", todayCST, accID, itemID)))
-	return startMin + int(h.Sum32()%(endMin-startMin))
+	hashVal := h.Sum32()
+	n := uint32(len(clean))
+	targetHour := clean[int(hashVal%n)]
+	minute := int((hashVal / n) % 50)
+	return targetHour*60 + minute
 }
 
 func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
@@ -1447,8 +1475,8 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 	loc := time.FixedZone("CST", 8*3600)
 	nowCST := nowUTC.In(loc)
 	curMin := nowCST.Hour()*60 + nowCST.Minute()
-	// Active window: 08:30–22:30 CST
-	if curMin < 8*60+30 || curMin > 22*60+30 {
+	// Active window: 06:00–23:59 CST
+	if curMin < 6*60 || curMin > 23*60+59 {
 		return 0
 	}
 	// If user explicitly cleared polish_hours to empty string (not absent), pause polishing.
@@ -1460,17 +1488,12 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 	dayStartUTC := db.FormatUTCTime(time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), 0, 0, 0, 0, loc).UTC())
 	dailyCap := s.resolvePolishDailyCap(ctx)
 
-	heatmapEnabled := true
-	if raw, found, err := s.Store.GetSetting(ctx, "polish_heatmap_enabled", ""); err == nil && found {
-		switch strings.ToLower(strings.TrimSpace(raw)) {
-		case "0", "false", "no", "off":
-			heatmapEnabled = false
-		}
+	hourSet := s.resolvePolishHours(ctx)
+	polishHours := make([]int, 0, len(hourSet))
+	for hr := range hourSet {
+		polishHours = append(polishHours, hr)
 	}
-	var recHours []int
-	if heatmapEnabled {
-		_, recHours = xianyu.ComputeHourlyHeatmap(ctx, s.Store.Reader(), nowUTC)
-	}
+	sort.Ints(polishHours)
 
 	polishFn := xianyu.PolishItem
 	if s.polishItemFn != nil {
@@ -1493,7 +1516,7 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 			  AND (pi.polished_at IS NULL OR pi.polished_at < ?)
 			ORDER BY pi.polished_at IS NOT NULL ASC, pi.polished_at ASC, pi.id ASC
 			LIMIT 60
-		`, db.FormatUTCTime(nowUTC.Add(-20*time.Hour)))
+		`, dayStartUTC)
 		if err != nil {
 			return err
 		}
@@ -1551,11 +1574,8 @@ func (s *Scheduler) runScatteredAutoPolish(ctx context.Context) int {
 		if countAccountToday(t.accID) >= dailyCap {
 			continue
 		}
-		// Check deterministic scattered minute slot (heatmap-weighted when enabled) for this item today.
-		schedMin := polishScheduledMinuteCST(todayCST, t.accID, t.itemID)
-		if heatmapEnabled {
-			schedMin = ComputeHeatmapPolishMinuteCST(todayCST, t.accID, t.itemID, recHours)
-		}
+		// Check deterministic scattered minute slot inside configured polish_hours for this item today.
+		schedMin := polishSlotMinuteCST(todayCST, t.accID, t.itemID, polishHours)
 		if curMin < schedMin {
 			continue
 		}

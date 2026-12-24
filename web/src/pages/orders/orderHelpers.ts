@@ -33,6 +33,9 @@ export interface OpenChatTarget {
 
 export function classifyOrderTab(status: string): OrderStatusCategory {
   const s = (status || '').trim().toLowerCase()
+  if (s === 'refunded' || s === '已退款' || s === '退款成功') {
+    return 'closed'
+  }
   if (/refund|dispute|after_sale|aftersale|退款|退货|售后/.test(s)) {
     return 'refund'
   }

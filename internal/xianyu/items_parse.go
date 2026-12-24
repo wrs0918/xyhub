@@ -72,22 +72,30 @@ type ItemEditParams struct {
 	StaticRoot  string
 }
 
+// RemovedItem records a local online/auditing item that disappeared from a complete platform sync.
+type RemovedItem struct {
+	ItemID     string `json:"item_id"`
+	Title      string `json:"title"`
+	PrevStatus string `json:"prev_status"`
+}
+
 // ItemSyncResult summarizes SyncAccountItems.
 type ItemSyncResult struct {
-	OK             bool   `json:"ok"`
-	Synced         int    `json:"synced"`
-	Inserted       int    `json:"inserted"`
-	Updated        int    `json:"updated"`
-	Pages          int    `json:"pages"`
-	Online         int    `json:"online"`
-	Auditing       int    `json:"auditing"`
-	Offline        int    `json:"offline"`
-	Sold           int    `json:"sold"`
-	Draft          int    `json:"draft"`
-	Deleted        int    `json:"deleted"`
-	RiskControl    bool   `json:"risk_control"`
-	SessionExpired bool   `json:"session_expired"`
-	Message        string `json:"message"`
+	OK             bool          `json:"ok"`
+	Synced         int           `json:"synced"`
+	Inserted       int           `json:"inserted"`
+	Updated        int           `json:"updated"`
+	Pages          int           `json:"pages"`
+	Online         int           `json:"online"`
+	Auditing       int           `json:"auditing"`
+	Offline        int           `json:"offline"`
+	Sold           int           `json:"sold"`
+	Draft          int           `json:"draft"`
+	Deleted        int           `json:"deleted"`
+	RemovedItems   []RemovedItem `json:"removed_items,omitempty"`
+	RiskControl    bool          `json:"risk_control"`
+	SessionExpired bool          `json:"session_expired"`
+	Message        string        `json:"message"`
 }
 
 // ParseCount parses Chinese view/want count strings like "1.2万" or integers.

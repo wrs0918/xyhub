@@ -342,11 +342,9 @@ func (s *Server) handleExposureInsights(w http.ResponseWriter, r *http.Request) 
 			v := strings.TrimSpace(polishedAt.String)
 			polishedPtr = &v
 			if pt, pErr := db.ParseUTCTime(v); pErr == nil {
-				if nowUTC.Sub(pt) < 20*time.Hour {
-					canPolishNow = false
-				}
 				if pt.In(cstZone).Format("2006-01-02") == todayCST {
 					polishedToday = true
+					canPolishNow = false
 				}
 			}
 		}
@@ -489,7 +487,11 @@ func shouldSkipRecentlyPolished(polishedAt string, nowUTC time.Time, force bool,
 		return false
 	}
 	pt, err := db.ParseUTCTime(trimmed)
-	return err == nil && nowUTC.Sub(pt) < 20*time.Hour
+	if err != nil {
+		return false
+	}
+	cst := time.FixedZone("CST", 8*3600)
+	return pt.In(cst).Format("2006-01-02") == nowUTC.In(cst).Format("2006-01-02")
 }
 
 func (s *Server) handleExposurePolishBatch(w http.ResponseWriter, r *http.Request) {

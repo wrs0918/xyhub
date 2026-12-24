@@ -32,6 +32,7 @@ import { getShelfStatusToneMeta } from '@/lib/status-tokens'
 import {
   cn,
   errorMessage,
+  formatDateTime,
   formatPrice,
   resolveMediaUrl,
 } from '@/lib/utils'
@@ -114,7 +115,7 @@ function formatRuleStockSummary(prod?: DeliveryProduct): string | null {
   return null
 }
 
-type StatusFilter = 'all' | 'online' | 'auditing' | 'offline' | 'sold'
+type StatusFilter = 'all' | 'online' | 'auditing' | 'offline' | 'sold' | 'deleted'
 
 const DELIVERY_MODE_LABEL: Record<DeliveryMode | string, string> = {
   text: '固定内容（网盘/教程）',
@@ -142,8 +143,19 @@ export function ItemsPage() {
     searchParams.get('accountId') || 'all'
   )
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(
-    searchParams.get('unbound') === '1' ? 'online' : 'all'
+    searchParams.get('status') === 'deleted'
+      ? 'deleted'
+      : searchParams.get('unbound') === '1'
+        ? 'online'
+        : 'all'
   )
+
+  useEffect(() => {
+    const paramStatus = searchParams.get('status')
+    if (paramStatus === 'deleted') {
+      setStatusFilter('deleted')
+    }
+  }, [searchParams])
   const [unboundOnly, setUnboundOnly] = useState<boolean>(
     searchParams.get('unbound') === '1'
   )
@@ -193,6 +205,14 @@ export function ItemsPage() {
         accountFilter !== 'all' ? { account_id: Number(accountFilter) } : {}
       ),
   })
+  const deletedItemsQuery = useQuery({
+    queryKey: ['items', 'deleted', accountFilter],
+    queryFn: () =>
+      apiClient.listItems({
+        status: 'deleted',
+        ...(accountFilter !== 'all' ? { account_id: Number(accountFilter) } : {}),
+      }),
+  })
   const listingsCountQuery = useQuery({
     queryKey: ['listings'],
     queryFn: () => apiClient.listListings(),
@@ -208,6 +228,7 @@ export function ItemsPage() {
   const accounts = accountsQuery.data ?? []
   const products = productsQuery.data ?? []
   const allItems = itemsQuery.data ?? []
+  const deletedItems = deletedItemsQuery.data ?? []
   const templateCount = useMemo(
     () => (listingsCountQuery.data ?? []).filter((l) => !l.source_listing_id).length,
     [listingsCountQuery.data]
@@ -262,6 +283,18 @@ export function ItemsPage() {
 
   const unpolishedCount = exposureQuery.data?.summary?.unpolished_online ?? 0
 
+  const filteredDeletedItems = useMemo(() => {
+    const kw = searchText.trim().toLowerCase()
+    return deletedItems.filter((item) => {
+      if (activeProductFilterId !== null && item.product_id !== activeProductFilterId) return false
+      if (kw) {
+        const hay = `${item.title} ${item.item_id} ${item.removed_reason ?? ''}`.toLowerCase()
+        if (!hay.includes(kw)) return false
+      }
+      return true
+    })
+  }, [deletedItems, activeProductFilterId, searchText])
+
   const filteredItems = useMemo(() => {
     const kw = searchText.trim().toLowerCase()
     return allItems.filter((item) => {
@@ -307,12 +340,20 @@ export function ItemsPage() {
       setSyncingAccount(true)
       try {
         let totalSynced = 0
+        let totalRemoved = 0
         for (const id of targetIds) {
           const res = await apiClient.syncAccountItems(id, 'all')
           totalSynced += res.synced ?? 0
+          totalRemoved += res.removed_items?.length ?? 0
         }
         invalidateItems()
-        toast.success(`已同步 ${targetIds.length} 个账号，共拉取 ${totalSynced} 件商品`)
+        if (totalRemoved > 0) {
+          toast.warning(
+            `同步完成（${totalSynced} 件），发现 ${totalRemoved} 件商品从在售列表消失，请到「平台移除」查看原因`
+          )
+        } else {
+          toast.success(`已同步 ${targetIds.length} 个账号，共拉取 ${totalSynced} 件商品`)
+        }
       } catch (err) {
         toast.error(errorMessage(err, '同步商品失败'))
       } finally {
@@ -320,6 +361,19 @@ export function ItemsPage() {
       }
     })
   }
+
+  const probeRemovedMutation = useMutation({
+    mutationFn: (item: XianyuItem) => apiClient.probeRemovedItem(item.item_id, item.account_id),
+    onSuccess: (res) => {
+      invalidateItems()
+      if (res.suspected) {
+        toast.warning(`疑似违规/被移除：${res.reason}`)
+      } else {
+        toast.info(res.reason || '已更新移除原因')
+      }
+    },
+    onError: (err) => toast.error(errorMessage(err, '查询移除原因失败')),
+  })
 
   const handleToggleUnboundFilter = () => {
     if (isExposureView) {
@@ -540,8 +594,11 @@ export function ItemsPage() {
     if (statusCounts.sold > 0 || statusFilter === 'sold') {
       base.push({ key: 'sold', label: '已售出', count: statusCounts.sold })
     }
+    if (deletedItems.length > 0 || statusFilter === 'deleted') {
+      base.push({ key: 'deleted', label: '平台移除', count: deletedItems.length })
+    }
     return base
-  }, [statusCounts, statusFilter])
+  }, [statusCounts, statusFilter, deletedItems.length])
 
   return (
     <div className="space-y-4">
@@ -740,7 +797,160 @@ export function ItemsPage() {
           <h2 className="sr-only">商品列表</h2>
 
           {/* Loading / Empty / Responsive Mobile Cards + Desktop Table */}
-          {itemsQuery.isLoading ? (
+          {statusFilter === 'deleted' ? (
+            <div className="space-y-3">
+              <div
+                role="region"
+                aria-label="平台移除说明"
+                className="flex flex-wrap items-center gap-2 rounded-lg border border-rose-200/90 bg-rose-50/80 px-3.5 py-2.5 text-xs text-rose-950 shadow-2xs dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-100"
+              >
+                <AlertTriangle className="size-3.5 shrink-0 text-rose-700 dark:text-rose-300" />
+                <span>
+                  这里显示同步时从闲鱼列表消失的商品（非本系统删除）。闲鱼网页版没有违规记录接口，
+                  <strong>如为违规处罚，请在闲鱼 App『我的 → 设置/客服 → 违规记录/申诉』查看与申诉</strong>。
+                </span>
+              </div>
+              {deletedItemsQuery.isLoading ? (
+                <div className="space-y-2.5">
+                  {Array.from({ length: 3 }).map((_, i) => (
+                    <Skeleton key={i} className="h-20 w-full rounded-lg" />
+                  ))}
+                </div>
+              ) : filteredDeletedItems.length === 0 ? (
+                <EmptyState
+                  icon={ShoppingBag}
+                  title="暂无平台移除商品"
+                  description="同步时如果发现原本在售或审核中的商品消失，会自动记录在这里并推送提醒。"
+                />
+              ) : (
+                <>
+                  <div className="space-y-2.5 md:hidden">
+                    {filteredDeletedItems.map((item) => {
+                      const accName =
+                        item.account_nickname ||
+                        accountNameMap.get(item.account_id) ||
+                        `账号 #${item.account_id}`
+                      const isProbing =
+                        probeRemovedMutation.isPending &&
+                        probeRemovedMutation.variables?.item_id === item.item_id
+                      return (
+                        <div key={item.id} className="rounded-lg border bg-card p-3.5 space-y-2">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-1">
+                              <div className="line-clamp-2 text-sm font-medium text-foreground">
+                                {item.title || item.item_id}
+                              </div>
+                              <div className="text-xs text-muted-foreground font-mono">
+                                {item.item_id} · {accName}
+                              </div>
+                            </div>
+                            {item.removed_suspected_violation ? (
+                              <StatusBadge tone="danger" label="疑似违规" dot />
+                            ) : (
+                              <StatusBadge tone="neutral" label="已移除" />
+                            )}
+                          </div>
+                          <div className="text-xs text-muted-foreground">
+                            移除时间：{formatDateTime(item.removed_at || item.synced_at)}
+                          </div>
+                          <div className="rounded-md bg-muted/50 px-2.5 py-1.5 text-xs text-foreground">
+                            {item.removed_reason || '闲鱼在售列表中消失（非本系统删除）'}
+                          </div>
+                          <div className="flex justify-end">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={isProbing}
+                              onClick={() => probeRemovedMutation.mutate(item)}
+                            >
+                              {isProbing ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="size-3.5" />
+                              )}
+                              查原因
+                            </Button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+
+                  <div className="hidden overflow-hidden rounded-lg border bg-card md:block">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>商品</TableHead>
+                          <TableHead className="w-[110px]">状态</TableHead>
+                          <TableHead className="w-[160px]">移除时间</TableHead>
+                          <TableHead>原因说明</TableHead>
+                          <TableHead className="w-[110px] text-right">操作</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {filteredDeletedItems.map((item) => {
+                          const accName =
+                            item.account_nickname ||
+                            accountNameMap.get(item.account_id) ||
+                            `账号 #${item.account_id}`
+                          const isProbing =
+                            probeRemovedMutation.isPending &&
+                            probeRemovedMutation.variables?.item_id === item.item_id
+                          return (
+                            <TableRow key={item.id}>
+                              <TableCell>
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="max-w-[320px] truncate text-sm font-medium text-foreground" title={item.title}>
+                                    {item.title || item.item_id}
+                                  </div>
+                                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                    <CopyableText value={item.item_id} className="font-mono text-xs" />
+                                    <span>·</span>
+                                    <span>{accName}</span>
+                                  </div>
+                                </div>
+                              </TableCell>
+                              <TableCell>
+                                {item.removed_suspected_violation ? (
+                                  <StatusBadge tone="danger" label="疑似违规" dot />
+                                ) : (
+                                  <StatusBadge tone="neutral" label="已移除" />
+                                )}
+                              </TableCell>
+                              <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+                                {formatDateTime(item.removed_at || item.synced_at)}
+                              </TableCell>
+                              <TableCell className="max-w-[380px] text-xs text-foreground">
+                                {item.removed_reason || '闲鱼在售列表中消失（非本系统删除）'}
+                              </TableCell>
+                              <TableCell className="text-right">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-8 text-xs"
+                                  disabled={isProbing}
+                                  onClick={() => probeRemovedMutation.mutate(item)}
+                                >
+                                  {isProbing ? (
+                                    <Loader2 className="size-3.5 animate-spin" />
+                                  ) : (
+                                    <RefreshCw className="size-3.5" />
+                                  )}
+                                  查原因
+                                </Button>
+                              </TableCell>
+                            </TableRow>
+                          )
+                        })}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : itemsQuery.isLoading ? (
             <div className="space-y-2.5">
               {Array.from({ length: 5 }).map((_, i) => (
                 <Skeleton key={i} className="h-20 w-full rounded-lg" />

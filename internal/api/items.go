@@ -35,9 +35,12 @@ type itemDTO struct {
 	ViewCount       int      `json:"view_count"`
 	ExposureCount    int      `json:"exposure_count"`
 	PolishedAt       *string  `json:"polished_at"`
-	LastCoreEditAt   *string  `json:"last_core_edit_at"`
-	CooldownDaysLeft int      `json:"cooldown_days_left"`
-	SyncedAt         *string  `json:"synced_at"`
+	LastCoreEditAt            *string  `json:"last_core_edit_at"`
+	CooldownDaysLeft          int      `json:"cooldown_days_left"`
+	RemovedAt                 *string  `json:"removed_at,omitempty"`
+	RemovedReason             string   `json:"removed_reason,omitempty"`
+	RemovedSuspectedViolation bool     `json:"removed_suspected_violation,omitempty"`
+	SyncedAt                  *string  `json:"synced_at"`
 }
 
 func computeCooldownDaysLeft(lastCoreEditRaw string, cooldownDays int) (parsedPtr *string, daysLeft int) {
@@ -191,7 +194,7 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 		SELECT pi.id, pi.item_id, pi.account_id, COALESCE(a.nickname, ''), pi.product_id, p.name,
 		       pi.title, pi.description, pi.price_cny, pi.quantity, pi.status, pi.category_id,
 		       pi.image_urls_json, pi.video_url, pi.want_count, pi.view_count, COALESCE(pi.exposure_count, 0),
-		       pi.polished_at, pi.last_core_edit_at, pi.synced_at
+		       pi.polished_at, pi.last_core_edit_at, pi.removed_at, COALESCE(pi.removed_reason, ''), COALESCE(pi.removed_suspected_violation, 0), pi.synced_at
 		FROM platform_items pi
 		LEFT JOIN accounts a ON a.id = pi.account_id
 		LEFT JOIN products p ON p.id = pi.product_id
@@ -211,16 +214,19 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 			pID        sql.NullInt64
 			pName      sql.NullString
 			imgJSON    string
-			videoURL     sql.NullString
-			polishedAt   sql.NullString
-			lastCoreEdit sql.NullString
-			syncedAt     sql.NullString
+			videoURL         sql.NullString
+			polishedAt       sql.NullString
+			lastCoreEdit     sql.NullString
+			removedAt        sql.NullString
+			removedReason    string
+			removedSuspected int
+			syncedAt         sql.NullString
 		)
 		if err := rows.Scan(
 			&it.ID, &it.ItemID, &it.AccountID, &it.AccountNickname, &pID, &pName,
 			&it.Title, &it.Description, &it.PriceCNY, &it.Quantity, &it.Status, &it.CategoryID,
 			&imgJSON, &videoURL, &it.WantCount, &it.ViewCount, &it.ExposureCount,
-			&polishedAt, &lastCoreEdit, &syncedAt,
+			&polishedAt, &lastCoreEdit, &removedAt, &removedReason, &removedSuspected, &syncedAt,
 		); err != nil {
 			continue
 		}
@@ -237,6 +243,9 @@ func (s *Server) handleListItems(w http.ResponseWriter, r *http.Request) {
 		it.VideoURL = nullStrPtr(videoURL.String)
 		it.PolishedAt = nullStrPtr(polishedAt.String)
 		it.LastCoreEditAt, it.CooldownDaysLeft = computeCooldownDaysLeft(lastCoreEdit.String, cooldownDays)
+		it.RemovedAt = nullStrPtr(removedAt.String)
+		it.RemovedReason = strings.TrimSpace(removedReason)
+		it.RemovedSuspectedViolation = removedSuspected != 0
 		it.SyncedAt = nullStrPtr(syncedAt.String)
 		out = append(out, it)
 	}
@@ -262,15 +271,63 @@ func (s *Server) handleSyncAccountItems(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	if res.OK && len(res.RemovedItems) > 0 {
+		alertTitle, alertBody, alertCount := xianyu.ProbeRemovedItemsAndBuildAlert(r.Context(), s.Store, s.RiskGuard, id, res.RemovedItems)
+		if alertCount > 0 && s.NotifySvc != nil {
+			nCtx, nCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+			s.NotifySvc.Send(nCtx, "account_risk", alertTitle, alertBody, false)
+			nCancel()
+		}
+	}
 	_ = s.Store.LogAudit(r.Context(), actorFromRequest(r), "items.sync", fmt.Sprintf("账号 #%d 同步商品 %d 条", id, res.Synced))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       res.OK,
-		"synced":   res.Synced,
-		"online":   res.Online,
-		"auditing": res.Auditing,
-		"offline":  res.Offline,
-		"sold":     res.Sold,
-		"message":  res.Message,
+		"ok":            res.OK,
+		"synced":        res.Synced,
+		"online":        res.Online,
+		"auditing":      res.Auditing,
+		"offline":       res.Offline,
+		"sold":          res.Sold,
+		"deleted":       res.Deleted,
+		"removed_items": res.RemovedItems,
+		"message":       res.Message,
+	})
+}
+
+func (s *Server) handleProbeRemovedItem(w http.ResponseWriter, r *http.Request) {
+	itemID := strings.TrimSpace(chi.URLParam(r, "item_id"))
+	if itemID == "" {
+		writeError(w, http.StatusBadRequest, "无效的商品 ID")
+		return
+	}
+	var body struct {
+		AccountID *int64 `json:"account_id"`
+	}
+	_ = decodeJSON(r, &body)
+	ctx := r.Context()
+	accID, cookie, err := s.resolveItemAccount(ctx, itemID, body.AccountID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if s.RiskGuard != nil {
+		if rlErr := s.RiskGuard.EnforceAccountRateLimit(ctx, accID, 2*time.Second); rlErr != nil {
+			writeError(w, http.StatusTooManyRequests, rlErr.Error())
+			return
+		}
+	}
+	reason, suspected := xianyu.InvestigateRemovedItem(ctx, s.Store, accID, cookie, itemID, &xianyu.MTOPOptions{
+		OnCookieUpdate: xianyu.MakeCookieUpdater(s.Store, accID),
+		RiskGuard:      s.RiskGuard,
+		AccountDBID:    accID,
+		IsWrite:        false,
+	})
+	s.invalidateReadCache()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"item_id":   itemID,
+		"reason":    reason,
+		"suspected": suspected,
+		"hint":      xianyu.RemovedItemAppealHint,
 	})
 }
 

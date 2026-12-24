@@ -614,6 +614,11 @@ export const apiClient = {
       `/items/${encodeURIComponent(itemId)}/polish`,
       { method: 'POST', body: account_id ? { account_id } : {} }
     ),
+  probeRemovedItem: (itemId: string, account_id?: number) =>
+    api<{ ok: boolean; item_id: string; reason: string; suspected: boolean; hint: string }>(
+      `/items/${encodeURIComponent(itemId)}/probe-removed`,
+      { method: 'POST', body: account_id ? { account_id } : {} }
+    ),
   deleteItem: (itemId: string, account_id?: number) =>
     api<{ ok: boolean; message: string }>(
       `/items/${encodeURIComponent(itemId)}${buildQuery({ account_id })}`,

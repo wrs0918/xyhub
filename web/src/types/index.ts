@@ -563,6 +563,9 @@ export interface XianyuItem {
   polished_at?: string | null
   last_core_edit_at?: string | null
   cooldown_days_left?: number
+  removed_at?: string | null
+  removed_reason?: string
+  removed_suspected_violation?: boolean
   synced_at?: string | null
 }
 
@@ -573,6 +576,8 @@ export interface ItemSyncResponse {
   auditing?: number
   offline: number
   sold?: number
+  deleted?: number
+  removed_items?: Array<{ item_id: string; title: string; prev_status: string }>
   message: string
 }
 

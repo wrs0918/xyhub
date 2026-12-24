@@ -446,6 +446,7 @@ func (s *Server) Router() http.Handler {
 			priv.Post("/items/{item_id}/shelve", s.handleShelveItem)
 			priv.Post("/items/{item_id}/unshelve", s.handleUnshelveItem)
 			priv.Post("/items/{item_id}/polish", s.handlePolishItem)
+			priv.Post("/items/{item_id}/probe-removed", s.handleProbeRemovedItem)
 			priv.Post("/items/{item_id}/bind", s.handleBindItem)
 			priv.Get("/exposure/insights", s.handleExposureInsights)
 			priv.Post("/exposure/polish-batch", s.handleExposurePolishBatch)

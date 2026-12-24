@@ -368,6 +368,9 @@ export function ExposurePanel({ accountId, accountNameMap }: ExposurePanelProps)
           {saveHoursMutation.isPending && (
             <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
           )}
+          <span className="w-full text-[11px] text-muted-foreground">
+            每件在售商品每天擦亮 1 次，时间随机分散在你选的时段内（闲鱼每天每件只能擦亮一次）
+          </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">

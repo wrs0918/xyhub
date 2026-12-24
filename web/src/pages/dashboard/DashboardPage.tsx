@@ -145,6 +145,11 @@ export function DashboardPage() {
     queryFn: () => apiClient.listItems(),
   })
 
+  const deletedItemsQuery = useQuery({
+    queryKey: ['items', 'deleted'],
+    queryFn: () => apiClient.listItems({ status: 'deleted' }),
+  })
+
   const enableAutomationMutation = useMutation({
     mutationFn: () => apiClient.patchSettings({ automation_enabled: true }),
     onSuccess: (updated) => {
@@ -169,6 +174,16 @@ export function DashboardPage() {
       (itemsQuery.data ?? []).filter((i) => i.status === 'online' && !i.product_id).length,
     [itemsQuery.data]
   )
+
+  const recentRemovedItems = useMemo(() => {
+    const cutoffMs = Date.now() - 7 * 24 * 3600 * 1000
+    return (deletedItemsQuery.data ?? []).filter((i) => {
+      const tsRaw = i.removed_at || i.synced_at
+      if (!tsRaw) return false
+      const ts = Date.parse(tsRaw)
+      return !Number.isNaN(ts) && ts >= cutoffMs
+    })
+  }, [deletedItemsQuery.data])
 
   const refundingOrders = useMemo(
     () =>
@@ -271,6 +286,7 @@ export function DashboardPage() {
         refundOrdersQuery.refetch(),
         recentOrdersQuery.refetch(),
         itemsQuery.refetch(),
+        deletedItemsQuery.refetch(),
         queryClient.invalidateQueries({ queryKey: ['products'] }),
         queryClient.invalidateQueries({ queryKey: ['settings'] }),
       ])
@@ -417,6 +433,18 @@ export function DashboardPage() {
       })
     }
 
+    if (recentRemovedItems.length > 0) {
+      const hasSuspected = recentRemovedItems.some((i) => i.removed_suspected_violation)
+      list.push({
+        id: 'removed-items',
+        tone: hasSuspected ? 'destructive' : 'warning',
+        title: `近 7 天有 ${recentRemovedItems.length} 件商品${hasSuspected ? '疑似违规/' : ''}被平台移除`,
+        detail: '点击查看原因；如需申诉请到闲鱼 App 违规记录处理',
+        actionLabel: '查看移除记录',
+        onAction: () => navigate('/items?status=deleted'),
+      })
+    }
+
     if (unboundOnlineCount > 0) {
       list.push({
         id: 'unbound-items',
@@ -459,6 +487,7 @@ export function DashboardPage() {
     dashboard,
     refundingOrders,
     urgentAttentionOrders,
+    recentRemovedItems,
     unboundOnlineCount,
     watchdog,
     enablingAutomation,

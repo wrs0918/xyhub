@@ -338,6 +338,9 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 				UPDATE platform_items
 				SET title = ?, description = ?, price_cny = ?, quantity = ?, status = ?,
 				    category_id = ?, image_urls_json = ?, video_url = ?, want_count = ?, view_count = ?, exposure_count = ?,
+				    removed_at = CASE WHEN LOWER(COALESCE(status, '')) = 'deleted' THEN NULL ELSE removed_at END,
+				    removed_reason = CASE WHEN LOWER(COALESCE(status, '')) = 'deleted' THEN '' ELSE removed_reason END,
+				    removed_suspected_violation = CASE WHEN LOWER(COALESCE(status, '')) = 'deleted' THEN 0 ELSE removed_suspected_violation END,
 				    synced_at = ?, updated_at = ?
 				WHERE id = ?
 			`, title, desc, price, entry.Quantity, nextStatus, cat, imgs, vid, wantC, viewC, expoC, nowStr, nowStr, existingID)
@@ -381,24 +384,45 @@ func SyncAccountItems(ctx context.Context, store *db.Store, guard *RiskGuard, ac
 	// Only mark missing local online/auditing/offline items as "deleted" when status=="all" and Complete==true.
 	if normStatus == "all" && res.Complete {
 		rows, err := store.DB.QueryContext(ctx, `
-			SELECT id, item_id FROM platform_items
+			SELECT id, item_id, COALESCE(title, ''), COALESCE(status, '') FROM platform_items
 			WHERE account_id = ? AND status IN ('online', 'auditing', 'offline')
 		`, accountDBID)
 		if err != nil {
 			return nil, err
 		}
-		var toDelete []int64
+		type missingRow struct {
+			id         int64
+			itemID     string
+			title      string
+			prevStatus string
+		}
+		var toDelete []missingRow
 		for rows.Next() {
-			var id int64
-			var iid string
-			if err := rows.Scan(&id, &iid); err == nil && !seen[iid] {
-				toDelete = append(toDelete, id)
+			var mr missingRow
+			if err := rows.Scan(&mr.id, &mr.itemID, &mr.title, &mr.prevStatus); err == nil && !seen[mr.itemID] {
+				toDelete = append(toDelete, mr)
 			}
 		}
 		_ = rows.Close()
-		for _, id := range toDelete {
-			if _, err := store.DB.ExecContext(ctx, `UPDATE platform_items SET status = 'deleted', synced_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, id); err == nil {
-				out.Deleted++
+		for _, mr := range toDelete {
+			prevLower := strings.ToLower(strings.TrimSpace(mr.prevStatus))
+			if prevLower == "online" || prevLower == "auditing" {
+				if _, err := store.DB.ExecContext(ctx, `
+					UPDATE platform_items
+					SET status = 'deleted', removed_at = ?, removed_reason = ?, synced_at = ?, updated_at = ?
+					WHERE id = ?
+				`, nowStr, DefaultRemovedItemReason, nowStr, nowStr, mr.id); err == nil {
+					out.Deleted++
+					out.RemovedItems = append(out.RemovedItems, RemovedItem{
+						ItemID:     mr.itemID,
+						Title:      mr.title,
+						PrevStatus: prevLower,
+					})
+				}
+			} else {
+				if _, err := store.DB.ExecContext(ctx, `UPDATE platform_items SET status = 'deleted', synced_at = ?, updated_at = ? WHERE id = ?`, nowStr, nowStr, mr.id); err == nil {
+					out.Deleted++
+				}
 			}
 		}
 	}

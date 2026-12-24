@@ -359,22 +359,9 @@ func TestP1Scheduler_MaintenanceTick_HeatmapPolishZombieAndGrowthWiring(t *testi
 		`, accID, fmt.Sprintf("hm-c-%d", i), fmt.Sprintf("hm-b-%d", i), peakTS, peakTS, peakTS)
 	}
 
-	// Find an item ID whose heatmap slot (recHours=[14]) is in [14:00, 14:59] while uniform slot is >= 18:00,
-	// so testing at 15:00 CST proves polish_heatmap_enabled dynamically changes polish scheduling!
-	var chosenItemID string
-	todayCST := nowUTC.In(cst).Format("2006-01-02")
-	for i := 0; i < 500; i++ {
-		cand := fmt.Sprintf("hm-probe-%d", i)
-		hmMin := jobs.ComputeHeatmapPolishMinuteCST(todayCST, accID, cand, []int{14})
-		uniMin := jobs.ComputeHeatmapPolishMinuteCST(todayCST, accID, cand, nil)
-		if hmMin >= 14*60 && hmMin < 15*60 && uniMin >= 18*60 {
-			chosenItemID = cand
-			break
-		}
-	}
-	if chosenItemID == "" {
-		t.Fatalf("failed to find probe item differentiating heatmap vs uniform polish slot")
-	}
+	// Seed polish_hours=14 so polish runs deterministically in the 14:xx CST slot (before 15:00 CST).
+	_ = store.SetSetting(ctx, "polish_hours", "14")
+	chosenItemID := "cfg-hour-probe-1"
 
 	_, _ = store.DB.ExecContext(ctx, `
 		INSERT INTO platform_items (account_id, item_id, title, price_cny, status, view_count, want_count, created_at, updated_at)
@@ -384,21 +371,26 @@ func TestP1Scheduler_MaintenanceTick_HeatmapPolishZombieAndGrowthWiring(t *testi
 	var polished []string
 	sched := jobs.NewScheduler(&config.Settings{DataDir: t.TempDir(), AutomationEnabled: true}, store, nil, nil, nil, nil, nil)
 	sched.SetPolishHooks(
-		func() time.Time { return time.Date(2026, 12, 20, 15, 0, 0, 0, cst).UTC() },
+		func() time.Time { return time.Date(2026, 12, 20, 13, 59, 0, 0, cst).UTC() },
 		func(ctx context.Context, cookie, itemID string, opts *xianyu.MTOPOptions) *xianyu.ItemMutationResult {
 			polished = append(polished, itemID)
 			return &xianyu.ItemMutationResult{Success: true, Message: "ok"}
 		},
 	)
 
-	// With polish_heatmap_enabled=false at 15:00 CST, uniform slot >= 18:00 so it must NOT polish yet.
-	_ = store.SetSetting(ctx, "polish_heatmap_enabled", "false")
+	// At 13:59 CST (before configured 14:xx slot), it must NOT polish yet.
 	if n := sched.RunScatteredAutoPolish(ctx); n != 0 || len(polished) != 0 {
-		t.Fatalf("expected 0 polished at 15:00 CST when heatmap disabled, got %d (%v)", n, polished)
+		t.Fatalf("expected 0 polished at 13:59 CST before configured hour 14, got %d (%v)", n, polished)
 	}
 
-	// Enable polish_heatmap_enabled=true -> heatmap puts item in 14:xx CST -> MaintenanceTick polishes it!
-	_ = store.SetSetting(ctx, "polish_heatmap_enabled", "true")
+	// Move clock to 15:00 CST (past configured 14:xx slot) -> MaintenanceTick polishes it!
+	sched.SetPolishHooks(
+		func() time.Time { return time.Date(2026, 12, 20, 15, 0, 0, 0, cst).UTC() },
+		func(ctx context.Context, cookie, itemID string, opts *xianyu.MTOPOptions) *xianyu.ItemMutationResult {
+			polished = append(polished, itemID)
+			return &xianyu.ItemMutationResult{Success: true, Message: "ok"}
+		},
+	)
 
 	// Also seed a mature running growth_experiment whose post-start metrics improved -> MaintenanceTick marks it 'won'!
 	// (And seed a 2-round offline/already-archived check or ensure zombie scan doesn't block).

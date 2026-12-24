@@ -47,10 +47,10 @@ export function getOrderStatusToneMeta(
       : (statusOrOrder?.status ?? '')
   const s = raw.trim().toLowerCase()
 
-  if (s === 'refunded' || s === '已退款') {
+  if (s === 'refunded' || s === '已退款' || s === '退款成功') {
     return {
       tone: 'neutral',
-      label: '已退款',
+      label: '已退款·交易关闭',
       shortLabel: '已退款',
     }
   }
